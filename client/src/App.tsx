@@ -9859,15 +9859,18 @@ export function App() {
     return () => clearTimeout(t);
   }, [notice]);
 
+  // 1s poll while making: listClips scans in api.ts are signature-
+  // deduped (no repeat bridge/have-check/debug work), so this only
+  // costs the list fetch itself and progress feels live.
   const jobsQuery = useQuery({
     queryKey: ["jobs"],
     queryFn: () => api.listJobs({}),
     retry: 3,
     retryDelay: (n) => Math.min(8000, 1500 * (n + 1)),
-    staleTime: 4000,
+    staleTime: 900,
     refetchInterval: (query) =>
       query.state.data?.jobs.some((j) => j.status === "queued" || j.status === "processing")
-        ? 2500
+        ? 1000
         : false,
   });
   const clipsQuery = useQuery({
@@ -9875,10 +9878,10 @@ export function App() {
     queryFn: () => api.listClips({}),
     retry: 3,
     retryDelay: (n) => Math.min(8000, 1500 * (n + 1)),
-    staleTime: 4000,
+    staleTime: 900,
     refetchInterval: (query) =>
       query.state.data?.clips.some((c) => c.status === "queued" || c.status === "processing")
-        ? 2500
+        ? 1000
         : false,
   });
 
