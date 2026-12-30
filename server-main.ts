@@ -40,7 +40,10 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  renameSync,
   statSync,
+  unlinkSync,
+  writeFileSync,
 } from "node:fs";
 import { dirname, join, normalize, resolve, sep } from "node:path";
 import { Actions } from "./server/src/actions";
@@ -714,6 +717,162 @@ async function serveStatic(pathname: string): Promise<Response> {
   );
 }
 
+// ---------- phone-uploaded segments ----------
+// The APK extracts the needed YouTube segment on-device (phone IP is
+// not bot-blocked like this server's) and uploads video+audio tracks
+// here. Stored under <cacheDir>/phone-segments/ with a JSON sidecar
+// that privileged.ts findPhoneSegment() reads. Auth is the existing
+// per-device ID model; size-capped; segments expire after 24h.
+
+const PHONE_SEG_DIR = join(
+  process.env.CLIPKARO_CACHE_DIR ?? join(DATA_DIR, "cache"),
+  "phone-segments",
+);
+const PHONE_SEG_MAX_BYTES = 60 * 1024 * 1024;
+const PHONE_SEG_TTL_MS = 24 * 60 * 60 * 1000;
+
+function cleanupPhoneSegments() {
+  try {
+    mkdirSync(PHONE_SEG_DIR, { recursive: true });
+    const now = Date.now();
+    for (const name of readdirSync(PHONE_SEG_DIR)) {
+      try {
+        const p = join(PHONE_SEG_DIR, name);
+        if (now - statSync(p).mtimeMs > PHONE_SEG_TTL_MS) unlinkSync(p);
+      } catch {
+        // best effort
+      }
+    }
+  } catch {
+    // best effort
+  }
+}
+
+interface PhoneSegMeta {
+  videoId: string;
+  deviceId: string;
+  startSec: number;
+  endSec: number;
+  segStartSec: number;
+  segEndSec: number;
+  audioSegStartSec: number;
+  height: number;
+  videoFile: string | null;
+  audioFile: string | null;
+  createdAt: number;
+}
+
+function readPhoneSegMetas(): PhoneSegMeta[] {
+  try {
+    return readdirSync(PHONE_SEG_DIR)
+      .filter((n) => n.endsWith(".json"))
+      .map((n) => {
+        try {
+          return JSON.parse(
+            readFileSync(join(PHONE_SEG_DIR, n), "utf8"),
+          ) as PhoneSegMeta;
+        } catch {
+          return null;
+        }
+      })
+      .filter((m): m is PhoneSegMeta => !!m && !!m.videoFile);
+  } catch {
+    return [];
+  }
+}
+
+async function handlePhoneSegment(req: Request, url: URL): Promise<Response> {
+  const q = url.searchParams;
+  if (req.method === "GET") {
+    // Status: does a covering segment already exist? (client glue
+    // skips re-extracting on the phone when it does)
+    const videoId = q.get("videoId") ?? "";
+    const start = Number(q.get("start"));
+    const end = Number(q.get("end"));
+    if (!/^[A-Za-z0-9_-]{11}$/.test(videoId) || !Number.isFinite(start) || !Number.isFinite(end))
+      return json({ error: "Bad request." }, 400);
+    const have = readPhoneSegMetas().some(
+      (m) =>
+        m.videoId === videoId &&
+        m.segStartSec <= start + 0.6 &&
+        m.segEndSec >= end - 0.6 &&
+        existsSync(join(PHONE_SEG_DIR, m.videoFile!)),
+    );
+    return json({ ok: true, have });
+  }
+  if (req.method !== "POST") return json({ error: "Not found." }, 404);
+
+  const videoId = q.get("videoId") ?? "";
+  const deviceId = q.get("deviceId") ?? "";
+  const kind = q.get("kind") ?? "";
+  const key = q.get("key") ?? "";
+  const startSec = Number(q.get("start"));
+  const endSec = Number(q.get("end"));
+  const segStartSec = Number(q.get("segStart"));
+  const segEndSec = Number(q.get("segEnd"));
+  const audioSegStartSec = Number(q.get("audioSegStart") ?? q.get("segStart"));
+  const height = Number(q.get("height") ?? 0);
+  if (
+    !/^[A-Za-z0-9_-]{11}$/.test(videoId) ||
+    !/^[A-Za-z0-9-]{8,80}$/.test(deviceId) ||
+    (kind !== "video" && kind !== "audio") ||
+    !/^[A-Za-z0-9-]{8,64}$/.test(key) ||
+    ![startSec, endSec, segStartSec, segEndSec].every(Number.isFinite) ||
+    endSec <= startSec ||
+    endSec - startSec > 400 ||
+    segStartSec > startSec + 1 ||
+    segEndSec < endSec - 1
+  )
+    return json({ error: "Bad segment request." }, 400);
+
+  const declared = Number(req.headers.get("content-length") ?? 0);
+  if (declared > PHONE_SEG_MAX_BYTES)
+    return json({ error: "Segment is too large." }, 413);
+  const bytes = Buffer.from(await req.arrayBuffer());
+  if (bytes.length < 1000) return json({ error: "Segment was empty." }, 400);
+  if (bytes.length > PHONE_SEG_MAX_BYTES)
+    return json({ error: "Segment is too large." }, 413);
+
+  cleanupPhoneSegments();
+  mkdirSync(PHONE_SEG_DIR, { recursive: true });
+  const fileName = `${key}.${kind === "video" ? "v.mp4" : "a.m4a"}`;
+  const tmpPath = join(PHONE_SEG_DIR, `${fileName}.tmp-${Date.now()}`);
+  writeFileSync(tmpPath, bytes);
+  renameSync(tmpPath, join(PHONE_SEG_DIR, fileName));
+
+  const metaPath = join(PHONE_SEG_DIR, `${key}.json`);
+  let meta: PhoneSegMeta | null = null;
+  try {
+    meta = JSON.parse(readFileSync(metaPath, "utf8")) as PhoneSegMeta;
+  } catch {
+    meta = null;
+  }
+  meta = {
+    videoId,
+    deviceId,
+    startSec,
+    endSec,
+    segStartSec,
+    segEndSec,
+    audioSegStartSec: Number.isFinite(audioSegStartSec)
+      ? audioSegStartSec
+      : segStartSec,
+    height: Number.isFinite(height) ? height : 0,
+    videoFile: kind === "video" ? fileName : (meta?.videoFile ?? null),
+    audioFile: kind === "audio" ? fileName : (meta?.audioFile ?? null),
+    createdAt: Date.now(),
+  };
+  writeFileSync(metaPath, JSON.stringify(meta));
+  console.log(
+    `[phone-segment] ${kind} ${videoId} ${startSec}-${endSec}s h=${meta.height} ${bytes.length}B complete=${!!(meta.videoFile && meta.audioFile)}`,
+  );
+  return json({
+    ok: true,
+    complete: !!(meta.videoFile && meta.audioFile),
+    sizeBytes: bytes.length,
+  });
+}
+
 const server = Bun.serve({
   port: PORT,
   hostname: HOST,
@@ -729,7 +888,7 @@ const server = Bun.serve({
         return json({
           ok: true,
           service: "clipkaro",
-          version: "fast-fallbacks-v2",
+          version: "phone-segment-v1",
           actions: Object.keys(actionMap).length,
           migrationsApplied,
           uptimeSec: Math.round(process.uptime()),
@@ -760,6 +919,8 @@ const server = Bun.serve({
           );
         }
       }
+      if (pathname === "/phone-segment")
+        return handlePhoneSegment(req, url);
       if (pathname.startsWith("/blobs/") && (req.method === "GET" || req.method === "HEAD")) {
         const key = pathname
           .slice("/blobs/".length)
