@@ -2643,14 +2643,11 @@ async function clipStep(
 
   const hook = clip.hook ?? job.hookTitle ?? "";
   const allCues = renderCues(job, clip, audio.mode, dubScript);
-  // Speed: two 720p parts render in parallel in one step (halves the
-  // step round-trips on long clips; segment bytes are already local).
-  // Best 1080, live capture and uploads stay single-part per step.
-  const batch =
-    job.quality !== "hd" && !job.isLive && job.platform !== "upload" &&
-    partIndex + 1 < partCount
-      ? [partIndex, partIndex + 1]
-      : [partIndex];
+  // Sequential parts only: two parallel 720p ffmpeg renders (plus a
+  // second client lane / background driver) OOM-restarted the 512MB
+  // hosted server mid-job and the library vanished. One part, one
+  // clip, one job at a time is slower but clips actually finish.
+  const batch = [partIndex];
   const renderPart = async (idx: number) => {
     const pStart = start + idx * partSec;
     const pEnd = Math.min(end, pStart + partSec);
@@ -2848,7 +2845,8 @@ async function joinClipInternal(
     } catch {
       keys = [];
     }
-    const fetched = await Promise.all(keys.map((key) => fetchBlobBytes(ctx, key)));
+    const fetched: (Uint8Array | null)[] = [];
+    for (const key of keys) fetched.push(await fetchBlobBytes(ctx, key));
     for (const bytes of fetched) {
       if (!bytes) {
         return step({

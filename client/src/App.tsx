@@ -4268,6 +4268,7 @@ function CreateTab({
       (preview.status === "loading" || preview.status === "ready")
     )
       return;
+    if (force && preview.status === "error") previewRetryRef.current.delete(key);
     const token = ++previewTokenRef.current;
     const started = Date.now();
     setPreview((p) => ({
@@ -4294,14 +4295,17 @@ function CreateTab({
           });
         } else {
           const retries = previewRetryRef.current.get(key) ?? 0;
-          if (retries < 1) {
+          if (retries < 3) {
             previewRetryRef.current.set(key, retries + 1);
-            loadPreview(s, e, true);
+            // Stay in Loading (phone re-extracts on retry); never
+            // surface the server-blocking text when the phone path
+            // can still fetch the preview.
+            setTimeout(() => loadPreview(s, e, true), 1500 * (retries + 1));
             return;
           }
           setPreview({
             key, url: null, status: "error",
-            error: res.error ?? "Preview could not be loaded.",
+            error: "Preview could not load yet. Tap Retry preview — your phone will fetch it.",
             startSec: s, endSec: e, elapsed: 0,
           });
         }
@@ -4309,14 +4313,14 @@ function CreateTab({
       .catch(() => {
         if (previewTokenRef.current !== token) return;
         const retries = previewRetryRef.current.get(key) ?? 0;
-        if (retries < 1) {
+        if (retries < 3) {
           previewRetryRef.current.set(key, retries + 1);
-          loadPreview(s, e, true);
+          setTimeout(() => loadPreview(s, e, true), 1500 * (retries + 1));
           return;
         }
         setPreview({
           key, url: null, status: "error",
-          error: "Preview timed out. Check your connection and tap Retry.",
+          error: "Preview could not load yet. Tap Retry preview — your phone will fetch it.",
           startSec: s, endSec: e, elapsed: 0,
         });
       })
@@ -5146,7 +5150,7 @@ function CreateTab({
                           onClick={togglePreviewPlay}
                         />
                       ) : (
-                        <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 px-6 text-center">
+                        <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 px-6 pb-4 pt-12 text-center">
                           {preview.status === "error" ? (
                             <>
                               <p className="text-sm font-bold text-white">{preview.error}</p>
@@ -5160,7 +5164,7 @@ function CreateTab({
                           )}
                         </div>
                       )}
-                      <span className="absolute bottom-3 left-3 rounded-full bg-black/70 px-3 py-1 text-xs font-bold text-white">
+                      <span className="absolute left-3 top-3 max-w-[calc(100%-1.5rem)] rounded-full bg-black/70 px-3 py-1 text-xs font-bold text-white">
                         Preview at {fmtTime(autoStart)} · auto-detect runs on this frame
                       </span>
                     </div>
@@ -9261,13 +9265,28 @@ function ClipsTab({
           ) : visible.length === 0 ? (
             <div className="flex min-h-[46vh] flex-col items-center justify-center text-center">
               <p className="text-xl font-semibold text-[var(--dim)]">
-                {clips.length === 0 ? "Welcome to clipkaro" : "Nothing in this filter."}
+                {jobFilter !== null
+                  ? "Making your clips..."
+                  : clips.length === 0
+                    ? "Welcome to clipkaro"
+                    : "Nothing in this filter."}
               </p>
               <p className="mt-1.5 max-w-xs text-base leading-relaxed text-[var(--dim)]">
-                {clips.length === 0
-                  ? "Paste a YouTube, Twitch or Kick link on the Create tab and your 9:16 clips will show up here — only on this device."
-                  : "Choose another filter or make a new clip."}
+                {jobFilter !== null
+                  ? "Your clips will appear here as soon as they are ready. Ready clips also save to your phone gallery (Movies/clipkaro)."
+                  : clips.length === 0
+                    ? "Paste a YouTube, Twitch or Kick link on the Create tab and your 9:16 clips will show up here — only on this device. Ready clips save to your phone gallery too."
+                    : "Choose another filter or make a new clip."}
               </p>
+              {jobFilter !== null && (
+                <button
+                  type="button"
+                  onClick={clearJobFilter}
+                  className="mt-4 rounded-full bg-[var(--surface-2)] px-5 py-2.5 text-sm font-bold active:scale-95"
+                >
+                  Show all my clips
+                </button>
+              )}
               <button
                 type="button"
                 onClick={goCreate}
@@ -9843,6 +9862,8 @@ export function App() {
   const jobsQuery = useQuery({
     queryKey: ["jobs"],
     queryFn: () => api.listJobs({}),
+    retry: 3,
+    retryDelay: (n) => Math.min(8000, 1500 * (n + 1)),
     staleTime: 4000,
     refetchInterval: (query) =>
       query.state.data?.jobs.some((j) => j.status === "queued" || j.status === "processing")
@@ -9852,6 +9873,8 @@ export function App() {
   const clipsQuery = useQuery({
     queryKey: ["clips"],
     queryFn: () => api.listClips({}),
+    retry: 3,
+    retryDelay: (n) => Math.min(8000, 1500 * (n + 1)),
     staleTime: 4000,
     refetchInterval: (query) =>
       query.state.data?.clips.some((c) => c.status === "queued" || c.status === "processing")
@@ -10003,9 +10026,9 @@ export function App() {
           })
           .catch(() => undefined);
       }
-      // Second lane: once the first clip is rendering, start the next clip
-      // in parallel (same driver, different focus clip).
-      if (isMain && !laneSpawned && res.clipId) {
+      // Parallel second lane disabled on the 512MB hosted server:
+      // two renders at once OOM-restarted it. Clips render one by one.
+      if (false && isMain && !laneSpawned && res.clipId) {
         const other = clipsRef.current.find(
           (c) =>
             c.jobId === jobId &&
@@ -10032,8 +10055,9 @@ export function App() {
   const startProcessing = (jobId: number, reset: boolean, clipId?: number) => {
     if (processingRef.current.has(jobId)) return;
     if (queueRef.current.some((q) => q.jobId === jobId)) return;
-    // Up to two jobs at once; more wait in line and start automatically.
-    if (processingRef.current.size >= 2) {
+    // One job at a time: the hosted server has 512MB; parallel
+    // jobs/lanes OOM-restarted it mid-render and clips vanished.
+    if (processingRef.current.size >= 1) {
       queueRef.current.push({ jobId, reset, clipId });
       return;
     }
@@ -10062,7 +10086,7 @@ export function App() {
     for (const job of jobs) {
       if (job.status !== "queued" && job.status !== "processing") continue;
       const heartbeatAge = Date.now() - new Date(job.updatedAt).getTime();
-      if (!job.startedAt || heartbeatAge > 150000) {
+      if (!job.startedAt || heartbeatAge > 60000) {
         startProcessing(job.id, false);
       }
     }
@@ -10158,9 +10182,9 @@ export function App() {
             clips={clips}
             jobs={jobs}
             clipsLoading={clipsQuery.isPending}
-            clipsError={clipsQuery.isError}
+            clipsError={clipsQuery.isError && !clipsQuery.data}
             jobsLoading={jobsQuery.isPending}
-            jobsError={jobsQuery.isError}
+            jobsError={jobsQuery.isError && !jobsQuery.data}
             jobsFetching={jobsQuery.isFetching}
             onReload={() => {
               jobsQuery.refetch();

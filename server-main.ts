@@ -467,6 +467,20 @@ function requestOrigin(req: Request): string {
   return `http://127.0.0.1:${PORT}`;
 }
 
+const HEAVY_CONTRACTS = new Set([
+  "renderClip", "previewSegment", "layoutFrame", "concatParts",
+  "dubVoice", "downloadChunk", "filmstrip", "makeCover",
+]);
+let heavyChain: Promise<unknown> = Promise.resolve();
+function runHeavy<T>(name: string, fn: () => Promise<T>): Promise<T> {
+  const run = heavyChain.then(fn, fn);
+  heavyChain = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
+
 function makeCtx(origin: string) {
   return {
     db: () => db,
@@ -488,20 +502,27 @@ function makeCtx(origin: string) {
       if (!fn) throw new Error(`Unknown privileged contract: ${name || "(unnamed)"}`);
       const parsed = contract.request ? contract.request.parse(args) : args;
       const timeoutMs = contract.timeoutMs ?? 180_000;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      try {
-        return await Promise.race([
-          fn(parsed),
-          new Promise((_, reject) => {
-            timer = setTimeout(
-              () => reject(new Error(`Clip engine step timed out (${name}).`)),
-              timeoutMs,
-            );
-          }),
-        ]);
-      } finally {
-        if (timer) clearTimeout(timer);
-      }
+      const runOnce = async () => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          return await Promise.race([
+            fn(parsed),
+            new Promise((_, reject) => {
+              timer = setTimeout(
+                () => reject(new Error(`Clip engine step timed out (${name}).`)),
+                timeoutMs,
+              );
+            }),
+          ]);
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      };
+      // 512MB host: heavy ffmpeg/yt-dlp work runs ONE at a time,
+      // whoever asked (client lane, background driver, preview).
+      // Parallel renders OOM-restarted the instance mid-job.
+      if (!HEAVY_CONTRACTS.has(name)) return runOnce();
+      return runHeavy(name, runOnce);
     },
   };
 }
@@ -531,7 +552,7 @@ async function dispatch(
 const activeDrivers = new Set<number>();
 const driverQueue: (() => Promise<void>)[] = [];
 let runningDrivers = 0;
-const MAX_DRIVERS = 2;
+const MAX_DRIVERS = 1; // 512MB host: one render driver at a time
 const spawnCounts = new Map<number, number>();
 
 function pumpDrivers() {
@@ -955,10 +976,9 @@ async function handlePhoneSegment(req: Request, url: URL): Promise<Response> {
   )
     return json({ error: "Bad segment request." }, 400);
 
-  const declared = Number(req.headers.get("content-length") ?? 0);
-  if (declared > PHONE_SEG_MAX_BYTES)
-    return json({ error: "Segment is too large." }, 413);
-  const bytes = Buffer.from(await req.arrayBuffer());
+  const capped = await readBodyCapped(req, PHONE_SEG_MAX_BYTES);
+  if (capped === null) return json({ error: "Segment is too large." }, 413);
+  const bytes = capped;
   if (bytes.length < 1000) return json({ error: "Segment was empty." }, 400);
   if (bytes.length > PHONE_SEG_MAX_BYTES)
     return json({ error: "Segment is too large." }, 413);
@@ -1427,7 +1447,7 @@ const server = Bun.serve({
         return json({
           ok: true,
           service: "clipkaro",
-          version: "phone-segment-v8",
+          version: "phone-segment-v9",
           phoneCaptions: true,
           phoneDebugPersist: true,
           clipRetention: "no-ttl",
@@ -1483,6 +1503,50 @@ const server = Bun.serve({
     }
   },
 });
+
+// Restart resume: jobs/clips left queued/processing by a restart
+// (OOM/deploy/sleep) resume automatically instead of vanishing or
+// sitting in Making forever. Sequential, one job at a time; the
+// client lane may also drive — processStep driver-claim + the heavy
+// mutex keep that safe. Phone segments may need re-upload after a
+// disk wipe: the client's job watcher re-extracts on listClips.
+async function resumeStuckJobs(): Promise<void> {
+  try {
+    const origin = PUBLIC_BASE_URL || `http://127.0.0.1:${PORT}`;
+    const stuck = sqlite
+      .query(
+        "SELECT id, device_id FROM jobs WHERE status IN ('queued','processing') AND device_id IS NOT NULL ORDER BY id",
+      )
+      .all() as { id: number; device_id: string }[];
+    if (stuck.length === 0) return;
+    console.log(`[resume] ${stuck.length} stuck job(s) after boot: ${stuck.map((j) => j.id).join(",")}`);
+    for (const job of stuck) {
+      for (let stepNo = 0; stepNo < 120; stepNo++) {
+        const res = (await dispatch(
+          "processStep",
+          { deviceId: job.device_id, jobId: job.id, heldParts: [] },
+          origin,
+        ).catch((e) => {
+          console.error(`[resume] job ${job.id} step failed:`, (e as Error).message);
+          return null;
+        })) as { done?: boolean; needsJoin?: boolean; clipId?: number; note?: string } | null;
+        if (!res) break;
+        if (res.needsJoin && res.clipId)
+          await dispatch(
+            "joinClip",
+            { deviceId: job.device_id, clipId: res.clipId, partsBase64: [] },
+            origin,
+          ).catch(() => undefined);
+        if (res.done) break;
+        await Bun.sleep(500);
+      }
+      console.log(`[resume] job ${job.id} drive finished`);
+    }
+  } catch (e) {
+    console.error("[resume] failed:", (e as Error).message);
+  }
+}
+setTimeout(() => void resumeStuckJobs(), 3000);
 
 console.log(
   `clipkaro hosted server on http://${HOST}:${server.port} ` +

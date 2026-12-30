@@ -4994,8 +4994,9 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
           : videoFilter,
         "-map", "[v]",
         "-map", audioChains.length ? "[aout]" : `${silentIdx}:a`,
-        "-threads", "0",
-        "-filter_threads", "0",
+        "-threads", "2",
+        "-filter_threads", "1",
+        "-filter_complex_threads", "1",
         "-c:v", "libx264",
         // veryfast + CRF 18-22 (was ultrafast/zerolatency CRF 25-30,
         // which smeared the upscaled facecam crop). veryfast keeps
@@ -5150,7 +5151,7 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
           linePaths[i] = out;
         }
       };
-      await Promise.all([worker(), worker(), worker(), worker()]);
+      await Promise.all([worker(), worker()]);
       if (firstError) return fail(firstError);
       const durations = await Promise.all(
         linePaths.map((p) => probeDuration(p!)),
@@ -5657,7 +5658,7 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
       console.log(`[previewSegment] ${bytes ? "ok" : "fail"} ${Date.now() - started}ms urls=${urls.length}`);
       if (!bytes)
         return fail(
-          "Preview could not be loaded because YouTube is blocking video download from this server right now. You can still pick the moment and layout — or upload the video from your phone.",
+          "Preview could not load yet. Tap Retry preview — your phone will fetch it.",
         );
       return {
         ok: true,

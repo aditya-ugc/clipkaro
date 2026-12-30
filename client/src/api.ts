@@ -154,6 +154,7 @@ const extractCache = new Map<string, Promise<boolean>>();
 // Clips already force-re-extracted once for missing sound (per session).
 const forceExtractedClips = new Set<number>();
 const extractFailedAt = new Map<string, number>();
+const extractVerifiedAt = new Map<string, number>();
 let extractRunning = false;
 const extractQueue: {
   prefetch: boolean;
@@ -205,7 +206,7 @@ async function serverHasSegment(
 ): Promise<boolean> {
   try {
     const res = await fetch(
-      `./phone-segment?videoId=${videoId}&start=${Math.floor(startSec)}&end=${Math.ceil(endSec)}&height=${height}`,
+      `./phone-segment?videoId=${videoId}&start=${Math.floor(startSec)}&end=${Math.ceil(endSec)}&height=${height}&deviceId=${encodeURIComponent(getDeviceId())}`,
       { signal: AbortSignal.timeout(8000) },
     );
     if (!res.ok) return false;
@@ -241,7 +242,26 @@ function extractOnPhone(
     extractFailedAt.delete(key);
   }
   const cached = extractCache.get(key);
-  if (cached) return cached;
+  if (cached) {
+    // A cached success is only true while the server still holds the
+    // segment. Render restarts wipe its disk: without re-checking,
+    // preview/render glue believed the segment was uploaded forever
+    // and the server fell back to its bot-blocked download (the
+    // 2026-12-30 20:05 auto-preview failure). Re-verify stale
+    // successes against the server; missing -> extract again.
+    if (Date.now() - (extractVerifiedAt.get(key) ?? 0) < 20_000) return cached;
+    return cached.then(async (ok) => {
+      if (!ok) return ok;
+      if (await serverHasSegment(videoId, start, end, height)) {
+        extractVerifiedAt.set(key, Date.now());
+        return true;
+      }
+      reportDebug({ event: "extract-cache-stale", videoId, start, end, height });
+      extractCache.delete(key);
+      extractVerifiedAt.delete(key);
+      return extractOnPhone(url, start, end, height, { force: true });
+    });
+  }
   const failedAt = extractFailedAt.get(key) ?? 0;
   if (!force && Date.now() - failedAt < 60_000) return Promise.resolve(false);
   // Prefetch is opportunistic: only when the phone is idle. Skipping
@@ -287,8 +307,10 @@ function extractOnPhone(
   const job = (async (): Promise<boolean> => {
     // Already on the server (e.g. an earlier prefetch covered this
     // range): answer without queueing behind an unrelated extraction.
-    if (!force && (await serverHasSegment(videoId, start, end, height)))
+    if (!force && (await serverHasSegment(videoId, start, end, height))) {
+      extractVerifiedAt.set(key, Date.now());
       return true;
+    }
     // A real request may have started while we checked: prefetch yields.
     if (prefetch && extractBusy()) {
       reportDebug({ event: "prefetch-skip-busy", videoId, start, end, height });
@@ -298,13 +320,16 @@ function extractOnPhone(
       // Re-check at the front of the queue: a covering segment may
       // have landed while this task waited. (Skipped when forced:
       // the covering segment is exactly the sound-less one.)
-      if (!force && (await serverHasSegment(videoId, start, end, height)))
+      if (!force && (await serverHasSegment(videoId, start, end, height))) {
+        extractVerifiedAt.set(key, Date.now());
         return true;
+      }
       return nativeRun();
     });
   })();
   const tracked = job.then(
     (ok) => {
+      if (ok) extractVerifiedAt.set(key, Date.now());
       if (!ok) {
         // A failed/skipped prefetch must not poison the 60s failure
         // window for a later real request on the same range.
@@ -913,6 +938,40 @@ export function isClipSavedOnPhone(clip: {
   );
 }
 
+// Last-good library snapshot: a server restart / wake must never
+// turn My clips into an error screen or an empty Welcome page.
+// listClips/listJobs results are snapshotted per device; on network
+// failure after retries the snapshot is served (the next successful
+// poll replaces it). Only stored when non-empty, so a genuinely
+// fresh library still starts empty.
+function snapshotKey(action: string): string {
+  return `clipkaro-snapshot-${action}-${getDeviceId()}`;
+}
+function saveSnapshot(action: string, result: unknown): void {
+  try {
+    const rows = (result as Record<string, unknown> | null)?.[
+      action === "listClips" ? "clips" : "jobs"
+    ];
+    if (!Array.isArray(rows) || rows.length === 0) return;
+    localStorage.setItem(
+      snapshotKey(action),
+      JSON.stringify({ at: Date.now(), result }),
+    );
+  } catch { /* snapshot is best-effort */ }
+}
+function loadSnapshot(action: string): unknown | null {
+  try {
+    const raw = localStorage.getItem(snapshotKey(action));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { at?: number; result?: unknown };
+    if (!parsed.result || Date.now() - (parsed.at ?? 0) > 7 * 24 * 3600_000)
+      return null;
+    return parsed.result;
+  } catch {
+    return null;
+  }
+}
+
 // Inject deviceId into every call so no call site can forget it.
 export const api = new Proxy(rawApi, {
   get(target, prop, receiver) {
@@ -931,11 +990,15 @@ export const api = new Proxy(rawApi, {
           if (action === "getPreviewSegment") {
             const start = Number(args.startSec ?? 0);
             const end = Math.min(Number(args.endSec ?? start + 15), start + 15);
+            const vid = youtubeId(String(args.url ?? ""));
+            if (vid) extractFailedAt.delete(`${vid}|${Math.floor(start)}|${Math.ceil(end)}|360`);
             // 360p preview: roughly half the bytes of 480p on slow
             // nets; the render still uses the clip's real quality.
             await extractOnPhone(String(args.url ?? ""), start, end, 360);
           } else if (action === "getLayoutFrame") {
             const at = Number(args.atSec ?? 0);
+            const vid = youtubeId(String(args.url ?? ""));
+            if (vid) extractFailedAt.delete(`${vid}|${Math.floor(at)}|${Math.ceil(at + 6)}|360`);
             await extractOnPhone(String(args.url ?? ""), at, at + 6, 360);
           } else if (action === "createJob") {
             const ranges = Array.isArray(args.ranges)
@@ -963,14 +1026,37 @@ export const api = new Proxy(rawApi, {
         result = await fn({ deviceId: getDeviceId(), ...args });
       } catch (err) {
         // Network failure is usually the free-tier server still
-        // waking (or a proxy 502 during wake): ping /health to
-        // finish the wake, then retry ONCE. createJob is excluded
-        // (non-idempotent: a lost response could double-create).
+        // waking, restarting (OOM/deploy), or a proxy 502 during
+        // wake: ping /health to finish the wake, retry with
+        // backoff. createJob is excluded (non-idempotent: a lost
+        // response could double-create). Library reads fall back
+        // to the last-good snapshot instead of an error screen.
         if (action === "createJob") throw err;
-        reportDebug({ event: "api-retry-wake", action });
-        await pingHealth();
-        result = await fn({ deviceId: getDeviceId(), ...args });
+        let lastErr: unknown = err;
+        let recovered = false;
+        for (let attempt = 0; attempt < 3 && !recovered; attempt++) {
+          reportDebug({ event: "api-retry-wake", action, attempt });
+          await pingHealth(45_000);
+          await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
+          try {
+            result = await fn({ deviceId: getDeviceId(), ...args });
+            recovered = true;
+          } catch (e) {
+            lastErr = e;
+          }
+        }
+        if (!recovered) {
+          if (action === "listClips" || action === "listJobs") {
+            const snap = loadSnapshot(action);
+            if (snap) {
+              reportDebug({ event: "library-snapshot-served", action });
+              result = snap;
+            } else throw lastErr;
+          } else throw lastErr;
+        }
       }
+      if (action === "listClips" || action === "listJobs")
+        saveSnapshot(action, result);
       // Mute-clip guard: the render refused a video-only phone
       // segment ("sound track has not arrived..."). Force ONE fresh
       // phone extraction for that clip's range so the next step
