@@ -23,16 +23,16 @@
 
 :root {
   color-scheme: dark;
-  --bg: #071426;
-  --surface: #0e1e38;
-  --surface-2: #1a3050;
-  --text: #f2f7ff;
-  --dim: #93a7c4;
-  --border: #1e3556;
-  --accent: #2f7cff;
-  --on-accent: #ffffff;
+  --bg: #060e11;
+  --surface: #0d1a1e;
+  --surface-2: #15262b;
+  --text: #f4fbf9;
+  --dim: #8fa8a3;
+  --border: #1d3238;
+  --accent: #2dd4bf;
+  --on-accent: #03211c;
   --alert: #f87171;
-  --radius: 16px;
+  --radius: 14px;
   --teal: #2dd4bf;
   --sky: #60a5fa;
   --space-surface: var(--surface);
@@ -66,7 +66,7 @@ body {
   100% { background-position: 200% 0; }
 }
 .shimmer {
-  background: linear-gradient(100deg, var(--surface-2) 40%, #1e3556 50%, var(--surface-2) 60%);
+  background: linear-gradient(100deg, var(--surface-2) 40%, #1d3238 50%, var(--surface-2) 60%);
   background-size: 200% 100%;
   animation: shimmer 1.8s linear infinite;
 }
