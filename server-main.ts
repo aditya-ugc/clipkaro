@@ -388,8 +388,22 @@ const handlerMap = handlers as unknown as Record<
 
 function requestOrigin(req: Request): string {
   if (PUBLIC_BASE_URL) return PUBLIC_BASE_URL;
-  const host = req.headers.get("x-forwarded-host") ?? req.headers.get("host");
-  const proto = req.headers.get("x-forwarded-proto") ?? "http";
+  // Behind a proxy these can be comma lists ("https, http"); only
+  // the first hop is the public origin. Using the raw value built
+  // invalid blob URLs, and an http:// origin made the APK's
+  // https-only clip auto-save silently reject every clip (the
+  // client now also rewrites blob URLs onto the page origin).
+  const host = (req.headers.get("x-forwarded-host") ?? req.headers.get("host"))
+    ?.split(",")[0]
+    ?.trim();
+  let proto = (req.headers.get("x-forwarded-proto") ?? "http")
+    .split(",")[0]!
+    .trim()
+    .toLowerCase();
+  if (proto !== "https" && proto !== "http") proto = "http";
+  // Render (and most PaaS) terminate TLS at the edge: a public
+  // *.onrender.com host is always https even if a hop says http.
+  if (host?.endsWith(".onrender.com")) proto = "https";
   if (host) return `${proto}://${host}`;
   return `http://127.0.0.1:${PORT}`;
 }
@@ -659,13 +673,49 @@ async function serveBlob(req: Request, key: string): Promise<Response> {
   if (!(await file.exists())) return json({ error: "Not found." }, 404);
   const size = file.size;
   const type = blobContentType(key, path);
-  const range = req.headers.get("range");
+  // ETag/Last-Modified let Android DownloadManager (the APK auto-save
+  // fallback) validate a resumed download instead of restarting or
+  // failing it; content-disposition gives manual downloads a real
+  // filename. ?download=1 forces attachment, plain GET stays inline
+  // so the in-app player keeps streaming it.
+  let mtimeMs = 0;
+  try {
+    mtimeMs = statSync(path).mtimeMs;
+  } catch {
+    // size-only etag still works
+  }
+  const etag = `"${size.toString(36)}-${Math.floor(mtimeMs).toString(36)}"`;
+  const fileName = (key.split("/").pop() ?? "clip.mp4").replace(
+    /[^A-Za-z0-9._-]/g,
+    "-",
+  );
+  const wantDownload = new URL(req.url).searchParams.get("download") === "1";
   const baseHeaders: Record<string, string> = {
     "content-type": type,
     "accept-ranges": "bytes",
     "cache-control": "private, max-age=86400",
+    etag,
+    ...(mtimeMs
+      ? { "last-modified": new Date(mtimeMs).toUTCString() }
+      : {}),
+    "content-disposition": `${wantDownload ? "attachment" : "inline"}; filename="${fileName}"`,
   };
-  if (range) {
+  const ifNoneMatch = req.headers.get("if-none-match");
+  if (
+    ifNoneMatch &&
+    ifNoneMatch
+      .split(",")
+      .map((v) => v.trim().replace(/^W\//, ""))
+      .includes(etag)
+  )
+    return new Response(null, { status: 304, headers: baseHeaders });
+  const range = req.headers.get("range");
+  // If-Range: only honour the range when the validator still matches,
+  // otherwise send the whole file (a resumed save must never splice
+  // bytes from two different renders).
+  const ifRange = req.headers.get("if-range");
+  const rangeUsable = !ifRange || ifRange.trim().replace(/^W\//, "") === etag;
+  if (range && rangeUsable) {
     const m = range.match(/bytes=(\d*)-(\d*)/);
     if (m) {
       let start = m[1] ? Number(m[1]) : 0;
@@ -679,9 +729,9 @@ async function serveBlob(req: Request, key: string): Promise<Response> {
       if (start > end || start >= size)
         return new Response(null, {
           status: 416,
-          headers: { "content-range": `bytes */${size}` },
+          headers: { "content-range": `bytes */${size}`, etag },
         });
-      return new Response(file.slice(start, end + 1), {
+      return new Response(req.method === "HEAD" ? null : file.slice(start, end + 1), {
         status: 206,
         headers: {
           ...baseHeaders,
@@ -1318,11 +1368,11 @@ const server = Bun.serve({
         return json({
           ok: true,
           service: "clipkaro",
-          version: "phone-segment-v5",
+          version: "phone-segment-v6",
           phoneCaptions: true,
           phoneDebugPersist: true,
           clipRetention: "no-ttl",
-          clipAutoSaveToPhone: true,
+          clipAutoSaveToPhone: "v2-mediastore-retry",
           actions: Object.keys(actionMap).length,
           migrationsApplied,
           uptimeSec: Math.round(process.uptime()),
