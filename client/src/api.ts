@@ -140,6 +140,92 @@ function reportDebug(data: Record<string, unknown>): void {
   } catch { /* diagnostics only */ }
 }
 
+// ---------- glue dedupe policy (loop-spam fix) ----------
+//
+// listClips now polls every 1s while a clip is making, and the same
+// pending clips are re-scanned by that poll, the job watcher,
+// processStep glue (before AND after each step) and focus/online
+// rescans. All of those paths funnel into extractOnPhone /
+// ensurePhoneTts, so dedupe lives there, keyed by extract range /
+// TTS line hash:
+//
+//   * in-flight promise maps: concurrent scans for the same
+//     range/hash (or a range covered by an in-flight larger/higher
+//     extraction) share ONE promise — no second bridge call, no
+//     second have-check fetch;
+//   * session success cache: a range/hash verified present on the
+//     server is trusted for the whole session by BACKGROUND scans
+//     (listClips scan, watcher, post-step glue, prefetch) — they
+//     never re-check, re-extract or re-synthesize it. FOREGROUND
+//     calls (preview/layout/createJob/processStep focus/rerender/
+//     previewDub/voiceSample) re-verify against the server at most
+//     once per SUCCESS_RECHECK_MS, because a Render restart wipes
+//     the server disk and the foreground step is about to depend on
+//     those bytes;
+//   * have-checks are tri-state: true / false (definitive) /
+//     "unknown" (network error, timeout, non-OK). Unknown NEVER
+//     triggers a re-extract/re-synth of something already verified
+//     — the old code treated every have-check hiccup as "missing"
+//     and re-uploaded the whole segment / every dub line, looping
+//     whenever the busy server answered slowly. A definitive false
+//     for a previously verified item means the disk was wiped, so
+//     all session successes are dropped and re-checked (have-check
+//     first — present items cost one fetch, not a re-upload);
+//   * failure cooldown (FAILURE_COOLDOWN_MS) is respected by every
+//     path — preview/layout no longer delete it, retryJob clears
+//     only its own job's clips. Prefetch that actually attempted
+//     and failed cools down too; prefetch skipped for busyness
+//     leaves no trace;
+//   * phone-debug is only posted for actual work (native bridge
+//     call, result, failure) or throttled per key — deduped scans
+//     post nothing.
+const SUCCESS_RECHECK_MS = 60_000;
+const FAILURE_COOLDOWN_MS = 60_000;
+const HAVE_UNKNOWN_RETRY_MS = 30_000;
+const HAVE_FALSE_CACHE_MS = 5_000;
+const SCAN_SIGNATURE_TTL_MS = 20_000;
+
+type HaveState = boolean | "unknown";
+
+// At most 4 have-check fetches at once (a foreground dub re-verify
+// touches up to 40 lines; the busy server does not need the burst).
+let haveCheckRunning = 0;
+const haveCheckQueue: (() => void)[] = [];
+async function limitHaveCheck<T>(run: () => Promise<T>): Promise<T> {
+  if (haveCheckRunning >= 4)
+    await new Promise<void>((resolve) => haveCheckQueue.push(resolve));
+  haveCheckRunning += 1;
+  try {
+    return await run();
+  } finally {
+    haveCheckRunning -= 1;
+    haveCheckQueue.shift()?.();
+  }
+}
+
+const debugThrottledAt = new Map<string, number>();
+function reportDebugThrottled(
+  key: string,
+  data: Record<string, unknown>,
+  ttlMs = 300_000,
+): void {
+  const now = Date.now();
+  if (now - (debugThrottledAt.get(key) ?? 0) < ttlMs) return;
+  debugThrottledAt.set(key, now);
+  if (debugThrottledAt.size > 200) debugThrottledAt.clear();
+  reportDebug(data);
+}
+
+// Cheap stable signature for scan dedupe (clip sets / dub scripts).
+function fnvHash(text: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(36);
+}
+
 function nativeBridge(): ClipkaroNative | null {
   try {
     return typeof window !== "undefined" && window.ClipkaroNative
@@ -160,8 +246,12 @@ function youtubeId(url: unknown): string | null {
 }
 
 // One extraction at a time on the phone (slow net + radio), deduped by
-// video+range+height. Failures are remembered briefly so a blocked
-// extraction does not stall every retry of the step machine.
+// video+range+height — see the glue dedupe policy above. A verified
+// covering segment (same video, range covering the request, height
+// >= requested, e.g. the 360p preview segment for a layout frame, or
+// a 720p render segment for a preview inside it) satisfies the
+// request with no bridge call: the server's own segment lookup is
+// covering+height-aware the same way.
 //
 // Priority: real requests (preview/layout/createJob/processStep) jump
 // ahead of any queued prefetch; a prefetch only runs when the phone is
@@ -170,11 +260,30 @@ function youtubeId(url: unknown): string | null {
 // already-running prefetch cannot be cancelled through the bridge, but
 // it is a small 360p/15s segment and a real request for the same range
 // dedupes onto that very promise.
-const extractCache = new Map<string, Promise<boolean>>();
+interface ExtractRange {
+  videoId: string;
+  start: number;
+  end: number;
+  height: number;
+}
+const extractInFlight = new Map<
+  string,
+  { promise: Promise<boolean>; range: ExtractRange; force: boolean }
+>();
+// Session successes, keyed like extractInFlight; `at` = last time the
+// server confirmed (have-check) or the phone uploaded this range.
+const extractVerifiedRanges = new Map<string, ExtractRange & { at: number }>();
 // Clips already force-re-extracted once for missing sound (per session).
 const forceExtractedClips = new Set<number>();
 const extractFailedAt = new Map<string, number>();
-const extractVerifiedAt = new Map<string, number>();
+// Prefetch-attempted failures cool down background/prefetch retries,
+// but one foreground request may still try immediately (the user
+// tapping preview should not wait out a speculative prefetch's
+// failure); if that attempt fails it becomes a full cooldown.
+const extractPrefetchFailedAt = new Map<string, number>();
+const extractHaveInFlight = new Map<string, Promise<HaveState>>();
+const extractHaveFalseAt = new Map<string, number>();
+const extractHaveRetryAt = new Map<string, number>();
 let extractRunning = false;
 const extractQueue: {
   prefetch: boolean;
@@ -218,23 +327,73 @@ function enqueueExtract(
   });
 }
 
-async function serverHasSegment(
-  videoId: string,
-  startSec: number,
-  endSec: number,
-  height: number,
-): Promise<boolean> {
-  try {
-    const res = await fetch(
-      `./phone-segment?videoId=${videoId}&start=${Math.floor(startSec)}&end=${Math.ceil(endSec)}&height=${height}&deviceId=${encodeURIComponent(getDeviceId())}`,
-      { signal: AbortSignal.timeout(8000) },
-    );
-    if (!res.ok) return false;
-    const data = (await res.json()) as { have?: boolean };
-    return data.have === true;
-  } catch {
-    return false;
+function extractKey(r: ExtractRange): string {
+  return `${r.videoId}|${r.start}|${r.end}|${r.height}`;
+}
+
+function rangeCovers(big: ExtractRange, small: ExtractRange): boolean {
+  return (
+    big.videoId === small.videoId &&
+    big.start <= small.start &&
+    big.end >= small.end &&
+    big.height >= small.height
+  );
+}
+
+function coveringVerifiedRange(
+  want: ExtractRange,
+): (ExtractRange & { at: number }) | null {
+  for (const verified of extractVerifiedRanges.values())
+    if (rangeCovers(verified, want)) return verified;
+  return null;
+}
+
+function markExtractVerified(range: ExtractRange): void {
+  extractVerifiedRanges.set(extractKey(range), { ...range, at: Date.now() });
+  if (extractVerifiedRanges.size > 200) {
+    // Drop oldest successes; they re-verify via have-check if needed.
+    const oldest = [...extractVerifiedRanges.entries()]
+      .sort((a, b) => a[1].at - b[1].at)
+      .slice(0, 50);
+    for (const [key] of oldest) extractVerifiedRanges.delete(key);
   }
+}
+
+// Tri-state server check, deduped in-flight per range and with a
+// short definitive-false cache (queue-front re-checks). Errors are
+// "unknown", never "missing".
+function serverHasSegment(range: ExtractRange): Promise<HaveState> {
+  const key = extractKey(range);
+  const inFlight = extractHaveInFlight.get(key);
+  if (inFlight) return inFlight;
+  if (Date.now() - (extractHaveFalseAt.get(key) ?? 0) < HAVE_FALSE_CACHE_MS)
+    return Promise.resolve(false);
+  const job = limitHaveCheck(async (): Promise<HaveState> => {
+    try {
+      const res = await fetch(
+        `./phone-segment?videoId=${range.videoId}&start=${range.start}&end=${range.end}&height=${range.height}&deviceId=${encodeURIComponent(getDeviceId())}`,
+        { signal: AbortSignal.timeout(8000) },
+      );
+      if (!res.ok) return "unknown";
+      const data = (await res.json()) as { have?: unknown };
+      if (data.have === true) {
+        extractHaveFalseAt.delete(key);
+        return true;
+      }
+      if (data.have === false) {
+        extractHaveFalseAt.set(key, Date.now());
+        return false;
+      }
+      return "unknown";
+    } catch {
+      return "unknown";
+    }
+  });
+  extractHaveInFlight.set(key, job);
+  void job.finally(() => {
+    if (extractHaveInFlight.get(key) === job) extractHaveInFlight.delete(key);
+  });
+  return job;
 }
 
 function extractOnPhone(
@@ -242,55 +401,80 @@ function extractOnPhone(
   startSec: number,
   endSec: number,
   height: number,
-  opts?: { prefetch?: boolean; force?: boolean },
+  opts?: { prefetch?: boolean; force?: boolean; background?: boolean },
 ): Promise<boolean> {
   const prefetch = opts?.prefetch === true;
+  // Background scans trust session successes; foreground re-verifies
+  // a stale success at most once per SUCCESS_RECHECK_MS.
+  const background = prefetch || opts?.background === true;
   // Force: the server holds a VIDEO-ONLY segment for this range (its
   // status check cannot tell — it only sees the video file), so the
   // usual "already have it" shortcut must be skipped and the phone
   // must extract again, this time uploading the sound track too.
+  // Only the mute-clip guard uses it, once per clip per session.
   const force = opts?.force === true;
   const bridge = nativeBridge();
   const videoId = youtubeId(url);
-  reportDebug({ event: "extract-request", bridge: !!bridge, videoId, startSec, endSec, height, prefetch });
   if (!bridge || !videoId || endSec <= startSec) return Promise.resolve(false);
-  const start = Math.max(0, Math.floor(startSec));
-  const end = Math.ceil(endSec);
-  const key = `${videoId}|${start}|${end}|${height}`;
+  const range: ExtractRange = {
+    videoId,
+    start: Math.max(0, Math.floor(startSec)),
+    end: Math.ceil(endSec),
+    height,
+  };
+  const key = extractKey(range);
+
   if (force) {
-    extractCache.delete(key);
-    extractFailedAt.delete(key);
+    const existing = extractInFlight.get(key);
+    if (existing?.force) return existing.promise;
+    if (existing)
+      return existing.promise.then(() =>
+        extractOnPhone(url, range.start, range.end, height, { force: true }),
+      );
+  } else {
+    // In-flight dedupe: exact range, or a covering extraction already
+    // running/queued (preview segment reused for a layout frame etc).
+    for (const entry of extractInFlight.values())
+      if (rangeCovers(entry.range, range)) return entry.promise;
+    const covering = coveringVerifiedRange(range);
+    if (covering) {
+      if (background || Date.now() - covering.at < SUCCESS_RECHECK_MS)
+        return Promise.resolve(true);
+      if (Date.now() < (extractHaveRetryAt.get(key) ?? 0))
+        return Promise.resolve(true); // have-check recently errored; trust cache
+      // Foreground + stale success: fall through to ONE deduped
+      // have-check below; only a definitive "missing" re-extracts.
+    }
+    if (Date.now() - (extractFailedAt.get(key) ?? 0) < FAILURE_COOLDOWN_MS)
+      return Promise.resolve(false);
+    if (
+      background &&
+      Date.now() - (extractPrefetchFailedAt.get(key) ?? 0) < FAILURE_COOLDOWN_MS
+    )
+      return Promise.resolve(false);
+    // Prefetch is opportunistic: only when the phone is idle. Skipping
+    // leaves no cache/failure trace, so a later real request for this
+    // range still extracts normally.
+    if (prefetch && extractBusy()) {
+      reportDebugThrottled(`prefetch-skip:${key}`, {
+        event: "prefetch-skip-busy",
+        ...range,
+      });
+      return Promise.resolve(false);
+    }
   }
-  const cached = extractCache.get(key);
-  if (cached) {
-    // A cached success is only true while the server still holds the
-    // segment. Render restarts wipe its disk: without re-checking,
-    // preview/render glue believed the segment was uploaded forever
-    // and the server fell back to its bot-blocked download (the
-    // 2026-12-30 20:05 auto-preview failure). Re-verify stale
-    // successes against the server; missing -> extract again.
-    if (Date.now() - (extractVerifiedAt.get(key) ?? 0) < 20_000) return cached;
-    return cached.then(async (ok) => {
-      if (!ok) return ok;
-      if (await serverHasSegment(videoId, start, end, height)) {
-        extractVerifiedAt.set(key, Date.now());
-        return true;
-      }
-      reportDebug({ event: "extract-cache-stale", videoId, start, end, height });
-      extractCache.delete(key);
-      extractVerifiedAt.delete(key);
-      return extractOnPhone(url, start, end, height, { force: true });
-    });
+
+  if (force) {
+    // The covering segment is the soundless one: forget it so later
+    // ensures re-extract (after cooldown if this attempt fails)
+    // instead of trusting it as a session success.
+    for (const [verifiedKey, verified] of extractVerifiedRanges)
+      if (rangeCovers(verified, range)) extractVerifiedRanges.delete(verifiedKey);
   }
-  const failedAt = extractFailedAt.get(key) ?? 0;
-  if (!force && Date.now() - failedAt < 60_000) return Promise.resolve(false);
-  // Prefetch is opportunistic: only when the phone is idle. Skipping
-  // leaves no cache/failure trace, so a later real request for this
-  // range still extracts normally.
-  if (prefetch && extractBusy()) {
-    reportDebug({ event: "prefetch-skip-busy", videoId, start, end, height });
-    return Promise.resolve(false);
-  }
+  extractPrefetchFailedAt.delete(key);
+  const priorVerified = force ? null : coveringVerifiedRange(range);
+  let attemptedNative = false;
+  let skippedPrefetch = false;
 
   const nativeRun = (): Promise<boolean> =>
     new Promise<boolean>((resolve) => {
@@ -299,11 +483,12 @@ function extractOnPhone(
         .slice(2, 10)}`;
       const timer = setTimeout(() => {
         delete window.__clipkaroNativeCb?.[callbackId];
+        reportDebug({ event: "extract-result", ...range, prefetch, ok: false, error: "timeout" });
         resolve(false);
       }, 240_000);
       window.__clipkaroNativeCb = window.__clipkaroNativeCb ?? {};
       window.__clipkaroNativeCb[callbackId] = (ok, error) => {
-        reportDebug({ event: "extract-result", videoId, start, end, height, prefetch, ok, error: String(error ?? "").slice(0, 300) });
+        reportDebug({ event: "extract-result", ...range, prefetch, ok, error: String(error ?? "").slice(0, 300) });
         clearTimeout(timer);
         delete window.__clipkaroNativeCb?.[callbackId];
         resolve(ok === true);
@@ -311,8 +496,8 @@ function extractOnPhone(
       try {
         bridge.extractSegment(
           url,
-          start,
-          end,
+          range.start,
+          range.end,
           height,
           getDeviceId(),
           window.location.origin,
@@ -325,46 +510,84 @@ function extractOnPhone(
     });
 
   const job = (async (): Promise<boolean> => {
-    // Already on the server (e.g. an earlier prefetch covered this
-    // range): answer without queueing behind an unrelated extraction.
-    if (!force && (await serverHasSegment(videoId, start, end, height))) {
-      extractVerifiedAt.set(key, Date.now());
-      return true;
-    }
-    // A real request may have started while we checked: prefetch yields.
-    if (prefetch && extractBusy()) {
-      reportDebug({ event: "prefetch-skip-busy", videoId, start, end, height });
-      return false;
-    }
-    return enqueueExtract(prefetch, async () => {
-      // Re-check at the front of the queue: a covering segment may
-      // have landed while this task waited. (Skipped when forced:
-      // the covering segment is exactly the sound-less one.)
-      if (!force && (await serverHasSegment(videoId, start, end, height))) {
-        extractVerifiedAt.set(key, Date.now());
+    if (!force) {
+      // Already on the server (earlier session/prefetch): answer
+      // without queueing behind an unrelated extraction.
+      const have = await serverHasSegment(range);
+      if (have === true) {
+        markExtractVerified(range);
         return true;
       }
+      if (have === "unknown" && priorVerified) {
+        // Server unreachable/busy is not proof the segment is gone:
+        // trust the session success, re-check after a pause.
+        extractHaveRetryAt.set(key, Date.now() + HAVE_UNKNOWN_RETRY_MS);
+        return true;
+      }
+      if (have === false && priorVerified) {
+        // Definitive miss for a verified range = server disk wiped.
+        // Drop every session success so background scans re-check
+        // (have-check first) instead of trusting ghosts.
+        reportDebugThrottled(`extract-stale:${key}`, {
+          event: "extract-cache-stale",
+          ...range,
+        });
+        extractVerifiedRanges.clear();
+        ttsVerifiedAt.clear();
+      }
+      // A real request may have started while we checked: prefetch yields.
+      if (prefetch && extractBusy()) {
+        skippedPrefetch = true;
+        return false;
+      }
+    }
+    const queuedAt = Date.now();
+    return enqueueExtract(prefetch, async () => {
+      if (!force) {
+        // A covering segment may have landed while this task waited.
+        if (coveringVerifiedRange(range)) return true;
+        if (Date.now() - queuedAt >= HAVE_FALSE_CACHE_MS) {
+          const have = await serverHasSegment(range);
+          if (have === true) {
+            markExtractVerified(range);
+            return true;
+          }
+          if (have === "unknown" && priorVerified) return true;
+        }
+      }
+      attemptedNative = true;
+      // Only actual bridge work is logged — deduped scans stay silent.
+      reportDebug({ event: "extract-request", ...range, prefetch, force });
       return nativeRun();
     });
   })();
   const tracked = job.then(
     (ok) => {
-      if (ok) extractVerifiedAt.set(key, Date.now());
-      if (!ok) {
-        // A failed/skipped prefetch must not poison the 60s failure
-        // window for a later real request on the same range.
-        if (!prefetch) extractFailedAt.set(key, Date.now());
-        extractCache.delete(key);
+      if (ok) {
+        markExtractVerified(range);
+        extractFailedAt.delete(key);
+        extractPrefetchFailedAt.delete(key);
+      } else if (attemptedNative) {
+        // Attempted and failed: cool down so no scan/preview loop
+        // retries the bridge for a minute (prefetch-origin failures
+        // still allow one foreground attempt, see above).
+        if (prefetch) extractPrefetchFailedAt.set(key, Date.now());
+        else extractFailedAt.set(key, Date.now());
+      } else if (!skippedPrefetch && !prefetch) {
+        extractFailedAt.set(key, Date.now());
       }
       return ok;
     },
     () => {
-      if (!prefetch) extractFailedAt.set(key, Date.now());
-      extractCache.delete(key);
+      if (!skippedPrefetch) extractFailedAt.set(key, Date.now());
       return false;
     },
   );
-  extractCache.set(key, tracked);
+  const entry = { promise: tracked, range, force };
+  extractInFlight.set(key, entry);
+  void tracked.finally(() => {
+    if (extractInFlight.get(key) === entry) extractInFlight.delete(key);
+  });
   return tracked;
 }
 
@@ -382,9 +605,11 @@ function extractOnPhone(
 // Best-effort throughout: failures are logged to phone-debug
 // (phone-tts-*) and never throw or block the clip — the server action
 // still runs and reports its own honest result. One line at a time
-// (single phone TTS engine), deduped in-flight by line hash, failed
-// lines cool down 60s, and a server "have it" answer is trusted for
-// 20s only (Render restarts wipe its disk, same as segments).
+// (single phone TTS engine). Dedupe follows the glue policy above:
+// in-flight by line hash, session success trusted by background
+// scans, foreground re-verify at most once a minute, have-check
+// errors never re-synthesize a verified line, failures cool down
+// 60s on every path.
 
 type TtsLang = "hi" | "en";
 type TtsGender = "male" | "female";
@@ -392,6 +617,12 @@ type TtsGender = "male" | "female";
 const ttsInFlight = new Map<string, Promise<boolean>>();
 const ttsFailedAt = new Map<string, number>();
 const ttsVerifiedAt = new Map<string, number>();
+const ttsHaveInFlight = new Map<string, Promise<HaveState>>();
+const ttsHaveFalseAt = new Map<string, number>();
+const ttsHaveRetryAt = new Map<string, number>();
+// Line hashes are stable: cache them so a 1s scan does not re-run
+// SHA-256 over every dub line just to discover it is deduped.
+const ttsHashCache = new Map<string, Promise<string | null>>();
 let ttsChain: Promise<unknown> = Promise.resolve();
 
 function enqueueTts(run: () => Promise<boolean>): Promise<boolean> {
@@ -407,37 +638,62 @@ function normalizeTtsText(text: string): string {
   return text.trim().replace(/\s+/g, " ");
 }
 
-async function ttsLineHash(
+function ttsLineHash(
   lang: TtsLang,
   gender: TtsGender,
   normalizedText: string,
 ): Promise<string | null> {
-  try {
-    if (!crypto?.subtle) return null;
-    const bytes = new TextEncoder().encode(
-      `${lang}|${gender}|${normalizedText}`,
-    );
-    const digest = await crypto.subtle.digest("SHA-256", bytes);
-    return [...new Uint8Array(digest)]
-      .map((b) => b.toString(16).padStart(2, "0"))
-      .join("");
-  } catch {
-    return null;
-  }
+  const cacheKey = `${lang}|${gender}|${normalizedText}`;
+  const cached = ttsHashCache.get(cacheKey);
+  if (cached) return cached;
+  const job = (async (): Promise<string | null> => {
+    try {
+      if (!crypto?.subtle) return null;
+      const bytes = new TextEncoder().encode(cacheKey);
+      const digest = await crypto.subtle.digest("SHA-256", bytes);
+      return [...new Uint8Array(digest)]
+        .map((b) => b.toString(16).padStart(2, "0"))
+        .join("");
+    } catch {
+      return null;
+    }
+  })();
+  if (ttsHashCache.size > 500) ttsHashCache.clear();
+  ttsHashCache.set(cacheKey, job);
+  return job;
 }
 
-async function serverHasPhoneTts(hash: string): Promise<boolean> {
-  try {
-    const res = await fetch(
-      `./phone-tts?deviceId=${encodeURIComponent(getDeviceId())}&hash=${hash}`,
-      { signal: AbortSignal.timeout(8000) },
-    );
-    if (!res.ok) return false;
-    const data = (await res.json()) as { have?: boolean };
-    return data.have === true;
-  } catch {
-    return false;
-  }
+function serverHasPhoneTts(hash: string): Promise<HaveState> {
+  const inFlight = ttsHaveInFlight.get(hash);
+  if (inFlight) return inFlight;
+  if (Date.now() - (ttsHaveFalseAt.get(hash) ?? 0) < HAVE_FALSE_CACHE_MS)
+    return Promise.resolve(false);
+  const job = limitHaveCheck(async (): Promise<HaveState> => {
+    try {
+      const res = await fetch(
+        `./phone-tts?deviceId=${encodeURIComponent(getDeviceId())}&hash=${hash}`,
+        { signal: AbortSignal.timeout(8000) },
+      );
+      if (!res.ok) return "unknown";
+      const data = (await res.json()) as { have?: unknown };
+      if (data.have === true) {
+        ttsHaveFalseAt.delete(hash);
+        return true;
+      }
+      if (data.have === false) {
+        ttsHaveFalseAt.set(hash, Date.now());
+        return false;
+      }
+      return "unknown";
+    } catch {
+      return "unknown";
+    }
+  });
+  ttsHaveInFlight.set(hash, job);
+  void job.finally(() => {
+    if (ttsHaveInFlight.get(hash) === job) ttsHaveInFlight.delete(hash);
+  });
+  return job;
 }
 
 function synthesizeOnPhone(
@@ -496,38 +752,74 @@ async function ensurePhoneTtsLine(
   rawText: string,
   lang: TtsLang,
   gender: TtsGender,
-): Promise<boolean> {
+  background: boolean,
+): Promise<{ ok: boolean; worked: boolean }> {
   const text = normalizeTtsText(rawText);
-  if (!text) return true;
+  if (!text) return { ok: true, worked: false };
   const hash = await ttsLineHash(lang, gender, text);
   // No crypto.subtle (non-secure context): the native side still
   // hashes for its upload, so synthesize blind; dedupe/cooldown key
-  // on the line itself and only the have-check is skipped.
+  // on the line itself and only the have-check is skipped. A blind
+  // success is session-trusted (it cannot be re-verified, and
+  // re-synthesizing on a timer is exactly the loop being fixed).
   const key = hash ?? `${lang}|${gender}|${text}`;
-  if (Date.now() - (ttsVerifiedAt.get(key) ?? 0) < 20_000) return true;
+  const verifiedAt = ttsVerifiedAt.get(key);
+  const priorVerified = verifiedAt !== undefined;
+  if (
+    priorVerified &&
+    (background || !hash || Date.now() - verifiedAt < SUCCESS_RECHECK_MS)
+  )
+    return { ok: true, worked: false };
   const inFlight = ttsInFlight.get(key);
-  if (inFlight) return inFlight;
-  if (Date.now() - (ttsFailedAt.get(key) ?? 0) < 60_000) return false;
-  const job = enqueueTts(async () => {
-    if (hash && (await serverHasPhoneTts(hash))) {
-      ttsVerifiedAt.set(key, Date.now());
-      return true;
+  if (inFlight) return { ok: await inFlight, worked: false };
+  if (Date.now() - (ttsFailedAt.get(key) ?? 0) < FAILURE_COOLDOWN_MS)
+    return { ok: false, worked: false };
+  if (priorVerified && Date.now() < (ttsHaveRetryAt.get(key) ?? 0))
+    return { ok: true, worked: false };
+  // Have-check runs outside the synth queue (limiter-capped, deduped
+  // by hash); only actual synthesis serializes on the phone engine.
+  // Check-and-set of ttsInFlight is synchronous after the hash await,
+  // so concurrent scans for this line share this one job.
+  const job = (async (): Promise<boolean> => {
+    if (hash) {
+      const have = await serverHasPhoneTts(hash);
+      if (have === true) {
+        ttsVerifiedAt.set(key, Date.now());
+        ttsFailedAt.delete(key);
+        return true;
+      }
+      if (have === "unknown" && priorVerified) {
+        ttsHaveRetryAt.set(key, Date.now() + HAVE_UNKNOWN_RETRY_MS);
+        return true;
+      }
+      if (have === false && priorVerified) {
+        // Definitive miss for a verified line = server disk wiped.
+        reportDebugThrottled(`tts-stale:${key}`, {
+          event: "phone-tts-cache-stale",
+          lang,
+          gender,
+        });
+        ttsVerifiedAt.clear();
+        extractVerifiedRanges.clear();
+      }
     }
-    const ok = await synthesizeOnPhone(bridge, text, lang, gender);
-    if (ok) {
-      ttsVerifiedAt.set(key, Date.now());
-      ttsFailedAt.delete(key);
-    } else {
-      ttsFailedAt.set(key, Date.now());
-    }
-    return ok;
-  });
+    return enqueueTts(async () => {
+      const ok = await synthesizeOnPhone(bridge, text, lang, gender);
+      if (ok) {
+        ttsVerifiedAt.set(key, Date.now());
+        ttsFailedAt.delete(key);
+      } else {
+        ttsFailedAt.set(key, Date.now());
+      }
+      return ok;
+    });
+  })();
   ttsInFlight.set(key, job);
   try {
-    return await job;
+    return { ok: await job, worked: true };
   } catch {
     ttsFailedAt.set(key, Date.now());
-    return false;
+    return { ok: false, worked: true };
   } finally {
     if (ttsInFlight.get(key) === job) ttsInFlight.delete(key);
   }
@@ -535,36 +827,51 @@ async function ensurePhoneTtsLine(
 
 /**
  * Make sure every dub line exists on the server as a phone-synthesized
- * WAV. Sequential, deduped, best-effort: resolves true only if every
- * line is confirmed present; never rejects. No-op (false) when the
- * bridge lacks synthesize (plain browser / APK older than v1.9).
+ * WAV. Deduped by line hash (in-flight + session success + failure
+ * cooldown), best-effort: resolves true only if every line is
+ * confirmed present; never rejects. No-op (false) when the bridge
+ * lacks synthesize (plain browser / APK older than v1.9).
+ * `background` (listClips scans / watcher / post-step glue) trusts
+ * session successes outright; foreground calls re-verify a stale
+ * success against the server at most once per minute.
  */
 export async function ensurePhoneTts(
   lines: readonly (string | { text?: unknown })[],
   lang: TtsLang,
   gender: TtsGender,
+  opts?: { background?: boolean },
 ): Promise<boolean> {
   try {
     const bridge = nativeBridge();
     if (!bridge?.synthesize) return false;
-    const texts = lines
-      .map((l) => (typeof l === "string" ? l : String(l?.text ?? "")))
-      .map(normalizeTtsText)
-      .filter(Boolean)
-      .slice(0, 40);
+    const background = opts?.background === true;
+    const texts = [
+      ...new Set(
+        lines
+          .map((l) => (typeof l === "string" ? l : String(l?.text ?? "")))
+          .map(normalizeTtsText)
+          .filter(Boolean),
+      ),
+    ].slice(0, 40);
     if (texts.length === 0) return true;
-    reportDebug({ event: "phone-tts-start", lang, gender, lines: texts.length });
-    let okCount = 0;
-    for (const text of texts) {
-      if (await ensurePhoneTtsLine(bridge, text, lang, gender)) okCount += 1;
-    }
-    reportDebug({
-      event: "phone-tts-done",
-      lang,
-      gender,
-      lines: texts.length,
-      ok: okCount,
-    });
+    // Lines check in parallel (have-check limiter caps fetches);
+    // synthesis still serializes inside ensurePhoneTtsLine.
+    const results = await Promise.all(
+      texts.map((text) => ensurePhoneTtsLine(bridge, text, lang, gender, background)),
+    );
+    const okCount = results.filter((r) => r.ok).length;
+    const worked = results.filter((r) => r.worked).length;
+    // Deduped scans post nothing to phone-debug.
+    if (worked > 0)
+      reportDebug({
+        event: "phone-tts-done",
+        lang,
+        gender,
+        lines: texts.length,
+        ok: okCount,
+        worked,
+        background,
+      });
     return okCount === texts.length;
   } catch (e) {
     reportDebug({
@@ -625,13 +932,14 @@ interface DubClipLike {
 }
 
 // Pre-generate phone TTS for the dub clips in a listClips result.
-// The focus clip (the one this step renders) is awaited; the rest run
-// in the background behind it on the sequential TTS queue.
+// The focus clip (the one this step renders) is awaited foreground;
+// the rest run background behind it on the sequential TTS queue.
 async function ensureClipsPhoneTts(
   clips: readonly DubClipLike[],
   focusClipId?: unknown,
   statuses: readonly string[] = ["queued", "processing"],
   maxClips = 6,
+  background = false,
 ): Promise<void> {
   try {
     if (!nativeBridge()?.synthesize) return;
@@ -651,6 +959,7 @@ async function ensureClipsPhoneTts(
         ttsLinesFromDubScript(clip.dubScript),
         ttsLangForMode(clip.audioMode)!,
         ttsGenderFromSettings(clip.audioSettings),
+        { background: true },
       ).catch(() => undefined);
     }
     if (focus) {
@@ -658,17 +967,37 @@ async function ensureClipsPhoneTts(
         ttsLinesFromDubScript(focus.dubScript),
         ttsLangForMode(focus.audioMode)!,
         ttsGenderFromSettings(focus.audioSettings),
+        { background },
       );
     }
   } catch { /* glue must never break the step machine */ }
 }
 
 // Background-only variant for listClips scans / job watcher polls:
-// fire and forget (dedupe + have-check + cooldown make polls cheap).
+// fire and forget. An unchanged dub-clip set is re-scanned at most
+// once per SCAN_SIGNATURE_TTL_MS, so the 1s poll + 3s watcher +
+// post-step glue together cost one signature string per poll.
+let lastTtsScanSig = "";
+let lastTtsScanAt = 0;
 function scanClipsPhoneTts(clips: readonly DubClipLike[]): void {
   try {
     if (!nativeBridge()?.synthesize) return;
-    void ensureClipsPhoneTts(clips).catch(() => undefined);
+    const sig = clips
+      .filter((c) => c.status === "queued" || c.status === "processing")
+      .map(
+        (c) =>
+          `${c.id}:${c.status}:${c.audioMode ?? ""}:${fnvHash(c.dubScript ?? "")}`,
+      )
+      .join(",");
+    if (!sig) return;
+    const now = Date.now();
+    if (sig === lastTtsScanSig && now - lastTtsScanAt < SCAN_SIGNATURE_TTL_MS)
+      return;
+    lastTtsScanSig = sig;
+    lastTtsScanAt = now;
+    void ensureClipsPhoneTts(clips, undefined, ["queued", "processing"], 6, true).catch(
+      () => undefined,
+    );
   } catch { /* glue only */ }
 }
 
@@ -721,7 +1050,7 @@ function prefetchDefaultMoment(
       if (duration <= start) return;
       end = Math.min(end, duration);
     }
-    reportDebug({ event: "prefetch-probe", videoId: youtubeId(url), start, end, height: 360 });
+    reportDebugThrottled(`prefetch-probe:${youtubeId(url)}:${start}`, { event: "prefetch-probe", videoId: youtubeId(url), start, end, height: 360 });
     void extractOnPhone(url, start, end, 360, { prefetch: true }).catch(
       () => undefined,
     );
@@ -756,29 +1085,108 @@ interface ClipRowLike {
 
 // Before a render step, make sure the phone segment for every pending
 // clip of this job is on the server (auto moments are only known after
-// analyze assigned ranges, so this runs per processStep; dedupe +
-// server status check make repeat calls cheap).
-async function ensureJobSegments(
+// analyze assigned ranges, so this runs per processStep). Repeat
+// calls are deduped three ways: concurrent calls for the same job
+// share one promise; a background call (post-step glue) with an
+// unchanged clip signature inside SCAN_SIGNATURE_TTL_MS is skipped
+// entirely (no extra listClips fetch); and extract/TTS themselves
+// dedupe by range/hash (session success + cooldown + in-flight).
+const ensureJobInFlight = new Map<string, Promise<void>>();
+const ensureJobLastSig = new Map<number, { sig: string; at: number }>();
+// Latest clips seen per job (from any listClips scan), so background
+// ensure can skip its own fetch while the 1s poll is feeding it.
+const jobClipsCache = new Map<number, { at: number; clips: ClipRowLike[] }>();
+
+function clipsSignature(clips: readonly ClipRowLike[]): string {
+  return clips
+    .map(
+      (c) =>
+        `${c.id}:${c.status}:${c.startSec ?? ""}-${c.endSec ?? ""}:${c.quality}:${c.audioMode ?? ""}:${fnvHash(c.dubScript ?? "")}`,
+    )
+    .join(",");
+}
+
+function rememberJobClips(clips: readonly ClipRowLike[]): void {
+  const byJob = new Map<number, ClipRowLike[]>();
+  for (const clip of clips) {
+    const rows = byJob.get(clip.jobId) ?? [];
+    rows.push(clip);
+    byJob.set(clip.jobId, rows);
+  }
+  for (const [jobId, rows] of byJob)
+    jobClipsCache.set(jobId, { at: Date.now(), clips: rows });
+}
+
+async function ensureJobSegmentsInner(
   callRaw: (action: string, args: Record<string, unknown>) => Promise<unknown>,
-  jobId: unknown,
+  jobId: number,
   clipId: unknown,
+  opts: { background: boolean; explicitRetry: boolean },
 ): Promise<void> {
-  if (!nativeBridge() || typeof jobId !== "number") return;
   try {
-    const data = (await callRaw("listClips", { jobId })) as {
-      clips?: ClipRowLike[];
-    };
+    let rows: ClipRowLike[] | null = null;
+    if (opts.background && !opts.explicitRetry) {
+      const cached = jobClipsCache.get(jobId);
+      if (cached && Date.now() - cached.at < SCAN_SIGNATURE_TTL_MS)
+        rows = cached.clips;
+    }
+    if (!rows) {
+      const data = (await callRaw("listClips", { jobId })) as {
+        clips?: ClipRowLike[];
+      };
+      rows = data.clips ?? [];
+      jobClipsCache.set(jobId, { at: Date.now(), clips: rows });
+    }
+    const sig = clipsSignature(rows);
+    const last = ensureJobLastSig.get(jobId);
+    if (
+      opts.background &&
+      !opts.explicitRetry &&
+      last?.sig === sig &&
+      Date.now() - last.at < SCAN_SIGNATURE_TTL_MS
+    )
+      return; // identical pending set just ensured; scans stay silent
+    ensureJobLastSig.set(jobId, { sig, at: Date.now() });
+
+    if (opts.explicitRetry) {
+      // User tapped Retry for THIS job: clear failure cooldowns for
+      // its clips only (never globally — unrelated ranges/lines keep
+      // their cooldown, and no scan path clears anything).
+      for (const clip of rows) {
+        const videoId = youtubeId(clip.sourceUrl);
+        if (videoId && clip.startSec !== null && clip.endSec !== null)
+          extractFailedAt.delete(
+            extractKey({
+              videoId,
+              start: Math.max(0, Math.floor(clip.startSec)),
+              end: Math.ceil(clip.endSec),
+              height: heightForQuality(clip.quality),
+            }),
+          );
+        const lang = ttsLangForMode(clip.audioMode);
+        if (lang) {
+          const gender = ttsGenderFromSettings(clip.audioSettings);
+          for (const line of ttsLinesFromDubScript(clip.dubScript)) {
+            const text = normalizeTtsText(line.text);
+            const hash = await ttsLineHash(lang, gender, text);
+            ttsFailedAt.delete(hash ?? `${lang}|${gender}|${text}`);
+          }
+        }
+      }
+    }
+
     // Phone TTS for this job's dub clips first (short lines; the
     // focus clip awaited, the rest background). Includes
     // needs_attention/failed so a retryJob finds the WAVs ready.
     // No-op without bridge.synthesize.
-    await ensureClipsPhoneTts(data.clips ?? [], clipId, [
-      "queued",
-      "processing",
-      "needs_attention",
-      "failed",
-    ]);
-    const clips = (data.clips ?? []).filter(
+    await ensureClipsPhoneTts(
+      rows,
+      clipId,
+      ["queued", "processing", "needs_attention", "failed"],
+      6,
+      opts.background,
+    );
+    const clips = rows.filter(
       (c) =>
         c.platform === "youtube" &&
         c.status !== "ready" &&
@@ -795,14 +1203,27 @@ async function ensureJobSegments(
       a.id === clipId ? -1 : b.id === clipId ? 1 : a.id - b.id,
     );
     const focus = clips[0];
-    reportDebug({ event: "job-ranges-known", jobId, clipId: clipId ?? null, ranges: clips.map((c) => ({ clipId: c.id, start: c.startSec, end: c.endSec, status: c.status })) });
-    if (!focus) { reportDebug({ event: "job-ensure-skip", jobId, reason: "no-ranged-youtube-clips" }); return; }
+    reportDebugThrottled(`job-ranges:${jobId}:${fnvHash(sig)}`, {
+      event: "job-ranges-known",
+      jobId,
+      clipId: clipId ?? null,
+      ranges: clips.map((c) => ({ clipId: c.id, start: c.startSec, end: c.endSec, status: c.status })),
+    });
+    if (!focus) {
+      reportDebugThrottled(`job-ensure-skip:${jobId}`, {
+        event: "job-ensure-skip",
+        jobId,
+        reason: "no-ranged-youtube-clips",
+      });
+      return;
+    }
     for (const clip of clips.slice(1)) {
       void extractOnPhone(
         clip.sourceUrl,
         clip.startSec!,
         clip.endSec!,
         heightForQuality(clip.quality),
+        { background: true },
       ).catch(() => undefined);
     }
     await extractOnPhone(
@@ -810,19 +1231,46 @@ async function ensureJobSegments(
       focus.startSec!,
       focus.endSec!,
       heightForQuality(focus.quality),
+      { background: opts.background },
     );
   } catch {
     // Glue must never break the step machine.
   }
 }
 
+function ensureJobSegments(
+  callRaw: (action: string, args: Record<string, unknown>) => Promise<unknown>,
+  jobId: unknown,
+  clipId: unknown,
+  opts?: { background?: boolean; explicitRetry?: boolean },
+): Promise<void> {
+  if (!nativeBridge() || typeof jobId !== "number") return Promise.resolve();
+  const background = opts?.background === true;
+  const explicitRetry = opts?.explicitRetry === true;
+  // Foreground and background calls dedupe separately: a background
+  // scan must not swallow the foreground step's stale-success
+  // re-verify, and vice versa a foreground call covers background.
+  const key = `${jobId}|${typeof clipId === "number" ? clipId : ""}|${background && !explicitRetry ? "bg" : "fg"}`;
+  const inFlight = ensureJobInFlight.get(key);
+  if (inFlight) return inFlight;
+  const job = ensureJobSegmentsInner(callRaw, jobId, clipId, {
+    background,
+    explicitRetry,
+  });
+  ensureJobInFlight.set(key, job);
+  void job.finally(() => {
+    if (ensureJobInFlight.get(key) === job) ensureJobInFlight.delete(key);
+  });
+  return job;
+}
 
 // Decisive auto-job glue: ranges are only known after analyze, and the
 // App lane can die (timeout/navigation) before its next processStep.
 // So extraction is ALSO driven from here: watch a fresh job until its
-// ranges appear, and scan every listClips (My clips polls it) for
-// pending YouTube clips with ranges. extractOnPhone dedupes + checks
-// the server first, so repeat scans are cheap.
+// ranges appear, and scan every listClips (My clips polls it every 1s
+// while making) for pending YouTube clips with ranges. Both paths are
+// background + signature-deduped, so repeat scans do no bridge work,
+// no have-check fetches and no phone-debug posts.
 const watchedJobs = new Set<number>();
 function watchJobRanges(
   callRaw: (action: string, args: Record<string, unknown>) => Promise<unknown>,
@@ -835,40 +1283,57 @@ function watchJobRanges(
     try {
       for (let i = 0; i < 100; i++) {
         const data = (await callRaw("listClips", { jobId }).catch(() => null)) as { clips?: ClipRowLike[] } | null;
+        const rows = data?.clips ?? [];
+        if (rows.length > 0) jobClipsCache.set(jobId, { at: Date.now(), clips: rows });
         // Dub script may have just been stored server-side (auto
         // clips): phone-synthesize its lines so the render/retry
         // finds WAVs instead of hitting blocked edge-tts.
-        scanClipsPhoneTts(data?.clips ?? []);
-        const clips = (data?.clips ?? []).filter((c) => c.platform === "youtube" && c.status !== "ready" && c.startSec !== null && c.endSec !== null && c.endSec > c.startSec);
+        scanClipsPhoneTts(rows);
+        const clips = rows.filter((c) => c.platform === "youtube" && c.status !== "ready" && c.startSec !== null && c.endSec !== null && c.endSec > c.startSec);
         if (clips.length > 0) {
-          reportDebug({ event: "job-ranges-known", jobId, via: "watch", ranges: clips.map((c) => ({ clipId: c.id, start: c.startSec, end: c.endSec, status: c.status })) });
+          reportDebugThrottled(`job-ranges:${jobId}:${fnvHash(clipsSignature(rows))}`, {
+            event: "job-ranges-known",
+            jobId,
+            via: "watch",
+            ranges: clips.map((c) => ({ clipId: c.id, start: c.startSec, end: c.endSec, status: c.status })),
+          });
           for (const clip of clips) {
-            const ok = await extractOnPhone(clip.sourceUrl, clip.startSec!, clip.endSec!, heightForQuality(clip.quality));
-            reportDebug({ event: "job-extract-result", jobId, clipId: clip.id, start: clip.startSec, end: clip.endSec, height: heightForQuality(clip.quality), ok });
+            const ok = await extractOnPhone(clip.sourceUrl, clip.startSec!, clip.endSec!, heightForQuality(clip.quality), { background: true });
+            if (!ok)
+              reportDebugThrottled(`job-extract-failed:${clip.id}`, { event: "job-extract-result", jobId, clipId: clip.id, start: clip.startSec, end: clip.endSec, height: heightForQuality(clip.quality), ok });
           }
           return;
         }
-        const all = data?.clips ?? [];
-        if (all.length > 0 && all.every((c) => c.status === "ready")) return;
+        if (rows.length > 0 && rows.every((c) => c.status === "ready")) return;
         await new Promise((r) => setTimeout(r, 3000));
       }
       reportDebug({ event: "job-watch-timeout", jobId });
     } finally { watchedJobs.delete(jobId); }
   })();
 }
+
+let lastExtractScanSig = "";
+let lastExtractScanAt = 0;
 function scanPendingClips(result: unknown): void {
   try {
     if (!nativeBridge()) return;
+    const rows = (result as { clips?: ClipRowLike[] } | null)?.clips ?? [];
+    rememberJobClips(rows);
     // Making clips with a Hindi/English dub script: upload phone
     // TTS in the background so the server step/retry succeeds.
-    scanClipsPhoneTts(
-      (result as { clips?: ClipRowLike[] } | null)?.clips ?? [],
-    );
-    const clips = ((result as { clips?: ClipRowLike[] } | null)?.clips ?? []).filter(
+    scanClipsPhoneTts(rows);
+    const clips = rows.filter(
       (c) => c.platform === "youtube" && (c.status === "processing" || c.status === "queued") && c.startSec !== null && c.endSec !== null && c.endSec > c.startSec && youtubeId(c.sourceUrl),
     );
+    if (clips.length === 0) return;
+    const sig = clipsSignature(clips);
+    const now = Date.now();
+    if (sig === lastExtractScanSig && now - lastExtractScanAt < SCAN_SIGNATURE_TTL_MS)
+      return;
+    lastExtractScanSig = sig;
+    lastExtractScanAt = now;
     for (const clip of clips.slice(0, 3)) {
-      void extractOnPhone(clip.sourceUrl, clip.startSec!, clip.endSec!, heightForQuality(clip.quality)).catch(() => undefined);
+      void extractOnPhone(clip.sourceUrl, clip.startSec!, clip.endSec!, heightForQuality(clip.quality), { background: true }).catch(() => undefined);
     }
   } catch { /* glue only */ }
 }
@@ -925,7 +1390,7 @@ try {
         if (typingTimer) clearTimeout(typingTimer);
         const url = lastVideoUrl;
         typingTimer = setTimeout(() => {
-          reportDebug({ event: "prefetch-typing", videoId: youtubeId(url), start, end: start + 15, height: 360 });
+          reportDebugThrottled(`prefetch-typing:${youtubeId(url)}:${start}`, { event: "prefetch-typing", videoId: youtubeId(url), start, end: start + 15, height: 360 });
           void extractOnPhone(url, start, start + 15, 360, {
             prefetch: true,
           }).catch(() => undefined);
@@ -1041,6 +1506,7 @@ interface PendingSave {
 }
 
 const autoSaveKnownSaved = new Set<string>();
+const autoSaveStatusCheckedAt = new Map<string, number>();
 const autoSavePending = new Map<string, PendingSave>();
 let autoSaveTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -1136,9 +1602,14 @@ function autoSaveReadyClips(result: unknown): void {
     for (const clip of ready) {
       const key = clipVersionKey(clip);
       try {
+        // 1s polls: ask the native bridge about an unsaved clip at
+        // most every 10s (saved clips short-circuit on the set).
+        const statusDue =
+          Date.now() - (autoSaveStatusCheckedAt.get(key) ?? 0) >= 10_000;
+        if (statusDue) autoSaveStatusCheckedAt.set(key, Date.now());
         clip.savedOnPhone =
           autoSaveKnownSaved.has(key) ||
-          nativeSaveStatus(bridge, key) === "saved";
+          (statusDue && nativeSaveStatus(bridge, key) === "saved");
         if (clip.savedOnPhone) {
           autoSaveKnownSaved.add(key);
           autoSavePending.delete(key);
@@ -1304,12 +1775,19 @@ export function isClipSavedOnPhone(clip: {
 function snapshotKey(action: string): string {
   return `clipkaro-snapshot-${action}-${getDeviceId()}`;
 }
+const snapshotSig = new Map<string, string>();
 function saveSnapshot(action: string, result: unknown): void {
   try {
     const rows = (result as Record<string, unknown> | null)?.[
       action === "listClips" ? "clips" : "jobs"
     ];
     if (!Array.isArray(rows) || rows.length === 0) return;
+    // 1s polls must not rewrite the whole library JSON to
+    // localStorage every tick: write only when content changed.
+    const body = JSON.stringify(result);
+    const sig = `${body.length}:${fnvHash(body)}`;
+    if (snapshotSig.get(action) === sig) return;
+    snapshotSig.set(action, sig);
     localStorage.setItem(
       snapshotKey(action),
       JSON.stringify({ at: Date.now(), result }),
@@ -1347,15 +1825,13 @@ export const api = new Proxy(rawApi, {
           if (action === "getPreviewSegment") {
             const start = Number(args.startSec ?? 0);
             const end = Math.min(Number(args.endSec ?? start + 15), start + 15);
-            const vid = youtubeId(String(args.url ?? ""));
-            if (vid) extractFailedAt.delete(`${vid}|${Math.floor(start)}|${Math.ceil(end)}|360`);
+            // Failure cooldown is respected here too: auto-preview
+            // retries must not hammer the bridge every few seconds.
             // 360p preview: roughly half the bytes of 480p on slow
             // nets; the render still uses the clip's real quality.
             await extractOnPhone(String(args.url ?? ""), start, end, 360);
           } else if (action === "getLayoutFrame") {
             const at = Number(args.atSec ?? 0);
-            const vid = youtubeId(String(args.url ?? ""));
-            if (vid) extractFailedAt.delete(`${vid}|${Math.floor(at)}|${Math.ceil(at + 6)}|360`);
             await extractOnPhone(String(args.url ?? ""), at, at + 6, 360);
           } else if (action === "createJob" || action === "createUploadJob") {
             if (action === "createJob") {
@@ -1452,11 +1928,11 @@ export const api = new Proxy(rawApi, {
                 );
             }
           } else if (action === "processStep" || action === "retryJob") {
-            if (action === "retryJob") {
-              extractFailedAt.clear();
-              ttsFailedAt.clear();
-            }
-            await ensureJobSegments(callRaw, args.jobId, args.clipId);
+            // retryJob clears failure cooldowns for its own job's
+            // clips only (inside ensureJobSegments); no global clear.
+            await ensureJobSegments(callRaw, args.jobId, args.clipId, {
+              explicitRetry: action === "retryJob",
+            });
           }
         }
       } catch {
@@ -1560,6 +2036,7 @@ export const api = new Proxy(rawApi, {
             script,
             lang,
             ttsGenderFromSettings(args.audioSettings),
+            { background: true },
           ).catch(() => undefined);
       }
       if (
@@ -1577,7 +2054,9 @@ export const api = new Proxy(rawApi, {
         // Analyze may have just assigned auto ranges in this very step:
         // extract now instead of waiting for a next step that may
         // never come if the lane dies.
-        void ensureJobSegments(callRaw, args.jobId, args.clipId);
+        void ensureJobSegments(callRaw, args.jobId, args.clipId, {
+          background: true,
+        });
       }
       // A clip can become Ready through join/export without a
       // following listClips poll (polling stops once nothing is

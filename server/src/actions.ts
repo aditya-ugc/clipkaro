@@ -926,12 +926,11 @@ function cuesForRange(cues: Cue[], start: number, end: number): Cue[] {
 // app closes mid-job, the next open resumes from the saved state. Clips are
 // saved progressively as each one finishes.
 
-// 20s parts: fewer download/render round trips and a smaller join than
-// 15s parts, still comfortably inside the action time budget.
-// 20s parts (was 10 despite the comment above): each part is an
-// action round trip + blob put + join fetch, so halving the part
-// count roughly halves that overhead on 30-60s clips. The hosted
-// server has no 30s action budget (idleTimeout 255s).
+// Parts are now only for clips over 60s (whole-clip one-pass covers
+// <=60s, see wholeLimit in clipStep) or as fallback after a failed
+// whole render. 20s parts: each part is an action round trip + blob
+// put + join fetch, so fewer, longer parts = less overhead. The
+// hosted server has no 30s action budget (idleTimeout 255s).
 const PART_SEC = { data: 20, fast: 20, hd: 15 } as const;
 
 async function setJobProgress(
@@ -1427,17 +1426,19 @@ async function ensureDub(
   if (!bytes || bytes.length < 1024)
     throw new Error("The generated voice was empty. Tap Retry.");
   const audioKey = `dub/${clip.id}-${key}.mp3`;
-  await ctx.blobs.put(audioKey, bytes, { contentType: "audio/mpeg", public: true });
-  await db
-    .insert(schema.dubCache)
-    .values({
-      cacheKey,
-      script: JSON.stringify(script),
-      audioBlobKey: audioKey,
-      audioBase64: bytes.length <= 1200000 ? res.base64 : null,
-      genMs: res.genMs,
-    })
-    .catch(() => undefined);
+  await Promise.all([
+    ctx.blobs.put(audioKey, bytes, { contentType: "audio/mpeg", public: true }),
+    db
+      .insert(schema.dubCache)
+      .values({
+        cacheKey,
+        script: JSON.stringify(script),
+        audioBlobKey: audioKey,
+        audioBase64: bytes.length <= 1200000 ? res.base64 : null,
+        genMs: res.genMs,
+      })
+      .catch(() => undefined),
+  ]);
   await db
     .update(schema.clips)
     .set({
@@ -1664,30 +1665,44 @@ async function loadSourceCache(
   job: JobRow,
 ): Promise<SourceCacheData | null> {
   // Cached stream URLs are fast-quality (720p cap): reuse for data/fast,
-  // not for HD. Live edge anchors go stale in seconds. A cache entry with
-  // zero caption cues (e.g. a caption track that 429'd during probe) is
-  // not reused for a captions-on job, so analyze re-fetches the tracks.
-  if (job.quality === "hd" || job.platform === "upload") return null;
+  // not for HD — unless the cache is phone-only (phone:// marker, no
+  // expiring googlevideo URLs): then heatmap/cues/duration stay valid
+  // for hours and the phone segment decides render height, HD included.
+  // Live edge anchors go stale in seconds.
+  if (job.platform === "upload") return null;
   const db = ctx.db<typeof schema>();
-  const [row] = await db
-    .select()
-    .from(schema.sourceCache)
-    .where(eq(schema.sourceCache.cacheKey, sourceCacheKey(job.sourceUrl, job.captionLang)));
-  if (!row) return null;
-  const ageMs = Date.now() - row.createdAt.getTime();
-  try {
-    const data = JSON.parse(row.data) as SourceCacheData;
-    if (data.streamUrls.length === 0) return null;
-    // Dub jobs need the transcript even when burned captions are off.
-    // Empty cues no longer reject the cache: re-extracting on a
-    // blocked datacenter IP loses the working stream URLs probe
-    // already resolved. Captions fall back honestly when absent.
-    if (data.isLive && ageMs > 90 * 1000) return null;
-    if (!data.isLive && ageMs > 30 * 60 * 1000) return null;
-    return data;
-  } catch {
-    return null;
+  // Probe caches under "auto"; a job asking hindi/english captions
+  // used to miss that cache and pay a full re-analyze. Fall back to
+  // the auto entry for heatmap/duration/URLs, dropping its cues
+  // (wrong-language risk) — render/dub fetch cues in-language later.
+  const langs =
+    job.captionLang === "auto" ? ["auto"] : [job.captionLang, "auto"];
+  for (const lang of langs) {
+    const [row] = await db
+      .select()
+      .from(schema.sourceCache)
+      .where(eq(schema.sourceCache.cacheKey, sourceCacheKey(job.sourceUrl, lang)));
+    if (!row) continue;
+    const ageMs = Date.now() - row.createdAt.getTime();
+    try {
+      const data = JSON.parse(row.data) as SourceCacheData;
+      if (data.streamUrls.length === 0) continue;
+      const phoneOnly = data.streamUrls.every((u) => u.startsWith("phone://"));
+      if (job.quality === "hd" && !phoneOnly) continue;
+      // Dub jobs need the transcript even when burned captions are off.
+      // Empty cues no longer reject the cache: re-extracting on a
+      // blocked datacenter IP loses the working stream URLs probe
+      // already resolved. Captions fall back honestly when absent.
+      if (data.isLive && ageMs > 90 * 1000) continue;
+      if (!data.isLive && ageMs > (phoneOnly ? 6 * 60 : 30) * 60 * 1000)
+        continue;
+      if (lang !== job.captionLang) data.cues = [];
+      return data;
+    } catch {
+      continue;
+    }
   }
+  return null;
 }
 
 async function loadSourceCacheByUrl(
@@ -1752,8 +1767,18 @@ async function analyzeStep(
       allCues = job.captions || job.audioMode !== "original" ? cached.cues : [];
       streamUrls = cached.streamUrls;
       previewUrls = cached.previewUrls ?? [];
-      const thumbnailBlobKey =
-        job.thumbnailBlobKey ?? (await fetchThumbnail(ctx, cached.thumbnailUrl));
+      // Thumbnail fetch (up to its 3s cap) must not gate moment
+      // picking: fill it in behind the step when it lands.
+      if (!job.thumbnailBlobKey && cached.thumbnailUrl)
+        void fetchThumbnail(ctx, cached.thumbnailUrl).then((key) =>
+          key
+            ? db
+                .update(schema.jobs)
+                .set({ thumbnailBlobKey: key, updatedAt: new Date() })
+                .where(eq(schema.jobs.id, job.id))
+            : undefined,
+        );
+      const thumbnailBlobKey = job.thumbnailBlobKey;
       await db
         .update(schema.jobs)
         .set({
@@ -1777,8 +1802,37 @@ async function analyzeStep(
         sourceDurationSec: durationSec,
       };
     }
+    // Fast path: phone marker + known duration + nothing for analyze
+    // to decide (manual range, or every pending clip already has its
+    // range on a retry/rerender) — skip yt-dlp/watch entirely. Cues
+    // already on clips are preserved below; dub/caption fetchers
+    // read the phone caption track when they actually need lines.
+    let skipAnalyze = false;
+    if (
+      !cached &&
+      job.platform === "youtube" &&
+      !job.isLive &&
+      durationSec &&
+      streamUrls.length > 0 &&
+      streamUrls.every((u) => u.startsWith("phone://"))
+    ) {
+      if (job.mode === "manual") skipAnalyze = true;
+      else {
+        const pendingClips = await db
+          .select()
+          .from(schema.clips)
+          .where(eq(schema.clips.jobId, job.id));
+        skipAnalyze =
+          pendingClips.length > 0 &&
+          pendingClips.every(
+            (c) =>
+              c.status === "ready" ||
+              (c.startSec !== null && c.endSec !== null && c.endSec > c.startSec),
+          );
+      }
+    }
     try {
-      if (cached) throw new Error("__cached__");
+      if (cached || skipAnalyze) throw new Error("__cached__");
       const info = await ctx.executePrivileged(clipEngine.analyzeSource, {
         url: job.sourceUrl,
         cacheDir: cacheDir(ctx),
@@ -1816,8 +1870,16 @@ async function analyzeStep(
             liveSegDur: info.liveSegDur,
           }).catch(() => undefined);
         }
-        const thumbnailBlobKey =
-          job.thumbnailBlobKey ?? (await fetchThumbnail(ctx, info.thumbnailUrl));
+        if (!job.thumbnailBlobKey && info.thumbnailUrl)
+          void fetchThumbnail(ctx, info.thumbnailUrl).then((key) =>
+            key
+              ? db
+                  .update(schema.jobs)
+                  .set({ thumbnailBlobKey: key, updatedAt: new Date() })
+                  .where(eq(schema.jobs.id, job.id))
+              : undefined,
+          );
+        const thumbnailBlobKey = job.thumbnailBlobKey;
         await db
           .update(schema.jobs)
           .set({
@@ -1849,8 +1911,39 @@ async function analyzeStep(
         durationSec = info.durationSec ?? durationSec;
         heatmap = info.heatmap;
         allCues = info.cues;
-        const thumbnailBlobKey =
-          job.thumbnailBlobKey ?? (await fetchThumbnail(ctx, info.thumbnailUrl));
+        // Cache heatmap/cues/duration under the phone marker even
+        // when server download is blocked, so retries/rerenders skip
+        // re-analyze instead of re-paying yt-dlp caps every step.
+        const vidForCache =
+          job.platform === "youtube" && !info.isLive
+            ? job.sourceUrl.match(
+                /(?:youtu\.be\/|youtube\.com\/(?:watch\?[^#]*v=|shorts\/|live\/|embed\/|v\/))([A-Za-z0-9_-]{11})/,
+              )?.[1]
+            : undefined;
+        if (vidForCache && (durationSec || heatmap.length || allCues.length))
+          await saveSourceCache(ctx, job.sourceUrl, job.captionLang, {
+            title: info.title,
+            uploader: info.uploader,
+            durationSec: info.durationSec,
+            isLive: info.isLive,
+            thumbnailUrl: info.thumbnailUrl,
+            streamUrls: [`phone://${vidForCache}`],
+            heatmap: info.heatmap,
+            chapters: info.chapters,
+            cues: info.cues,
+            liveEdgeSq: info.liveEdgeSq,
+            liveSegDur: info.liveSegDur,
+          }).catch(() => undefined);
+        if (!job.thumbnailBlobKey && info.thumbnailUrl)
+          void fetchThumbnail(ctx, info.thumbnailUrl).then((key) =>
+            key
+              ? db
+                  .update(schema.jobs)
+                  .set({ thumbnailBlobKey: key, updatedAt: new Date() })
+                  .where(eq(schema.jobs.id, job.id))
+              : undefined,
+          );
+        const thumbnailBlobKey = job.thumbnailBlobKey;
         await db
           .update(schema.jobs)
           .set({
@@ -2139,7 +2232,19 @@ async function analyzeStep(
     // No most-replayed heatmap (Twitch/Kick/upload, many YouTube):
     // scan sampled windows for loudness + scene-change energy and
     // prefer those picks. Any failure keeps the heatmap/caption picks.
-    if (heatmap.length === 0 && durationSec >= 30) {
+    // Skip the energy scan when it cannot download anything (phone
+    // marker only — ffmpeg on phone:// just burns window timeouts)
+    // or when dense caption cues already drive moment picking.
+    const canEnergyScan =
+      job.platform === "upload" ||
+      previewUrls.some((u) => u.startsWith("http")) ||
+      streamUrls.some((u) => u.startsWith("http"));
+    if (
+      heatmap.length === 0 &&
+      durationSec >= 30 &&
+      canEnergyScan &&
+      allCues.length < 30
+    ) {
       try {
         await setJobProgress(
           ctx, job.id, "Finding best moments", 12,
@@ -2439,10 +2544,9 @@ async function clipStep(
           })
           .where(eq(schema.clips.id, clip.id));
         ctx.invalidateQueries();
-        // Backoff before the driver immediately calls the next step.
-        await new Promise((resolve) =>
-          setTimeout(resolve, Math.min(5000, 2000 * attempt)),
-        );
+        // No artificial backoff: synthDubLine already interleaved
+        // gTTS/edge attempts with caps; the next step retries now
+        // (and finds phone TTS lines if they landed meanwhile).
         return step({ ok: true, done: false, note, clipId: clip.id });
       }
       const note = `The clip was not rendered with the wrong audio. Tap Retry to generate the ${langLabel} voice again, or switch Audio to Original in the clip editor.`;
@@ -2467,10 +2571,14 @@ async function clipStep(
   // download + render), save the MP4 straight to blobs. No parts, no join,
   // no client re-upload. If it fails or times out, attempts>0 routes the
   // retry into the parts path below, then background render.
-  // Whole-clip render returns the MP4 as base64 in one action call;
-  // beyond ~35s the payload/timeout risk outweighs the saved join step,
-  // so longer clips go straight to 15s parts (no wasted timeout first).
-  const wholeLimit = job.quality === "hd" ? 15 : 20;
+  // Whole-clip ONE pass up to 60s (was 20s fast / 15s hd, which sent
+  // every normal 30-60s clip through 2-4 part renders + blob puts +
+  // a join for zero CPU saving — parts encode the same frames, just
+  // with more round trips and encoder restarts). The finished MP4
+  // travelled as one base64 payload in the join path anyway, so the
+  // payload risk is unchanged. Only clips over 60s (or a failed whole
+  // render) use parts; the join itself is stream copy.
+  const wholeLimit = 60;
   const canWhole =
     clip.attempts === 0 &&
     partsDone === 0 &&
@@ -2613,6 +2721,15 @@ async function clipStep(
       }
       const wholeErr = res.error ?? "";
       const wholeAudioErr = /sound track|came out silent/i.test(wholeErr);
+      // Segment still uploading from the phone is a wait, not a
+      // render failure: restore the whole-clip attempt so the retry
+      // (once the segment lands) still takes the one-pass path
+      // instead of degrading to parts + 480p fast-finish.
+      if (/not arrived from your phone|sound track|came out silent/i.test(wholeErr))
+        await db
+          .update(schema.clips)
+          .set({ attempts: 0, updatedAt: new Date() })
+          .where(eq(schema.clips.id, clip.id));
       if (wholeAudioErr)
         await db
           .update(schema.clips)
@@ -2772,7 +2889,13 @@ async function clipStep(
             : blockedErr && job.platform === "youtube" && !job.isLive
               ? "YouTube blocks this server, so your phone is sending this part. Keep the app open..."
               : `Attempt ${clip.attempts + 2}: refreshing the ${job.isLive ? "live feed" : "stream link"} and trying again...`,
-          attempts: clip.attempts + 1,
+          // Waiting on the phone upload must not burn the retry
+          // budget: a continuous server driver would otherwise
+          // exhaust 60 attempts before a slow extraction lands.
+          attempts:
+            /not arrived from your phone|sound track|came out silent/i.test(err)
+              ? clip.attempts
+              : clip.attempts + 1,
           updatedAt: new Date(),
         })
         .where(eq(schema.clips.id, clip.id));
@@ -2887,8 +3010,7 @@ async function joinClipInternal(
     } catch {
       keys = [];
     }
-    const fetched: (Uint8Array | null)[] = [];
-    for (const key of keys) fetched.push(await fetchBlobBytes(ctx, key));
+    const fetched = await Promise.all(keys.map((key) => fetchBlobBytes(ctx, key)));
     for (const bytes of fetched) {
       if (!bytes) {
         return step({
@@ -2997,10 +3119,11 @@ async function processStepInternal(
         note: "busy: another tab is making this job",
       });
     }
-    await db
-      .update(schema.jobs)
-      .set({ agentTaskId: `driver:${driverId}:${Date.now()}` })
-      .where(eq(schema.jobs.id, jobId));
+    if (!claim || claim[1] !== driverId || claimAge > 10000)
+      await db
+        .update(schema.jobs)
+        .set({ agentTaskId: `driver:${driverId}:${Date.now()}` })
+        .where(eq(schema.jobs.id, jobId));
   }
   let job = job0;
   if (await isCancelled(ctx, jobId))
