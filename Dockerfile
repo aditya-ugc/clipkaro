@@ -38,6 +38,7 @@ FROM oven/bun:1.4.4
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ffmpeg fonts-dejavu-core fonts-dejavu-extra \
       fonts-liberation fonts-noto-core fontconfig \
+      fonts-crosextra-carlito fonts-crosextra-caladea fonts-urw-base35 \
       curl unzip \
       python3 python3-pip ca-certificates \
  && fc-cache -f >/dev/null 2>&1 || true \
