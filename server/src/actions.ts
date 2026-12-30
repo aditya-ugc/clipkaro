@@ -2286,9 +2286,6 @@ async function clipStep(
   }
 
   const partIndex = partsDone;
-  const partStart = start + partIndex * partSec;
-  const partEnd = Math.min(end, partStart + partSec);
-  const partDuration = partEnd - partStart;
 
   let urls = job.platform === "upload" ? [] : parseStringArray(job.sourceUrls);
   const liveCapturePath =
@@ -2444,7 +2441,7 @@ async function clipStep(
         status: "processing",
         stage: job.isLive
           ? `Capturing live moment · downloading ${duration} s`
-          : `Downloading ${duration} s and rendering`,
+          : `Rendering clip · ${duration} s`,
         statusNote: null,
         attempts: 1,
         updatedAt: new Date(),
@@ -2503,10 +2500,11 @@ async function clipStep(
             contentType: "video/mp4",
             public: true,
           });
-          // Re-render replaces the old file (new key = new URL, so
-          // no stale cached clip can be served after Export).
-          if (clip.videoBlobKey && clip.videoBlobKey !== videoKey)
-            await ctx.blobs.delete(clip.videoBlobKey).catch(() => undefined);
+          // Re-render points the clip at the new file (new key =
+          // new URL, so no stale cached clip can be served after
+          // Export). Retention: the old MP4 blob is deliberately
+          // NOT deleted — clips never expire or disappear on their
+          // own; only the user's explicit Delete removes one.
           let coverBlobKey: string | null = clip.coverBlobKey;
           if (res.posterBase64) {
             const posterBytes = decodeBase64(res.posterBase64);
@@ -2561,6 +2559,17 @@ async function clipStep(
           });
         }
       }
+      const wholeErr = res.error ?? "";
+      const wholeAudioErr = /sound track|came out silent/i.test(wholeErr);
+      if (wholeAudioErr)
+        await db
+          .update(schema.clips)
+          .set({
+            stage: "Getting sound from your phone",
+            statusNote: wholeErr,
+            updatedAt: new Date(),
+          })
+          .where(eq(schema.clips.id, clip.id));
       // Fall through to parts on the next step (attempts already bumped).
       // Phone path: the segment is already local, so re-analyzing
       // (yt-dlp resolves on a bot-blocked IP) only adds lateness and
@@ -2573,9 +2582,11 @@ async function clipStep(
       return step({
         ok: true,
         done: false,
-        note: hasPhoneMarker
-          ? "Rendering in parts from the phone segment."
-          : "Refreshing stream link and rendering in parts.",
+        note: wholeAudioErr
+          ? wholeErr
+          : hasPhoneMarker
+            ? "Rendering in parts from the phone segment."
+            : "Refreshing stream link and rendering in parts.",
         clipId: clip.id,
       });
     } catch (e) {
@@ -2620,23 +2631,36 @@ async function clipStep(
     .where(eq(schema.clips.id, clip.id));
   ctx.invalidateQueries();
 
-  const offsetInClip = partIndex * partSec;
-  const cues = renderCues(job, clip, audio.mode, dubScript)
-    .filter((c) => c.end > offsetInClip && c.start < offsetInClip + partDuration)
-    .map((c) => ({
-      start: Math.max(0, c.start - offsetInClip),
-      end: Math.min(partDuration, c.end - offsetInClip),
-      text: c.text,
-    }));
   const hook = clip.hook ?? job.hookTitle ?? "";
-  const res = await ctx.executePrivileged(clipEngine.renderClip, {
+  const allCues = renderCues(job, clip, audio.mode, dubScript);
+  // Speed: two 720p parts render in parallel in one step (halves the
+  // step round-trips on long clips; segment bytes are already local).
+  // Best 1080, live capture and uploads stay single-part per step.
+  const batch =
+    job.quality !== "hd" && !job.isLive && job.platform !== "upload" &&
+    partIndex + 1 < partCount
+      ? [partIndex, partIndex + 1]
+      : [partIndex];
+  const renderPart = async (idx: number) => {
+    const pStart = start + idx * partSec;
+    const pEnd = Math.min(end, pStart + partSec);
+    const pDur = pEnd - pStart;
+    const offsetInClip = idx * partSec;
+    const cues = allCues
+      .filter((c) => c.end > offsetInClip && c.start < offsetInClip + pDur)
+      .map((c) => ({
+        start: Math.max(0, c.start - offsetInClip),
+        end: Math.min(pDur, c.end - offsetInClip),
+        text: c.text,
+      }));
+    return ctx.executePrivileged(clipEngine.renderClip, {
     segmentPath: liveCapturePath ?? "",
     segmentBase64: job.platform === "upload" ? sourceBase64 : null,
     urls,
-    chunkStartSec: partStart,
-    chunkEndSec: partEnd,
-    offsetSec: job.platform === "upload" || liveCapturePath ? partStart : 0,
-    durationSec: partDuration,
+    chunkStartSec: pStart,
+    chunkEndSec: pEnd,
+    offsetSec: job.platform === "upload" || liveCapturePath ? pStart : 0,
+    durationSec: pDur,
     layout: clip.layout ?? job.layout,
     layoutSettings: clip.layoutSettings ?? job.layoutSettings ?? "{}",
     captionsOn: job.captions,
@@ -2660,7 +2684,7 @@ async function clipStep(
     punchZoom: job.punchZoom,
     quality: effectiveQuality,
     cacheDir: cacheDir(ctx),
-    outName: `part-job${job.id}-slot${clip.slotIndex}-p${partIndex}.mp4`,
+    outName: `part-job${job.id}-slot${clip.slotIndex}-p${idx}.mp4`,
     returnBase64: true,
     progressOffsetSec: offsetInClip,
     progressTotalSec: duration,
@@ -2670,14 +2694,18 @@ async function clipStep(
     liveBackSec: job.liveBackSec + clip.slotIndex * (duration + 10),
     clipDurationSec: duration,
     deviceId: job.deviceId ?? undefined,
-  });
+    });
+  };
+  const results = await Promise.all(batch.map(renderPart));
+  const res = results.find((r) => !r.ok || !r.base64) ?? results[0]!;
   if (!res.ok || !res.base64) {
     const err = res.error ?? "Render failed.";
     // Resilient retries: refresh stream URLs / live manifest and try the
     // same part again up to 3 times before showing a terminal error.
     // A clip must never die on the first 403, throttle or dropped segment.
-    const blockedErr = /blocking|not arrived from your phone|bot/i.test(err);
-    if (job.platform !== "upload" && clip.attempts < (blockedErr ? 1 : 7)) {
+    const audioErr = /sound track|came out silent/i.test(err);
+    const blockedErr = /blocking|not arrived from your phone|bot/i.test(err) || audioErr;
+    if (job.platform !== "upload" && clip.attempts < (audioErr ? 5 : blockedErr ? 1 : 7)) {
       if (!hasPhoneMarker)
         await db
           .update(schema.jobs)
@@ -2687,14 +2715,18 @@ async function clipStep(
         .update(schema.clips)
         .set({
           status: "processing",
-          stage: job.isLive ? "Capturing live moment" : "Refreshing link",
-          statusNote: `Attempt ${clip.attempts + 2}: refreshing the ${job.isLive ? "live feed" : "stream link"} and trying again...`,
+          stage: audioErr
+            ? "Getting sound from your phone"
+            : job.isLive ? "Capturing live moment" : "Refreshing link",
+          statusNote: audioErr
+            ? err
+            : `Attempt ${clip.attempts + 2}: refreshing the ${job.isLive ? "live feed" : "stream link"} and trying again...`,
           attempts: clip.attempts + 1,
           updatedAt: new Date(),
         })
         .where(eq(schema.clips.id, clip.id));
       ctx.invalidateQueries();
-      return step({ ok: true, done: false, note: `Retrying automatically. (${friendlyError(err)})` });
+      return step({ ok: true, done: false, note: audioErr ? err : `Retrying automatically. (${friendlyError(err)})` });
     }
     // Fast engine exhausted its retries: background render finishes it.
     if (job.platform !== "upload" && !blockedErr) {
@@ -2716,23 +2748,29 @@ async function clipStep(
   // Parts are stored as blobs; the join engine downloads them by URL and
   // returns the finished MP4 to the client in small chunks (large single
   // payloads fail in transport).
-  const partKey = `parts/${clip.id}-${partIndex}-${crypto.randomUUID()}.mp4`;
-  const partBytes = decodeBase64(res.base64);
   let storedKeys: (string | null)[] = [];
   try {
     storedKeys = JSON.parse(clip.partPaths ?? "[]") as (string | null)[];
   } catch {
     storedKeys = [];
   }
-  if (partBytes && partBytes.length > 0) {
-    await ctx.blobs.put(partKey, partBytes, { contentType: "video/mp4", public: true });
-    storedKeys[partIndex] = partKey;
-  }
+  await Promise.all(
+    batch.map(async (idx, i) => {
+      const partBytes = decodeBase64(results[i]!.base64!);
+      if (partBytes && partBytes.length > 0) {
+        const partKey = `parts/${clip.id}-${idx}-${crypto.randomUUID()}.mp4`;
+        await ctx.blobs.put(partKey, partBytes, { contentType: "video/mp4", public: true });
+        storedKeys[idx] = partKey;
+      }
+    }),
+  );
+  const doneThrough = batch[batch.length - 1]! + 1;
   await db
     .update(schema.clips)
     .set({
-      partsDone: partIndex + 1,
+      partsDone: doneThrough,
       partPaths: JSON.stringify(storedKeys),
+      stage: doneThrough >= partCount ? "Joining parts" : `Rendered ${doneThrough} of ${partCount} parts`,
       updatedAt: new Date(),
     })
     .where(eq(schema.clips.id, clip.id));
@@ -2740,11 +2778,14 @@ async function clipStep(
   return step({
     ok: true,
     done: false,
-    note: `Part ${partIndex + 1} of ${partCount} rendered.`,
+    note:
+      batch.length > 1
+        ? `Parts ${batch[0]! + 1}-${doneThrough} of ${partCount} rendered.`
+        : `Part ${partIndex + 1} of ${partCount} rendered.`,
     partBase64: null,
-    partIndex,
+    partIndex: doneThrough - 1,
     clipId: clip.id,
-    needsJoin: partIndex + 1 >= partCount,
+    needsJoin: doneThrough >= partCount,
   });
 }
 
@@ -2826,8 +2867,8 @@ async function joinClipInternal(
   }
   const key = `clips/${job.id}/slot-${clip.slotIndex}-${crypto.randomUUID()}.mp4`;
   await ctx.blobs.put(key, bytes, { contentType: "video/mp4" });
-  if (clip.videoBlobKey && clip.videoBlobKey !== key)
-    await ctx.blobs.delete(clip.videoBlobKey).catch(() => undefined);
+  // Retention: keep the previous MP4 blob (see re-render note above);
+  // the clip row below points at the new key.
   let coverBlobKey = clip.coverBlobKey;
   if (res.posterBase64) {
     const poster = decodeBase64(res.posterBase64);
@@ -4600,8 +4641,17 @@ export const Actions = {
     },
   }),
 
+  // Retention policy: there is NO TTL/expiry/cleanup for jobs,
+  // clips or their blobs anywhere in this file — listJobs/listClips
+  // return the device's whole library, unbounded. deleteJob /
+  // deleteClip below are the only deletion path and run solely on
+  // the user's explicit, confirmed Delete tap in the UI. (Cache
+  // expiry for phone segments/captions and trending-thumbnail
+  // replacement are unrelated and never touch user clips.) The
+  // phone-gallery auto-save (api.ts + APK) is the durable copy if
+  // the hosted server's ephemeral disk is wiped on restart.
   deleteJob: defineAction({
-    description: "Deletes a job, its clips and their stored video/thumbnail files.",
+    description: "Deletes a job, its clips and their stored video/thumbnail files. Explicit user action only; clips never auto-expire.",
     request: z.object({ ...authShape, jobId: z.number().int().positive() }),
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
@@ -5117,8 +5167,8 @@ export const Actions = {
       }
       const key = `clips/${job.id}/slot-${args.slotIndex}-${crypto.randomUUID()}.mp4`;
       await ctx.blobs.put(key, bytes, { contentType: "video/mp4" });
-      if (clip.videoBlobKey && clip.videoBlobKey !== key)
-        await ctx.blobs.delete(clip.videoBlobKey).catch(() => undefined);
+      // Retention: keep the previous MP4 blob; the clip row below
+      // points at the new key. Clips never auto-expire.
       await db
         .update(schema.clips)
         .set({

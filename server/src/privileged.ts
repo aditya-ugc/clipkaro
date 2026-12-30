@@ -640,6 +640,36 @@ async function probeDuration(path: string): Promise<number> {
   return Number.isFinite(dur) ? dur : 0;
 }
 
+// Audio-stream presence + duration for a separate audio track file
+// (probe() above requires a video stream and returns null for .m4a).
+async function probeAudio(
+  path: string,
+): Promise<{ hasAudio: boolean; durationSec: number }> {
+  const res = await run(
+    "ffprobe",
+    [
+      "-v", "error",
+      "-show_entries", "stream=codec_type",
+      "-show_entries", "format=duration",
+      "-of", "json",
+      path,
+    ],
+    { timeoutMs: 30000 },
+  );
+  try {
+    const data = JSON.parse(res.stdout) as {
+      streams?: { codec_type?: string }[];
+      format?: { duration?: string };
+    };
+    return {
+      hasAudio: (data.streams ?? []).some((st) => st.codec_type === "audio"),
+      durationSec: Number(data.format?.duration ?? 0) || 0,
+    };
+  } catch {
+    return { hasAudio: false, durationSec: 0 };
+  }
+}
+
 // Mean audio level of a rendered file, so a Ready clip can prove its
 // audio track is really there (and a dub is not silent).
 async function audioMeanDb(path: string): Promise<number | null> {
@@ -975,6 +1005,12 @@ function youtubeVideoId(url: string): string | null {
 export interface PhoneSegment {
   videoPath: string;
   audioPath: string | null;
+  // True when the uploaded video file itself carries the audio track
+  // (APK muxed=1). A segment with neither audioPath nor muxed is
+  // VIDEO-ONLY: rendering from it produced a completely mute clip
+  // (captions fine, voice gone) because the silent lavfi fallback
+  // filled the gap and hasAudio was hardcoded true.
+  muxed: boolean;
   offsetSec: number;
   audioOffsetSec: number;
   height: number;
@@ -1008,6 +1044,7 @@ export function findPhoneSegment(
         segEndSec?: number;
         audioSegStartSec?: number;
         height?: number;
+        muxed?: boolean;
         videoFile?: string;
         audioFile?: string | null;
         createdAt?: number;
@@ -1037,6 +1074,7 @@ export function findPhoneSegment(
       const cand = {
         videoPath,
         audioPath,
+        muxed: meta.muxed === true,
         offsetSec: Math.max(0, startSec - segStart),
         audioOffsetSec: Math.max(
           0,
@@ -1049,10 +1087,18 @@ export function findPhoneSegment(
         segEndSec: segEnd,
         createdAt: Number(meta.createdAt) || 0,
       };
+      // Sound beats sharpness: a video-only 1080p segment must never
+      // shadow a 720p segment that actually has its audio track
+      // (that shadowing was a mute-clip path). Height decides only
+      // among segments that both carry sound (or both lack it).
+      const candSound = cand.audioPath || cand.muxed ? 1 : 0;
+      const bestSound = best && (best.audioPath || best.muxed) ? 1 : 0;
       if (
         !best ||
-        cand.height > best.height ||
-        (cand.height === best.height && cand.createdAt > best.createdAt)
+        candSound > bestSound ||
+        (candSound === bestSound &&
+          (cand.height > best.height ||
+            (cand.height === best.height && cand.createdAt > best.createdAt)))
       )
         best = cand;
     } catch {
@@ -4598,13 +4644,15 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
             args.deviceId,
           )
         : null;
+      let phoneVideoOnly = false;
       if (phone) {
         segmentPath = phone.videoPath;
         audioPath = phone.audioPath;
         audioOffsetSec = phone.audioOffsetSec;
         liveOffsetSec = phone.offsetSec;
+        phoneVideoOnly = !phone.audioPath && !phone.muxed;
         console.log(
-          `[renderClip] phone segment h=${phone.height} offset=${phone.offsetSec.toFixed(2)}`,
+          `[renderClip] phone segment h=${phone.height} offset=${phone.offsetSec.toFixed(2)} audio=${phone.audioPath ? "separate" : phone.muxed ? "muxed" : "MISSING"}`,
         );
       } else if (
         args.isLive &&
@@ -4832,17 +4880,59 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
       }
       const origGain = Math.min(1.5, Math.max(0, args.origGain ?? 1));
       const voiceGain = Math.min(1.5, Math.max(0, args.voiceGain ?? 1));
+      // Validate the separate audio track before encoding: a missing
+      // stream or a seek offset past the end of the audio file makes
+      // ffmpeg emit digital silence (apad then pads it to full
+      // length) — a valid-looking but completely mute MP4. Probe is
+      // audio-only metadata, ~50ms, run for audio+dub in parallel.
+      let audioSeekSec = Math.max(0, audioOffsetSec);
+      let dubSeekSec = Math.max(0, args.dubOffsetSec ?? 0);
+      const [audioProbe, dubProbe] = await Promise.all([
+        audioPath
+          ? probeAudio(audioPath).catch(() => null)
+          : Promise.resolve(null),
+        dubPath ? probeDuration(dubPath).catch(() => 0) : Promise.resolve(0),
+      ]);
+      if (audioPath && audioProbe && !audioProbe.hasAudio) {
+        console.log("[renderClip] separate audio file has no audio stream; treating as missing");
+        audioPath = null;
+      } else if (
+        audioPath &&
+        audioProbe &&
+        audioProbe.durationSec > 1 &&
+        audioSeekSec >= audioProbe.durationSec - 0.1
+      ) {
+        // Offset past the end (stale/overwritten sidecar): end-align
+        // instead of seeking into silence.
+        audioSeekSec = Math.max(0, audioProbe.durationSec - args.durationSec);
+        console.log(`[renderClip] audio offset clamped to ${audioSeekSec.toFixed(2)}s`);
+      }
+      if (dubPath && dubProbe > 1 && dubSeekSec >= dubProbe - 0.1)
+        dubSeekSec = Math.max(0, dubProbe - args.durationSec);
       const origRef = audioPath ? "[1:a]" : src.hasAudio ? "[0:a]" : null;
+      // NEVER silently render mute when sound is expected. The old
+      // anullsrc fallback turned "phone uploaded video but its audio
+      // track never arrived" into a Ready clip with no voice. Fail
+      // with a phone-re-extract error instead (api.ts force-extracts
+      // once on this message; actions treats it as retryable).
+      const soundExpected = origGain > 0 || (dubPath !== null && voiceGain > 0);
+      if (soundExpected && !origRef && !dubPath) {
+        return fail(
+          phoneVideoOnly || phoneUrl
+            ? "The sound track has not arrived from your phone yet (only the video did). Keep the app open — it will fetch the sound and retry automatically."
+            : "The source segment has no sound track, so the clip would be mute. Tap Retry to download it again.",
+        );
+      }
       const dubIdx = 1 + (audioPath ? 1 : 0);
       const audioChains: string[] = [];
       if (origRef) {
         audioChains.push(
-          `${origRef}aresample=48000${args.normalizeAudio ? ",dynaudnorm=f=150:g=15:p=0.9" : ""},volume=${origGain.toFixed(3)}[orig]`,
+          `${origRef}aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo${args.normalizeAudio ? ",dynaudnorm=f=150:g=15:p=0.9" : ""},volume=${origGain.toFixed(3)}[orig]`,
         );
       }
       if (dubPath) {
         audioChains.push(
-          `[${dubIdx}:a]aresample=48000,volume=${voiceGain.toFixed(3)}[voice]`,
+          `[${dubIdx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=${voiceGain.toFixed(3)}[voice]`,
         );
       }
       const trim = `apad,atrim=0:${args.durationSec.toFixed(3)}`;
@@ -4863,14 +4953,14 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
         "-i", segmentPath,
         ...(audioPath
           ? [
-              "-ss", String(Math.max(0, audioOffsetSec)),
+              "-ss", String(audioSeekSec),
               "-t", String(args.durationSec),
               "-i", audioPath,
             ]
           : []),
         ...(dubPath
           ? [
-              "-ss", String(Math.max(0, args.dubOffsetSec ?? 0)),
+              "-ss", String(dubSeekSec),
               "-t", String(args.durationSec),
               "-i", dubPath,
             ]
@@ -4896,12 +4986,14 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
         // Render-free CPU time sane vs fast; maxrate caps raised so
         // CRF, not the cap, decides quality on detailed scenes.
         "-preset", "veryfast",
-        "-crf", args.quality === "hd" ? "18" : args.quality === "data" ? "22" : "20",
+        "-crf", args.quality === "data" ? "22" : "20",
         "-maxrate", args.quality === "hd" ? "6000k" : args.quality === "data" ? "1800k" : "3200k",
         "-bufsize", args.quality === "hd" ? "12000k" : args.quality === "data" ? "3600k" : "6400k",
         "-r", "30",
         "-c:a", "aac",
         "-b:a", "128k",
+        "-ac", "2",
+        "-ar", "48000",
         "-movflags", "+faststart",
         "-y", outPath,
       ];
@@ -4929,12 +5021,21 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
           posterBase64 = readFileSync(posterPath).toString("base64");
         }
       }
-      // No post-render probe/volumedetect decode passes: nothing in
-      // actions reads hasAudio/audioMeanDb, and volumedetect decoded
-      // the whole clip again after every render (pure lateness).
+      // Audio proof before Ready: volumedetect decodes AUDIO ONLY
+      // (-vn), ~0.1-0.3s even for 60s — cheap insurance against ever
+      // shipping another mute clip. mean_volume -inf (null here) is
+      // exact digital silence: an empty/mis-seeked track, not a quiet
+      // scene (real audio always measures a finite dB). If sound was
+      // expected, fail retryable instead of marking Ready-mute.
+      const meanDb = await audioMeanDb(outPath).catch(() => null);
       console.log(
-        `[renderClip] done ${Date.now() - started}ms cues=${args.captionsOn ? renderCues.length : 0}`,
+        `[renderClip] done ${Date.now() - started}ms cues=${args.captionsOn ? renderCues.length : 0} audioMeanDb=${meanDb ?? "-inf"} origGain=${origGain} dub=${!!dubPath}`,
       );
+      if (soundExpected && meanDb === null) {
+        return fail(
+          "The rendered clip came out silent, so it was not saved. Keep the app open — the sound will be fetched again and the clip retried automatically.",
+        );
+      }
       return {
         ok: true,
         error: null,
@@ -4946,8 +5047,8 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
         durationSec: args.durationSec,
         renderMs: Date.now() - started,
         path: outPath,
-        hasAudio: true,
-        audioMeanDb: null,
+        hasAudio: meanDb !== null || !soundExpected,
+        audioMeanDb: meanDb,
         cuesUsed: args.captionsOn ? renderCues : [],
       };
     } catch (e) {
