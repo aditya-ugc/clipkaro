@@ -72,7 +72,13 @@ mkdirSync(join(DATA_DIR, "cache"), { recursive: true });
 const sqlite = new Database(join(DATA_DIR, "app.db"), { create: true });
 sqlite.exec("PRAGMA journal_mode = WAL;");
 sqlite.exec("PRAGMA busy_timeout = 8000;");
-sqlite.exec("PRAGMA synchronous = NORMAL;");
+// FULL (not NORMAL): a committed job/clip row must survive a crash.
+// Retention: nothing here expires jobs/clips/blobs — the only TTL
+// in this file is the 24h phone-segment cache cleanup below. The
+// real wipe risk is the host's ephemeral disk resetting DATA_DIR
+// on restart/deploy, which no in-process setting can prevent; the
+// durable copy is the phone-gallery auto-save (api.ts + APK v1.6).
+sqlite.exec("PRAGMA synchronous = FULL;");
 sqlite.exec(
   "CREATE TABLE IF NOT EXISTS __hosted_migrations (name TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)",
 );
@@ -807,7 +813,11 @@ async function handlePhoneSegment(req: Request, url: URL): Promise<Response> {
         m.segStartSec <= start + 0.6 &&
         m.segEndSec >= end - 0.6 &&
         (wantHeight <= 0 || (m.height || 0) >= wantHeight) &&
-        existsSync(join(PHONE_SEG_DIR, m.videoFile!)),
+        existsSync(join(PHONE_SEG_DIR, m.videoFile!)) &&
+        // Sound required: a video-only segment must NOT satisfy the
+        // check, or the client skips re-extraction and clips render
+        // mute (v5 bug). Muxed segments carry audio inside videoFile.
+        (!!m.muxed || (!!m.audioFile && existsSync(join(PHONE_SEG_DIR, m.audioFile)))),
     );
     return json({ ok: true, have });
   }
@@ -1308,9 +1318,11 @@ const server = Bun.serve({
         return json({
           ok: true,
           service: "clipkaro",
-          version: "phone-segment-v4",
+          version: "phone-segment-v5",
           phoneCaptions: true,
           phoneDebugPersist: true,
+          clipRetention: "no-ttl",
+          clipAutoSaveToPhone: true,
           actions: Object.keys(actionMap).length,
           migrationsApplied,
           uptimeSec: Math.round(process.uptime()),

@@ -2471,12 +2471,16 @@ function DraggableBox({
     startY: number;
     orig: Box;
   } | null>(null);
+  // Render (and drag from) the clamped box, never the raw stored one:
+  // a box saved by auto-detect or an old template must not paint
+  // outside the frame even before the user touches it.
+  const safeBox = clampCropBox(box);
   const begin = (mode: "move" | BoxCorner) => (e: React.PointerEvent) => {
     e.preventDefault();
     e.stopPropagation();
     onActivate?.();
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-    drag.current = { mode, startX: e.clientX, startY: e.clientY, orig: box };
+    drag.current = { mode, startX: e.clientX, startY: e.clientY, orig: safeBox };
   };
   const move = (e: React.PointerEvent) => {
     const d = drag.current;
@@ -2507,51 +2511,63 @@ function DraggableBox({
   const end = () => {
     drag.current = null;
   };
+  // Handles sit mostly INSIDE the box (translate 1/4, not 1/2): the
+  // 18px dot then ends exactly at the box edge, so a box clamped to
+  // the frame edge keeps its dots fully visible inside the frame's
+  // overflow-hidden clip instead of half-escaping the container.
   const corners: { id: BoxCorner; name: string; className: string; cursor: string }[] = [
-    { id: "nw", name: "top-left", className: "left-0 top-0 -translate-x-1/2 -translate-y-1/2", cursor: "cursor-nwse-resize" },
-    { id: "ne", name: "top-right", className: "right-0 top-0 translate-x-1/2 -translate-y-1/2", cursor: "cursor-nesw-resize" },
-    { id: "sw", name: "bottom-left", className: "bottom-0 left-0 -translate-x-1/2 translate-y-1/2", cursor: "cursor-nesw-resize" },
-    { id: "se", name: "bottom-right", className: "bottom-0 right-0 translate-x-1/2 translate-y-1/2", cursor: "cursor-nwse-resize" },
+    { id: "nw", name: "top-left", className: "left-0 top-0 -translate-x-1/4 -translate-y-1/4", cursor: "cursor-nwse-resize" },
+    { id: "ne", name: "top-right", className: "right-0 top-0 translate-x-1/4 -translate-y-1/4", cursor: "cursor-nesw-resize" },
+    { id: "sw", name: "bottom-left", className: "bottom-0 left-0 -translate-x-1/4 translate-y-1/4", cursor: "cursor-nesw-resize" },
+    { id: "se", name: "bottom-right", className: "bottom-0 right-0 translate-x-1/4 translate-y-1/4", cursor: "cursor-nwse-resize" },
   ];
   return (
     <div
       role="slider"
       aria-label={`${label} crop box. Drag to move it anywhere. Drag any of its four corners to resize.`}
-      aria-valuetext={`${Math.round(box.x * 100)} percent across, ${Math.round(box.y * 100)} percent down, ${Math.round(box.w * 100)} by ${Math.round(box.h * 100)} percent`}
+      aria-valuetext={`${Math.round(safeBox.x * 100)} percent across, ${Math.round(safeBox.y * 100)} percent down, ${Math.round(safeBox.w * 100)} by ${Math.round(safeBox.h * 100)} percent`}
       tabIndex={0}
       onKeyDown={(e) => {
         const step = 0.03;
         if (e.shiftKey) {
-          if (e.key === "ArrowLeft") onChange(clampCropBox({ ...box, w: box.w - step }));
-          if (e.key === "ArrowRight") onChange(clampCropBox({ ...box, w: box.w + step }));
-          if (e.key === "ArrowUp") onChange(clampCropBox({ ...box, h: box.h - step }));
-          if (e.key === "ArrowDown") onChange(clampCropBox({ ...box, h: box.h + step }));
+          if (e.key === "ArrowLeft") onChange(clampCropBox({ ...safeBox, w: safeBox.w - step }));
+          if (e.key === "ArrowRight") onChange(clampCropBox({ ...safeBox, w: safeBox.w + step }));
+          if (e.key === "ArrowUp") onChange(clampCropBox({ ...safeBox, h: safeBox.h - step }));
+          if (e.key === "ArrowDown") onChange(clampCropBox({ ...safeBox, h: safeBox.h + step }));
           return;
         }
-        if (e.key === "ArrowLeft") onChange(clampCropBox({ ...box, x: box.x - step }));
-        if (e.key === "ArrowRight") onChange(clampCropBox({ ...box, x: box.x + step }));
-        if (e.key === "ArrowUp") onChange(clampCropBox({ ...box, y: box.y - step }));
-        if (e.key === "ArrowDown") onChange(clampCropBox({ ...box, y: box.y + step }));
+        if (e.key === "ArrowLeft") onChange(clampCropBox({ ...safeBox, x: safeBox.x - step }));
+        if (e.key === "ArrowRight") onChange(clampCropBox({ ...safeBox, x: safeBox.x + step }));
+        if (e.key === "ArrowUp") onChange(clampCropBox({ ...safeBox, y: safeBox.y - step }));
+        if (e.key === "ArrowDown") onChange(clampCropBox({ ...safeBox, y: safeBox.y + step }));
       }}
       onPointerDown={begin("move")}
       onPointerMove={move}
       onPointerUp={end}
       onPointerCancel={end}
-      className="absolute touch-none rounded-md"
+      // touch-none ONLY on the box/handles: a drag starting here moves
+      // the box and never scrolls the page; a scroll starting anywhere
+      // else on the frame still scrolls (container has no touch-none).
+      className="absolute touch-none select-none rounded-md"
       style={{
-        left: `${box.x * 100}%`,
-        top: `${box.y * 100}%`,
-        width: `${box.w * 100}%`,
-        height: `${box.h * 100}%`,
+        left: `${safeBox.x * 100}%`,
+        top: `${safeBox.y * 100}%`,
+        width: `${safeBox.w * 100}%`,
+        height: `${safeBox.h * 100}%`,
         border: `3px solid ${color}`,
         boxShadow: active
           ? `0 0 0 2px rgba(0,0,0,0.55), 0 0 18px ${color}66`
           : "0 0 0 1px rgba(0,0,0,0.45)",
-        zIndex: active ? 20 : 10,
+        // Local to the frame's isolated stacking context (z-0): the
+        // active box only needs to beat the other box. It must never
+        // tie/beat the sticky Live result (z-[25]) or header (z-30) —
+        // z-20 here tied the pinned preview and, coming later in the
+        // DOM, painted OVER it while scrolling.
+        zIndex: active ? 2 : 1,
       }}
     >
       <span
-        className="pointer-events-none absolute left-1 top-1 z-10 whitespace-nowrap rounded px-1.5 py-0.5 text-[10px] font-extrabold tracking-wide text-[#071426]"
+        className="pointer-events-none absolute left-1 top-1 z-[1] whitespace-nowrap rounded px-1.5 py-0.5 text-[10px] font-extrabold tracking-wide text-[#071426]"
         style={{ backgroundColor: color }}
       >
         {label}
@@ -2565,7 +2581,7 @@ function DraggableBox({
           onPointerMove={move}
           onPointerUp={end}
           onPointerCancel={end}
-          className={`absolute z-20 flex h-9 w-9 touch-none items-center justify-center rounded-full ${corner.className} ${corner.cursor}`}
+          className={`absolute z-[2] flex h-9 w-9 touch-none items-center justify-center rounded-full ${corner.className} ${corner.cursor}`}
         >
           <span
             className="block h-[18px] w-[18px] rounded-full border-[3px] bg-[#071426] shadow-[0_2px_8px_rgba(0,0,0,0.6)]"
@@ -2677,15 +2693,22 @@ function BoxEditor({
           : ["Game on top", "Cam on top"];
   return (
     <div className="mt-5">
+      {/* Frame clip box: relative + isolate + z-0 confines the boxes'
+          z-indexes inside this container, and overflow-hidden clips
+          them (and their corner handles) to the frame image. Without
+          this the active box (old z-20) tied the sticky Live result
+          (z-20) and, later in the DOM, floated over it on scroll.
+          No touch-none here: scrolling may start on the frame; only
+          the boxes/handles themselves are touch-none. */}
       <div
         ref={frameRef}
-        className="relative mt-2 aspect-video w-full touch-none"
+        className="relative isolate z-0 mt-2 aspect-video w-full select-none overflow-hidden rounded-3xl"
       >
         {frameUrl ? (
           <img
             src={frameUrl}
             alt={frameKind === "thumbnail" ? "Video thumbnail" : "Real frame from your video"}
-            className="absolute inset-0 h-full w-full rounded-3xl border border-[var(--border)] object-cover"
+            className="pointer-events-none absolute inset-0 h-full w-full rounded-3xl border border-[var(--border)] object-cover"
             draggable={false}
           />
         ) : (
@@ -2700,7 +2723,7 @@ function BoxEditor({
         {frameLoading && (
           <span
             role="status"
-            className="absolute left-3 top-3 z-20 inline-flex items-center gap-1.5 rounded-full bg-black/75 px-3 py-1.5 text-xs font-bold text-white"
+            className="absolute left-3 top-3 z-[3] inline-flex items-center gap-1.5 rounded-full bg-black/75 px-3 py-1.5 text-xs font-bold text-white"
           >
             <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
             Loading sharp frame
@@ -2711,7 +2734,7 @@ function BoxEditor({
           <button
             type="button"
             onClick={onRetryFrame}
-            className="absolute left-3 top-3 z-20 inline-flex items-center gap-1.5 rounded-full bg-[var(--accent)] px-3 py-2 text-xs font-extrabold text-white active:scale-95"
+            className="absolute left-3 top-3 z-[3] inline-flex items-center gap-1.5 rounded-full bg-[var(--accent)] px-3 py-2 text-xs font-extrabold text-white active:scale-95"
           >
             <RefreshCw className="h-3.5 w-3.5" aria-hidden />
             Load sharp frame
@@ -4448,6 +4471,37 @@ function CreateTab({
       setFormError(e instanceof Error ? e.message : "The job could not be created. Please try again."),
   });
 
+  // Honest create progress: this is ONE request (upload, or server
+  // checks the link and creates the job), so there is no real % to
+  // show yet — never fake one. Show the real elapsed time and say
+  // plainly when it is taking long. The job's real stage/% appears
+  // in My clips the moment this request returns.
+  const [createElapsedSec, setCreateElapsedSec] = useState(0);
+  useEffect(() => {
+    if (!create.isPending) {
+      setCreateElapsedSec(0);
+      return;
+    }
+    const started = Date.now();
+    setCreateElapsedSec(0);
+    const t = setInterval(
+      () => setCreateElapsedSec(Math.floor((Date.now() - started) / 1000)),
+      1000,
+    );
+    return () => clearInterval(t);
+  }, [create.isPending]);
+  const createPendingLabel = file
+    ? createElapsedSec >= 15
+      ? `Still uploading... ${createElapsedSec}s`
+      : createElapsedSec >= 1
+        ? `Uploading video... ${createElapsedSec}s`
+        : "Uploading video..."
+    : createElapsedSec >= 15
+      ? `Still checking... ${createElapsedSec}s`
+      : createElapsedSec >= 5
+        ? `Checking your clips... ${createElapsedSec}s`
+        : "Checking your clips...";
+
   const validateStep1 = (): boolean => {
     setFormError(null);
     if (file) return true;
@@ -5741,7 +5795,10 @@ function CreateTab({
           {/* One pinned live result for the whole step. Every control in
               sections 1-5 shows here: layout, boxes, hook text/style/
               position, captions, watermark, progress bar, punch zoom. */}
-          <div className="sticky top-[3.9rem] z-20 mt-3 rounded-[20px] border border-[var(--border)] bg-[var(--surface)] p-3 shadow-[0_16px_40px_rgba(0,0,0,0.45)]">
+          {/* Layer order: frame/boxes z-0 (isolated) < this pinned
+              preview z-[25] < header z-30. Scrolling content, boxes
+              included, always passes UNDER this card. */}
+          <div className="sticky top-[3.9rem] z-[25] isolate mt-3 rounded-[20px] border border-[var(--border)] bg-[var(--surface)] p-3 shadow-[0_16px_40px_rgba(0,0,0,0.45)]">
             <div className="flex items-start gap-3.5">
               <div className="relative aspect-[9/16] w-[118px] shrink-0 overflow-hidden rounded-[1.1rem] border border-[var(--border)] bg-black">
                 <div className={`absolute inset-0 ${punchZoom ? "scale-[1.07]" : ""}`}>
@@ -6507,7 +6564,7 @@ function CreateTab({
               {create.isPending ? (
                 <>
                   <Loader2 className="h-6 w-6 animate-spin" aria-hidden />
-                  {file ? "Uploading video..." : "Checking your clips..."}
+                  <span aria-live="polite">{createPendingLabel}</span>
                 </>
               ) : (
                 <>
@@ -6516,6 +6573,18 @@ function CreateTab({
                 </>
               )}
             </button>
+          )}
+          {step === 3 && create.isPending && createElapsedSec >= 15 && (
+            <p
+              role="status"
+              className="mt-2 rounded-2xl bg-[var(--surface)] px-4 py-2.5 text-center text-xs font-semibold leading-relaxed text-[var(--dim)]"
+            >
+              {file
+                ? "Upload is taking long — probably a slow connection. Keep this tab open and don't tap again."
+                : "The server is taking long to check this link — probably a slow connection. Keep this tab open and don't tap again."}{" "}
+              The real stage and % show in My clips as soon as the job is
+              created.
+            </p>
           )}
         </div>
       </div>
