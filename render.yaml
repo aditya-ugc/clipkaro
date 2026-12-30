@@ -4,3 +4,23 @@ services:
     runtime: docker
     plan: free
     healthCheckPath: /health
+    envVars:
+      # Render free = 512MB RAM. If the always-on bgutil node POT
+      # provider + ffmpeg OOMs, set POT_MODE=script (on-demand token
+      # generation, no node server) and redeploy.
+      - key: POT_MODE
+        value: server
+      # Optional: set to your public URL (https://clipkaro.onrender.com)
+      # so blob URLs are absolute even behind proxies. Normally the
+      # Host header is enough.
+      # - key: PUBLIC_BASE_URL
+      #   value: https://clipkaro.onrender.com
+      # Optional YouTube unblock helpers if POT alone is not enough:
+      # - key: YTDLP_PO_TOKEN
+      #   sync: false
+      # - key: YTDLP_COOKIES_FILE
+      #   value: /app/data/cookies.txt
+    # NOTE: free plan has no persistent disk — DATA_DIR (/app/data:
+    # sqlite DB, blobs, cache) resets on every deploy/restart/sleep
+    # cycle. Clips are per-device and re-creatable; add a Render disk
+    # (paid) mounted at /app/data to keep libraries across restarts.

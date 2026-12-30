@@ -1,4 +1,6 @@
-.venv
+node_modules
 data
-__pycache__
-*.zip
+dist-server
+client/dist
+.bun-cache
+*.log

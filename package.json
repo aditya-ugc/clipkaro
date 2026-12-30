@@ -1,0 +1,32 @@
+{
+  "dependencies": {
+    "@hatch/space-sdk": "file:./shim/space-sdk",
+    "@tanstack/react-query": "5.100.10",
+    "drizzle-orm": "0.45.2",
+    "lucide-react": "0.544.0",
+    "react": "19.2.5",
+    "react-dom": "19.2.5",
+    "zod": "4.4.3"
+  },
+  "devDependencies": {
+    "@tailwindcss/cli": "4.1.13",
+    "@types/bun": "1.4.2",
+    "@types/react": "19.2.14",
+    "@types/react-dom": "19.2.3",
+    "tailwindcss": "4.1.13",
+    "tailwindcss-safe-area": "1.3.0",
+    "typescript": "5.6.3"
+  },
+  "name": "clipkaro-hosted",
+  "packageManager": "bun@1.4.4",
+  "private": true,
+  "scripts": {
+    "build:client": "bun ./client/build.mjs",
+    "build:server": "bun ./build-server.mjs",
+    "build": "bun run build:client && bun run build:server",
+    "start": "bun ./dist-server/server.js",
+    "start:src": "bun ./server-main.ts"
+  },
+  "type": "module",
+  "version": "1.0.0"
+}

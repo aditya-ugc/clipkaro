@@ -1,0 +1,783 @@
+// clipkaro standalone server runtime (hosted port).
+//
+// Replaces the Hatch Space runtime for server/src/actions.ts +
+// server/src/privileged.ts, which are used verbatim except for small
+// env-based glue (see README "Diffs to server/src"):
+//   - ctx.db            -> drizzle-orm/bun-sqlite over bun:sqlite,
+//                          drizzle/*.sql migrations applied on boot
+//   - ctx.blobs         -> files under $DATA_DIR/blobs, served at
+//                          GET /blobs/<key> with Range support
+//   - ctx.executePrivileged(contract, args)
+//                       -> handlers[contract.name](args) in-process
+//   - ctx.agent.spawnTask
+//                       -> in-process background driver that runs the
+//                          same processStep/joinClip pipeline the client
+//                          drives (render guarantee path); the Trending
+//                          Twitch/Kick supplement is a no-op (the YouTube
+//                          live catalog is already saved by refreshTrending)
+//   - ctx.inference.complete
+//                       -> heuristics: hook/SEO from the title, dub
+//                          translation via the free Google Translate
+//                          endpoint (fallback: original lines), vision
+//                          (detectLayout) throws so the caller's own
+//                          fallback boxes are used
+//   - ctx.viewer        -> { isOwner: false } so per-device isolation
+//                          applies to everyone; legacy null-device rows
+//                          stay hidden
+//   - ctx.slug          -> "clipping-tool" (cacheDir is env-overridden
+//                          via CLIPKARO_CACHE_DIR, see entrypoint.sh)
+//
+// Wire contract (shim/space-sdk/client.ts):
+//   POST /actions { action, args } -> 200 action response JSON directly,
+//   non-2xx { error } for transport/validation failures.
+//   GET  /health, GET /blobs/<key>, static client/dist with SPA fallback.
+
+import { Database } from "bun:sqlite";
+import { drizzle } from "drizzle-orm/bun-sqlite";
+import { eq } from "drizzle-orm";
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+} from "node:fs";
+import { dirname, join, normalize, resolve, sep } from "node:path";
+import { Actions } from "./server/src/actions";
+import { handlers } from "./server/src/privileged";
+import * as schema from "./server/src/schema";
+
+// Bundled build lives in dist-server/; source run lives at repo root.
+const ROOT =
+  process.env.APP_ROOT ??
+  (import.meta.dir.endsWith(`${sep}dist-server`)
+    ? dirname(import.meta.dir)
+    : import.meta.dir);
+const PORT = Number(process.env.PORT ?? 7860);
+const HOST = process.env.HOST ?? "0.0.0.0";
+const DATA_DIR = resolve(process.env.DATA_DIR ?? join(ROOT, "data"));
+const BLOB_DIR = join(DATA_DIR, "blobs");
+const CLIENT_DIST = resolve(process.env.CLIENT_DIST ?? join(ROOT, "client", "dist"));
+const PUBLIC_BASE_URL = (process.env.PUBLIC_BASE_URL ?? "").replace(/\/+$/, "");
+
+mkdirSync(BLOB_DIR, { recursive: true });
+mkdirSync(join(DATA_DIR, "cache"), { recursive: true });
+
+// ---------- database + migrations ----------
+
+const sqlite = new Database(join(DATA_DIR, "app.db"), { create: true });
+sqlite.exec("PRAGMA journal_mode = WAL;");
+sqlite.exec("PRAGMA busy_timeout = 8000;");
+sqlite.exec("PRAGMA synchronous = NORMAL;");
+sqlite.exec(
+  "CREATE TABLE IF NOT EXISTS __hosted_migrations (name TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)",
+);
+
+function runMigrations(): string[] {
+  const dir = join(ROOT, "drizzle");
+  const files = readdirSync(dir)
+    .filter((f) => f.endsWith(".sql"))
+    .sort();
+  const applied = new Set(
+    (sqlite.query("SELECT name FROM __hosted_migrations").all() as { name: string }[]).map(
+      (r) => r.name,
+    ),
+  );
+  const done: string[] = [];
+  for (const file of files) {
+    if (applied.has(file)) continue;
+    const sql = readFileSync(join(dir, file), "utf8");
+    const statements = sql
+      .split("--> statement-breakpoint")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const tx = sqlite.transaction(() => {
+      for (const stmt of statements) sqlite.exec(stmt);
+      sqlite
+        .query("INSERT INTO __hosted_migrations (name, applied_at) VALUES (?, ?)")
+        .run(file, Date.now());
+    });
+    tx();
+    done.push(file);
+  }
+  return done;
+}
+
+const migrationsApplied = runMigrations();
+const db = drizzle(sqlite, { schema });
+
+// ---------- blobs (disk) ----------
+
+const MIME_BY_EXT: Record<string, string> = {
+  mp4: "video/mp4",
+  mov: "video/quicktime",
+  webm: "video/webm",
+  mp3: "audio/mpeg",
+  m4a: "audio/mp4",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  png: "image/png",
+  webp: "image/webp",
+  json: "application/json",
+};
+
+function blobPath(key: string): string {
+  const clean = normalize(key).replace(/^(\.\.[/\\])+/, "");
+  const path = resolve(join(BLOB_DIR, clean));
+  if (path !== BLOB_DIR && !path.startsWith(BLOB_DIR + sep))
+    throw new Error(`Invalid blob key: ${key}`);
+  return path;
+}
+
+function blobContentType(key: string, path: string): string {
+  try {
+    const meta = JSON.parse(readFileSync(`${path}.meta.json`, "utf8")) as {
+      contentType?: string;
+    };
+    if (meta.contentType) return meta.contentType;
+  } catch {
+    // fall through to extension
+  }
+  const ext = key.split(".").pop()?.toLowerCase() ?? "";
+  return MIME_BY_EXT[ext] ?? "application/octet-stream";
+}
+
+function makeBlobs(origin: string) {
+  return {
+    async put(
+      key: string,
+      bytes: Uint8Array | ArrayBuffer | string,
+      opts?: { contentType?: string; public?: boolean },
+    ) {
+      const path = blobPath(key);
+      mkdirSync(dirname(path), { recursive: true });
+      const data =
+        typeof bytes === "string"
+          ? Buffer.from(bytes.replace(/^data:[^;]+;base64,/, ""), "base64")
+          : bytes instanceof ArrayBuffer
+            ? new Uint8Array(bytes)
+            : bytes;
+      await Bun.write(path, data);
+      if (opts?.contentType)
+        await Bun.write(
+          `${path}.meta.json`,
+          JSON.stringify({ contentType: opts.contentType, public: !!opts.public }),
+        );
+      return { key, size: data.byteLength };
+    },
+    async getUrl(key: string, _opts?: { public?: boolean }) {
+      // Absolute URL: the client plays/downloads it, and actions.ts also
+      // fetch()es some blob URLs server-side (fetchBlobBytes, dubUrl,
+      // getUploadBase64), so a relative path would break those.
+      const encoded = key.split("/").map(encodeURIComponent).join("/");
+      return `${origin}/blobs/${encoded}`;
+    },
+    async head(key: string) {
+      const path = blobPath(key);
+      if (!existsSync(path)) return null;
+      const st = statSync(path);
+      return { key, size: st.size, contentType: blobContentType(key, path) };
+    },
+    async delete(key: string) {
+      const path = blobPath(key);
+      await Bun.file(path).delete().catch(() => undefined);
+      await Bun.file(`${path}.meta.json`).delete().catch(() => undefined);
+      return { key, deleted: true };
+    },
+  };
+}
+
+// ---------- inference heuristics ----------
+
+const PROFANITY: [RegExp, string][] = [
+  [/\bfuck(ing|er|ed)?\b/gi, "freaking"],
+  [/\bshit\b/gi, "stuff"],
+  [/\bbitch\b/gi, "jerk"],
+  [/\bbastard\b/gi, "jerk"],
+  [/\basshole\b/gi, "jerk"],
+  [/\b(bhenchod|madarchod|chutiya|gaandu|harami|kamina)\b/gi, "yaar"],
+];
+
+function censorText(text: string): string {
+  let out = text;
+  for (const [re, repl] of PROFANITY) out = out.replace(re, repl);
+  return out;
+}
+
+async function googleTranslate(text: string, target: "hi" | "en"): Promise<string> {
+  const url =
+    "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto" +
+    `&tl=${target}&dt=t&q=${encodeURIComponent(text)}`;
+  const res = await fetch(url, {
+    signal: AbortSignal.timeout(8000),
+    headers: { "user-agent": "Mozilla/5.0" },
+  });
+  if (!res.ok) throw new Error(`translate ${res.status}`);
+  const data = (await res.json()) as unknown;
+  // Shape: [[["translated","original",...], ...], ...]
+  const segments = Array.isArray(data) && Array.isArray(data[0]) ? data[0] : [];
+  const out = segments
+    .map((s) => (Array.isArray(s) && typeof s[0] === "string" ? s[0] : ""))
+    .join("")
+    .trim();
+  if (!out) throw new Error("empty translation");
+  return out;
+}
+
+// Second free provider (no key; small daily quota per IP). Used only
+// when Google's unofficial endpoint rate-limits the server IP (429).
+async function myMemoryTranslate(
+  text: string,
+  target: "hi" | "en",
+): Promise<string> {
+  const source = /[\u0900-\u097F]/.test(text) ? "hi" : "en";
+  if (source === target) return text;
+  const url =
+    "https://api.mymemory.translated.net/get" +
+    `?q=${encodeURIComponent(text.slice(0, 480))}&langpair=${source}|${target}`;
+  const res = await fetch(url, { signal: AbortSignal.timeout(8000) });
+  if (!res.ok) throw new Error(`mymemory ${res.status}`);
+  const data = (await res.json()) as {
+    responseData?: { translatedText?: string };
+  };
+  const out = data.responseData?.translatedText?.trim() ?? "";
+  if (!out || /MYMEMORY WARNING/i.test(out)) throw new Error("mymemory quota");
+  return out;
+}
+
+async function translateOne(text: string, target: "hi" | "en"): Promise<string> {
+  try {
+    return await googleTranslate(text, target);
+  } catch {
+    return myMemoryTranslate(text, target);
+  }
+}
+
+async function translateLinesHeuristic(
+  prompt: string,
+): Promise<{ lines: string[] }> {
+  const target: "hi" | "en" = /into natural spoken Hindi/i.test(prompt) ? "hi" : "en";
+  const censor = /Censor swear words/i.test(prompt);
+  const input: string[] = [];
+  for (const line of prompt.split("\n")) {
+    const m = line.match(/^\s*\d+\.\s+(.*\S)\s*$/);
+    if (m) input.push(m[1]!);
+  }
+  if (input.length === 0) throw new Error("No lines found to translate.");
+  const prepared = input.map((l) => (censor ? censorText(l) : l));
+  // One batched Google request first (fewer calls = less 429 risk);
+  // newline-separated lines usually round-trip 1:1.
+  if (input.length > 1) {
+    try {
+      const joined = await googleTranslate(prepared.join("\n"), target);
+      const parts = joined.split("\n").map((s) => s.trim());
+      if (parts.length === input.length && parts.every(Boolean))
+        return { lines: parts.map((p) => (censor ? censorText(p) : p)) };
+    } catch {
+      // fall through to per-line chain
+    }
+  }
+  const out: string[] = new Array(input.length).fill("");
+  let next = 0;
+  const worker = async () => {
+    while (next < input.length) {
+      const i = next++;
+      try {
+        out[i] = await translateOne(prepared[i]!, target);
+      } catch {
+        out[i] = prepared[i]!; // honest fallback: original line, never invented
+      }
+      if (censor) out[i] = censorText(out[i]!);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(4, input.length) }, worker));
+  return { lines: out };
+}
+
+function hookAndCaptionHeuristic(prompt: string): { hook: string; caption: string } {
+  const title = prompt.match(/Video title:\s*"([^"]*)"/)?.[1]?.trim() ?? "";
+  const author = prompt.match(/Creator:\s*(.+)/)?.[1]?.trim() ?? "";
+  const userHook = prompt.match(/Hook given by the user:\s*"([^"]*)"/)?.[1]?.trim() ?? "";
+
+  const cleanTitle = title
+    .replace(/\[[^\]]*\]|\([^)]*\)/g, " ")
+    .replace(/#\S+/g, " ")
+    .split(/\s*[|•·]\s*/)[0]!
+    .replace(/\s+/g, " ")
+    .trim();
+  const hookSource = userHook || cleanTitle || "Wait For The End";
+  const hook =
+    hookSource
+      .replace(/[#@]/g, "")
+      .split(/\s+/)
+      .slice(0, 7)
+      .join(" ")
+      .replace(/[.!?,;:]+$/, "")
+      .trim() || "Wait For The End";
+
+  const words = cleanTitle
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, " ")
+    .split(/\s+/)
+    .filter(
+      (w) =>
+        w.length > 3 &&
+        !["this", "that", "with", "from", "video", "full", "part", "live", "watch"].includes(w),
+    );
+  const tags: string[] = [];
+  for (const w of words) {
+    const tag = `#${w}`;
+    if (!tags.includes(tag)) tags.push(tag);
+    if (tags.length >= 3) break;
+  }
+  for (const tag of ["#shorts", "#viral", "#trending", "#reels", "#clipkaro"]) {
+    if (tags.length >= 5) break;
+    if (!tags.includes(tag)) tags.push(tag);
+  }
+
+  const caption = [
+    cleanTitle ? `${cleanTitle.replace(/#/g, "")} 🔥` : `${hook} 🔥`,
+    author ? `Best moment from ${author} — watch till the end!` : "Watch till the end!",
+    "Did you expect that ending? Comment below 👇",
+    tags.slice(0, 5).join(" "),
+  ].join("\n");
+  return { hook, caption };
+}
+
+async function inferenceComplete(
+  promptInput: unknown,
+  opts?: { images?: unknown[]; schema?: unknown; timeout_secs?: number },
+): Promise<unknown> {
+  const prompt = Array.isArray(promptInput)
+    ? promptInput.filter(Boolean).join("\n")
+    : String(promptInput ?? "");
+  // Vision (detectLayout): no model on this server. Throwing makes the
+  // caller return its own fallback boxes + "drag them to adjust" note.
+  if (opts?.images && opts.images.length > 0)
+    throw new Error("Vision auto-detect is not available on this server.");
+  if (/Translate each numbered spoken line/i.test(prompt))
+    return translateLinesHeuristic(prompt);
+  if (/punchy hook title/i.test(prompt) || /SEO caption/i.test(prompt))
+    return hookAndCaptionHeuristic(prompt);
+  throw new Error("Inference is not available on this server for this request.");
+}
+
+// ---------- action dispatch ----------
+
+type ActionDef = {
+  request: { parse: (v: unknown) => unknown };
+  response?: unknown;
+  handler: (ctx: unknown, args: unknown) => Promise<unknown>;
+};
+
+const actionMap = Actions as unknown as Record<string, ActionDef>;
+const handlerMap = handlers as unknown as Record<
+  string,
+  (args: unknown) => Promise<unknown>
+>;
+
+function requestOrigin(req: Request): string {
+  if (PUBLIC_BASE_URL) return PUBLIC_BASE_URL;
+  const host = req.headers.get("x-forwarded-host") ?? req.headers.get("host");
+  const proto = req.headers.get("x-forwarded-proto") ?? "http";
+  if (host) return `${proto}://${host}`;
+  return `http://127.0.0.1:${PORT}`;
+}
+
+function makeCtx(origin: string) {
+  return {
+    db: () => db,
+    blobs: makeBlobs(origin),
+    invalidateQueries: () => undefined,
+    viewer: { isOwner: false },
+    slug: "clipping-tool",
+    agent: {
+      spawnTask: (message: string, opts?: { expectsAction?: string; dedupeKey?: string }) =>
+        spawnTask(message, opts),
+    },
+    inference: { complete: inferenceComplete },
+    executePrivileged: async (
+      contract: { name?: string; request?: { parse: (v: unknown) => unknown }; timeoutMs?: number },
+      args: unknown,
+    ) => {
+      const name = contract?.name ?? "";
+      const fn = handlerMap[name];
+      if (!fn) throw new Error(`Unknown privileged contract: ${name || "(unnamed)"}`);
+      const parsed = contract.request ? contract.request.parse(args) : args;
+      const timeoutMs = contract.timeoutMs ?? 180_000;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([
+          fn(parsed),
+          new Promise((_, reject) => {
+            timer = setTimeout(
+              () => reject(new Error(`Clip engine step timed out (${name}).`)),
+              timeoutMs,
+            );
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    },
+  };
+}
+
+async function dispatch(
+  action: string,
+  rawArgs: unknown,
+  origin: string,
+): Promise<unknown> {
+  const def = actionMap[action];
+  if (!def) throw Object.assign(new Error(`Unknown action: ${action}`), { status: 404 });
+  const args = def.request.parse(rawArgs ?? {});
+  return def.handler(makeCtx(origin), args);
+}
+
+// ---------- background render driver (ctx.agent.spawnTask) ----------
+//
+// spawnAgentRenderInternal hands a clip to the "background agent" with a
+// prose message + expectsAction "saveClipResult" and dedupeKey
+// "render-clip-<clipId>-<ts>". Standalone there is no agent, so we run
+// the exact same pipeline the client drives — processStep until the clip
+// is ready / needs join, then joinClip with the stored part blobs —
+// server-side, in the background, with the job owner's deviceId read
+// from the DB (verified against the accessToken in the message).
+// Upload jobs fetch their source bytes back via getUploadBase64.
+
+const activeDrivers = new Set<number>();
+const driverQueue: (() => Promise<void>)[] = [];
+let runningDrivers = 0;
+const MAX_DRIVERS = 2;
+const spawnCounts = new Map<number, number>();
+
+function pumpDrivers() {
+  while (runningDrivers < MAX_DRIVERS && driverQueue.length > 0) {
+    const job = driverQueue.shift()!;
+    runningDrivers += 1;
+    job()
+      .catch((e) => console.error("[bg-render]", e))
+      .finally(() => {
+        runningDrivers -= 1;
+        pumpDrivers();
+      });
+  }
+}
+
+async function markClipNeedsAttention(clipId: number, note: string) {
+  await db
+    .update(schema.clips)
+    .set({ status: "needs_attention", stage: "Needs attention", statusNote: note, updatedAt: new Date() })
+    .where(eq(schema.clips.id, clipId));
+}
+
+async function driveClipRender(clipId: number, jobId: number, accessToken: string) {
+  const origin = PUBLIC_BASE_URL || `http://127.0.0.1:${PORT}`;
+  const [job] = await db.select().from(schema.jobs).where(eq(schema.jobs.id, jobId));
+  if (!job || !job.accessToken || job.accessToken !== accessToken) {
+    console.error(`[bg-render] clip ${clipId}: job/token mismatch, skipping`);
+    return;
+  }
+  if (!job.deviceId) {
+    await markClipNeedsAttention(
+      clipId,
+      "Background render is not available for this clip on this server. Tap Retry.",
+    );
+    return;
+  }
+  const deviceId = job.deviceId;
+
+  // Fresh chances with the hosted yt-dlp setup (POT provider + client
+  // retries), but keep attempts >= 1 so the adaptive fast-finish path
+  // (480p source) stays available.
+  const [clip0] = await db.select().from(schema.clips).where(eq(schema.clips.id, clipId));
+  if (clip0 && clip0.attempts >= 6)
+    await db
+      .update(schema.clips)
+      .set({ attempts: 3, updatedAt: new Date() })
+      .where(eq(schema.clips.id, clipId));
+
+  let sourceBase64: string | undefined;
+  if (job.platform === "upload") {
+    const up = (await dispatch(
+      "getUploadBase64",
+      { jobId, accessToken },
+      origin,
+    ).catch(() => null)) as { ok?: boolean; videoBase64?: string | null } | null;
+    if (up?.ok && up.videoBase64) sourceBase64 = up.videoBase64;
+  }
+
+  for (let stepNo = 0; stepNo < 80; stepNo++) {
+    const [clip] = await db.select().from(schema.clips).where(eq(schema.clips.id, clipId));
+    if (!clip) return;
+    if (clip.status === "ready" && clip.videoBlobKey) break;
+    if (clip.status === "needs_attention" || clip.status === "failed") break;
+    // processStep refuses to drive a clip whose stage is the background
+    // marker (the original agent owned it then); here we are the driver.
+    if (clip.stage === "Finishing in background")
+      await db
+        .update(schema.clips)
+        .set({ stage: "Rendering in background", status: "processing", updatedAt: new Date() })
+        .where(eq(schema.clips.id, clipId));
+
+    const res = (await dispatch(
+      "processStep",
+      {
+        deviceId,
+        jobId,
+        clipId,
+        heldParts: [{ clipId, count: 99 }],
+        ...(sourceBase64 ? { sourceBase64 } : {}),
+      },
+      origin,
+    )) as { ok: boolean; done: boolean; note: string; needsJoin: boolean; clipId: number };
+
+    if (res.needsJoin) {
+      await dispatch("joinClip", { deviceId, clipId, partsBase64: [] }, origin);
+    }
+    const [after] = await db.select().from(schema.clips).where(eq(schema.clips.id, clipId));
+    if (after?.status === "ready" && after.videoBlobKey) break;
+    if (res.done) {
+      // done=true with the clip not ready: either another lane finished,
+      // it needs attention, or the analyze path re-spawned background
+      // render (spawnTask dedupe kept this driver as the only one).
+      if (after && after.status !== "needs_attention" && after.status !== "failed") {
+        if (after.stage === "Finishing in background") continue;
+      }
+      break;
+    }
+    await Bun.sleep(400);
+  }
+
+  const [finalClip] = await db.select().from(schema.clips).where(eq(schema.clips.id, clipId));
+  if (finalClip?.status === "ready") {
+    await dispatch("generateSuggestion", { deviceId, jobId }, origin).catch(() => undefined);
+    console.log(`[bg-render] clip ${clipId} ready`);
+  } else if (
+    finalClip &&
+    finalClip.status !== "needs_attention" &&
+    finalClip.status !== "failed"
+  ) {
+    await markClipNeedsAttention(
+      clipId,
+      "The background render could not finish on this server. Tap Retry to try again, or upload the video from your phone.",
+    );
+    console.log(`[bg-render] clip ${clipId} gave up after driver loop`);
+  }
+}
+
+async function spawnTask(
+  message: string,
+  opts?: { expectsAction?: string; dedupeKey?: string },
+): Promise<{ ok: boolean; note: string }> {
+  if (opts?.expectsAction === "saveTrending") {
+    // Twitch/Kick supplement: no browsing agent standalone. The YouTube
+    // live catalog was already saved by refreshTrending; listTrending
+    // keeps serving it. Honest no-op.
+    console.log("[spawnTask] trending supplement skipped (no agent standalone)");
+    return { ok: true, note: "Trending supplement unavailable standalone; YouTube catalog kept." };
+  }
+  if (opts?.expectsAction === "saveClipResult") {
+    const clipId = Number(opts.dedupeKey?.match(/render-clip-(\d+)-/)?.[1] ?? 0);
+    const jobId = Number(message.match(/saveClipResult \{jobId: (\d+)/)?.[1] ?? 0);
+    const accessToken = message.match(/accessToken: "([^"]+)"/)?.[1] ?? "";
+    if (!clipId || !jobId || !accessToken) {
+      console.error("[spawnTask] could not parse render message");
+      return { ok: false, note: "Background render could not start." };
+    }
+    if (activeDrivers.has(clipId))
+      return { ok: true, note: "Background render already running." };
+    const count = (spawnCounts.get(clipId) ?? 0) + 1;
+    spawnCounts.set(clipId, count);
+    if (count > 4) {
+      await markClipNeedsAttention(
+        clipId,
+        "The background render could not finish on this server. Tap Retry to try again, or upload the video from your phone.",
+      ).catch(() => undefined);
+      return { ok: false, note: "Background render retries exhausted." };
+    }
+    activeDrivers.add(clipId);
+    driverQueue.push(async () => {
+      try {
+        await driveClipRender(clipId, jobId, accessToken);
+      } finally {
+        activeDrivers.delete(clipId);
+      }
+    });
+    pumpDrivers();
+    return { ok: true, note: "Background render started." };
+  }
+  console.log(`[spawnTask] unknown expectsAction=${opts?.expectsAction ?? "?"} ignored`);
+  return { ok: true, note: "Ignored standalone." };
+}
+
+// ---------- HTTP server ----------
+
+const STATIC_MIME: Record<string, string> = {
+  html: "text/html; charset=utf-8",
+  js: "text/javascript; charset=utf-8",
+  mjs: "text/javascript; charset=utf-8",
+  css: "text/css; charset=utf-8",
+  json: "application/json",
+  svg: "image/svg+xml",
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  webp: "image/webp",
+  ico: "image/x-icon",
+  woff: "font/woff",
+  woff2: "font/woff2",
+  txt: "text/plain; charset=utf-8",
+  map: "application/json",
+};
+
+function json(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+async function serveBlob(req: Request, key: string): Promise<Response> {
+  let path: string;
+  try {
+    path = blobPath(key);
+  } catch {
+    return json({ error: "Not found." }, 404);
+  }
+  const file = Bun.file(path);
+  if (!(await file.exists())) return json({ error: "Not found." }, 404);
+  const size = file.size;
+  const type = blobContentType(key, path);
+  const range = req.headers.get("range");
+  const baseHeaders: Record<string, string> = {
+    "content-type": type,
+    "accept-ranges": "bytes",
+    "cache-control": "private, max-age=86400",
+  };
+  if (range) {
+    const m = range.match(/bytes=(\d*)-(\d*)/);
+    if (m) {
+      let start = m[1] ? Number(m[1]) : 0;
+      let end = m[2] ? Number(m[2]) : size - 1;
+      if (!m[1] && m[2]) {
+        // suffix range
+        start = Math.max(0, size - Number(m[2]));
+        end = size - 1;
+      }
+      end = Math.min(end, size - 1);
+      if (start > end || start >= size)
+        return new Response(null, {
+          status: 416,
+          headers: { "content-range": `bytes */${size}` },
+        });
+      return new Response(file.slice(start, end + 1), {
+        status: 206,
+        headers: {
+          ...baseHeaders,
+          "content-range": `bytes ${start}-${end}/${size}`,
+          "content-length": String(end - start + 1),
+        },
+      });
+    }
+  }
+  return new Response(req.method === "HEAD" ? null : file, {
+    headers: { ...baseHeaders, "content-length": String(size) },
+  });
+}
+
+async function serveStatic(pathname: string): Promise<Response> {
+  const rel = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
+  const path = resolve(join(CLIENT_DIST, rel));
+  if (path.startsWith(CLIENT_DIST + sep) || path === CLIENT_DIST) {
+    const file = Bun.file(path);
+    if (await file.exists()) {
+      const ext = path.split(".").pop()?.toLowerCase() ?? "";
+      return new Response(file, {
+        headers: {
+          "content-type": STATIC_MIME[ext] ?? file.type ?? "application/octet-stream",
+          "cache-control":
+            ext === "html" ? "no-cache" : "public, max-age=31536000, immutable",
+        },
+      });
+    }
+  }
+  // SPA fallback
+  const index = Bun.file(join(CLIENT_DIST, "index.html"));
+  if (await index.exists())
+    return new Response(index, {
+      headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-cache" },
+    });
+  return json(
+    { error: "Client build not found. Run: bun run build:client" },
+    503,
+  );
+}
+
+const server = Bun.serve({
+  port: PORT,
+  hostname: HOST,
+  // Renders/uploads are long; the original action budget was ~30s but
+  // standalone steps (probe/render part) may legitimately take minutes.
+  idleTimeout: 255,
+  maxRequestBodySize: 128 * 1024 * 1024,
+  async fetch(req) {
+    const url = new URL(req.url);
+    const { pathname } = url;
+    try {
+      if (pathname === "/health")
+        return json({
+          ok: true,
+          service: "clipkaro",
+          actions: Object.keys(actionMap).length,
+          migrationsApplied,
+          uptimeSec: Math.round(process.uptime()),
+        });
+      if (pathname === "/actions" && req.method === "POST") {
+        const body = (await req.json().catch(() => null)) as {
+          action?: string;
+          args?: unknown;
+        } | null;
+        if (!body?.action) return json({ error: "Missing action." }, 400);
+        const started = Date.now();
+        try {
+          const result = await dispatch(body.action, body.args ?? {}, requestOrigin(req));
+          const ms = Date.now() - started;
+          if (ms > 5000) console.log(`[action] ${body.action} ${ms}ms`);
+          return json(result ?? null);
+        } catch (e) {
+          const err = e as Error & { status?: number; issues?: unknown };
+          const isZod = Array.isArray(err.issues);
+          console.error(`[action] ${body.action} failed:`, err.message);
+          return json(
+            {
+              error: isZod
+                ? `Invalid request: ${err.message.slice(0, 300)}`
+                : err.message || "Something went wrong. Please try again.",
+            },
+            err.status ?? (isZod ? 400 : 500),
+          );
+        }
+      }
+      if (pathname.startsWith("/blobs/") && (req.method === "GET" || req.method === "HEAD")) {
+        const key = pathname
+          .slice("/blobs/".length)
+          .split("/")
+          .map(decodeURIComponent)
+          .join("/");
+        return serveBlob(req, key);
+      }
+      if (req.method === "GET" || req.method === "HEAD") return serveStatic(pathname);
+      return json({ error: "Not found." }, 404);
+    } catch (e) {
+      console.error("[http]", e);
+      return json({ error: "Server error. Please try again." }, 500);
+    }
+  },
+});
+
+console.log(
+  `clipkaro hosted server on http://${HOST}:${server.port} ` +
+    `(data=${DATA_DIR}, client=${CLIENT_DIST}, actions=${Object.keys(actionMap).length}` +
+    `${migrationsApplied.length ? `, migrations=${migrationsApplied.join(",")}` : ""})`,
+);
