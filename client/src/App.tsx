@@ -1492,8 +1492,8 @@ function AppHeader({
           <Crop className="h-9 w-9 text-[var(--accent)]" strokeWidth={2.4} />
           <Play className="absolute h-3.5 w-3.5 fill-[var(--accent)] text-[var(--accent)]" />
         </span>
-        <span className="font-[family-name:var(--font-display)] text-[22px] font-extrabold leading-none tracking-tight">
-          clip<span className="text-[var(--accent)]">karo</span>
+        <span className="font-[family-name:var(--font-display)] text-[20px] font-extrabold leading-none tracking-tight">
+          clipkaro
         </span>
         <span className="ml-auto min-w-0 truncate rounded-full border border-[var(--border)] px-3 py-2 font-mono text-[11px] text-[var(--dim)]">
           {pill}
@@ -3741,7 +3741,7 @@ function StepHeader({ step }: { step: 1 | 2 | 3 }) {
         <div key={s.n} className={`flex items-start ${i < 2 ? "flex-1" : ""}`}>
           <div className="flex w-16 flex-col items-center">
             <span
-              className={`flex h-9 w-9 items-center justify-center rounded-full border-2 font-[family-name:var(--font-display)] text-base font-extrabold transition ${
+              className={`flex h-7 w-7 items-center justify-center rounded-full border-2 font-[family-name:var(--font-display)] text-base font-extrabold transition ${
                 step === s.n
                   ? "border-[var(--accent)] bg-[var(--accent)] text-[var(--on-accent)]"
                   : step > s.n
@@ -3751,7 +3751,7 @@ function StepHeader({ step }: { step: 1 | 2 | 3 }) {
             >
               {step > s.n ? <Check className="h-5 w-5" aria-hidden /> : s.n}
             </span>
-            <span className={`mt-2 text-sm font-bold ${step === s.n ? "text-[var(--text)]" : "text-[var(--dim)]"}`}>
+            <span className={`mt-1.5 text-[13px] font-bold ${step === s.n ? "text-[var(--text)]" : "text-[var(--dim)]"}`}>
               {s.label}
             </span>
           </div>
@@ -4718,7 +4718,7 @@ function CreateTab({
       )}
 
       {step === 1 && (
-        <section className="mt-6 rounded-[20px] bg-[var(--surface)] p-5">
+        <section className="mt-6 rounded-2xl bg-[var(--surface)] p-5">
           <div className="flex items-center justify-between gap-3">
             <MonoLabel>01 · Paste a stream link</MonoLabel>
             <button
@@ -4920,7 +4920,7 @@ function CreateTab({
               </div>
               <p className="mt-3 text-sm text-[var(--dim)]">
                 {probe.status === "loading"
-                  ? "Usually 5-20s. You can tap Continue now — the options open as soon as your stream is ready."
+                  ? "Usually 10-30s. You can tap Continue now — the options open as soon as your stream is ready."
                   : probe.isLive
                     ? "This stream is live. The latest moment will be captured directly — no waiting for the replay."
                     : "Tap Continue to pick your clips."}
@@ -5033,7 +5033,7 @@ function CreateTab({
             1,
             "Edit stream link",
           )}
-          <section className="mt-3 rounded-[20px] bg-[var(--surface)] p-5">
+          <section className="mt-3 rounded-2xl bg-[var(--surface)] p-5">
             <div className="flex items-center justify-between gap-3">
               <MonoLabel>02 · Pick your clips</MonoLabel>
               <span className="inline-flex items-center gap-1.5 font-mono text-[11px] uppercase tracking-[0.22em] text-[var(--dim)]">
@@ -5043,7 +5043,7 @@ function CreateTab({
 
             {isLive ? (
               <div className="mt-4">
-                <h2 className="flex flex-wrap items-center gap-2 font-[family-name:var(--font-display)] text-[22px] font-extrabold">
+                <h2 className="flex flex-wrap items-center gap-2 font-[family-name:var(--font-display)] text-[20px] font-extrabold">
                   Clip the latest moment
                   <span className="inline-flex items-center gap-1.5 rounded-lg bg-[#ff3b30] px-2.5 py-1 text-xs font-extrabold text-white">
                     <span className="pulse-dot h-2 w-2 rounded-full bg-white" aria-hidden /> LIVE
@@ -5161,7 +5161,7 @@ function CreateTab({
                   </div>
                 ) : (
                   <div className="mt-5">
-                    <h2 className="font-[family-name:var(--font-display)] text-[22px] font-extrabold">Where's the moment?</h2>
+                    <h2 className="font-[family-name:var(--font-display)] text-[20px] font-extrabold">Where's the moment?</h2>
                     <div className="mt-3">
                       <TimeField
                         label="Moment time"
@@ -5784,7 +5784,7 @@ function CreateTab({
 
           <div className="mt-4 px-1">
             <h2 className="font-[family-name:var(--font-display)] text-[24px] font-extrabold leading-tight">
-              Make it yours
+              Layout & captions
             </h2>
             <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
               Five simple parts, in order. Change anything — the result
@@ -5886,7 +5886,7 @@ function CreateTab({
           </div>
 
           {/* 1 · Layout */}
-          <section className="mt-4 rounded-[20px] bg-[var(--surface)] p-5" aria-label="1. Layout">
+          <section className="mt-4 rounded-2xl bg-[var(--surface)] p-5" aria-label="1. Layout">
             <div className="flex items-start justify-between gap-3">
               <SectionHeading
                 number={1}
@@ -6144,7 +6144,7 @@ function CreateTab({
           </section>
 
           {/* 2 · Captions */}
-          <section className="mt-4 rounded-[20px] bg-[var(--surface)] p-5" aria-label="2. Captions">
+          <section className="mt-4 rounded-2xl bg-[var(--surface)] p-5" aria-label="2. Captions">
             <SectionHeading
               number={2}
               title="Captions"
@@ -6214,7 +6214,7 @@ function CreateTab({
           </section>
 
           {/* 3 · Hook */}
-          <section className="mt-4 rounded-[20px] bg-[var(--surface)] p-5" aria-label="3. Hook">
+          <section className="mt-4 rounded-2xl bg-[var(--surface)] p-5" aria-label="3. Hook">
             <SectionHeading
               number={3}
               title="Hook"
@@ -6305,7 +6305,7 @@ function CreateTab({
           </section>
 
           {/* 4 · Audio */}
-          <section className="mt-4 rounded-[20px] bg-[var(--surface)] p-5" aria-label="4. Audio">
+          <section className="mt-4 rounded-2xl bg-[var(--surface)] p-5" aria-label="4. Audio">
             <SectionHeading
               number={4}
               title="Audio"
@@ -6408,7 +6408,7 @@ function CreateTab({
           </section>
 
           {/* 5 · More options (collapsed) */}
-          <section className="mt-4 rounded-[20px] bg-[var(--surface)]" aria-label="5. More options">
+          <section className="mt-4 rounded-2xl bg-[var(--surface)]" aria-label="5. More options">
             <button
               type="button"
               aria-expanded={moreOpen}
@@ -6975,7 +6975,7 @@ function FixCaptionsEditor({
           </span>
         </div>
 
-        <section className="mt-4 rounded-[20px] bg-[var(--surface)] p-5">
+        <section className="mt-4 rounded-2xl bg-[var(--surface)] p-5">
           <MonoLabel>Make captions</MonoLabel>
           <div className="mt-3">
             <Segmented
@@ -7026,7 +7026,7 @@ function FixCaptionsEditor({
           </button>
         </section>
 
-        <section className="mt-4 rounded-[20px] bg-[var(--surface)] p-5">
+        <section className="mt-4 rounded-2xl bg-[var(--surface)] p-5">
           <MonoLabel>All lines · {cues.length}</MonoLabel>
           {cues.length === 0 ? (
             <p className="mt-3 text-sm leading-relaxed text-[var(--dim)]">
@@ -7183,7 +7183,7 @@ function FixCaptionsEditor({
           </div>
         </section>
 
-        <section className="mt-4 rounded-[20px] bg-[var(--surface)] p-5">
+        <section className="mt-4 rounded-2xl bg-[var(--surface)] p-5">
           <MonoLabel>Style</MonoLabel>
           <div className="mt-3 space-y-3">
             <Toggle
@@ -7245,7 +7245,7 @@ function FixCaptionsEditor({
             showNotice={showNotice}
           />
         </section>
-        <section className="mt-4 rounded-[20px] bg-[var(--surface)] p-5">
+        <section className="mt-4 rounded-2xl bg-[var(--surface)] p-5">
           <MonoLabel>Audio</MonoLabel>
           <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
             Original sound, or an AI Hindi / English voice speaking these
@@ -7594,7 +7594,7 @@ function ClipEditor({
           </div>
         </div>
 
-        <section className="mt-6 rounded-[20px] bg-[var(--surface)] p-5">
+        <section className="mt-6 rounded-2xl bg-[var(--surface)] p-5">
           <MonoLabel>Trim</MonoLabel>
           <div className="mt-4 flex items-end gap-3">
             <TimeField
@@ -7654,7 +7654,7 @@ function ClipEditor({
           </div>
         </section>
 
-        <section className="mt-4 rounded-[20px] bg-[var(--surface)] p-5">
+        <section className="mt-4 rounded-2xl bg-[var(--surface)] p-5">
           <MonoLabel>Layout</MonoLabel>
           <h3 className="mt-3 font-[family-name:var(--font-display)] text-lg font-extrabold">
             Pick a style, then place the boxes
@@ -7706,7 +7706,7 @@ function ClipEditor({
           />
         </section>
 
-        <section className="mt-4 rounded-[20px] bg-[var(--surface)] p-5">
+        <section className="mt-4 rounded-2xl bg-[var(--surface)] p-5">
           <MonoLabel>Captions</MonoLabel>
           <div className="mt-4 space-y-3">
             <Toggle
@@ -7775,7 +7775,7 @@ function ClipEditor({
           </div>
         </section>
 
-        <section className="mt-4 rounded-[20px] bg-[var(--surface)] p-5">
+        <section className="mt-4 rounded-2xl bg-[var(--surface)] p-5">
           <MonoLabel>Audio</MonoLabel>
           <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
             Original sound, or an AI Hindi / English voice speaking these
@@ -7854,7 +7854,7 @@ function ClipEditor({
           )}
         </section>
 
-        <section className="mt-4 rounded-[20px] bg-[var(--surface)] p-5">
+        <section className="mt-4 rounded-2xl bg-[var(--surface)] p-5">
           <MonoLabel>Hook and finishing</MonoLabel>
           <div className="mt-4 space-y-4">
             <div>
@@ -7938,7 +7938,7 @@ function ClipEditor({
           </div>
         </section>
 
-        <section className="mt-4 rounded-[20px] bg-[var(--surface)] p-5">
+        <section className="mt-4 rounded-2xl bg-[var(--surface)] p-5">
           <MonoLabel>Cover image</MonoLabel>
           <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
             Make a 9:16 cover from a frame of this clip with the hook text on it.
@@ -9626,7 +9626,7 @@ function TrendingTab({
           </button>
         </div>
       ) : streams.length === 0 ? (
-        <div className="mt-6 rounded-[20px] bg-[var(--surface)] px-6 py-12 text-center">
+        <div className="mt-6 rounded-2xl bg-[var(--surface)] px-6 py-12 text-center">
           <span className="mx-auto flex h-16 w-16 items-center justify-center rounded-full bg-[#12315e]">
             <TrendingUp className="h-8 w-8 text-[var(--accent)]" aria-hidden />
           </span>
@@ -10140,7 +10140,7 @@ export function App() {
       <div className="pb-safe pointer-events-none fixed inset-x-0 bottom-0 z-30 px-3">
         <nav
           aria-label="Main"
-          className="pointer-events-auto mx-auto mb-2.5 flex w-full max-w-[560px] items-stretch rounded-[20px] border border-[var(--border)] bg-[#0e1e38]/97 px-1.5 py-1.5 shadow-[0_14px_36px_rgba(0,0,0,0.55)]"
+          className="pointer-events-auto mx-auto mb-2.5 flex w-full max-w-[560px] items-stretch rounded-[20px] border border-[var(--border)] bg-[#0a161a]/97 px-1.5 py-1.5 shadow-[0_14px_36px_rgba(0,0,0,0.55)]"
         >
           {tabs.map((t) => {
             const active = tab === t.value;
@@ -10151,14 +10151,12 @@ export function App() {
                 aria-pressed={active}
                 aria-label={t.label}
                 onClick={() => setTab(t.value)}
-                className={`relative flex min-h-[52px] flex-1 flex-col items-center justify-center gap-0.5 rounded-2xl text-xs font-bold transition active:scale-95 ${
-                  active ? "text-white" : "text-[var(--dim)]"
+                className={`relative flex min-h-[52px] items-center justify-center gap-2 rounded-full text-sm font-extrabold transition active:scale-95 ${
+                  active ? "flex-[1.6] bg-[var(--accent)] text-[var(--on-accent)]" : "flex-1 text-[var(--dim)]"
                 }`}
               >
                 <span
-                  className={`relative flex h-8 w-14 items-center justify-center rounded-full ${
-                    active ? "bg-[var(--accent)] text-[var(--on-accent)]" : ""
-                  }`}
+                  className="relative flex items-center justify-center"
                 >
                   {t.icon}
                   {t.badge !== undefined && (
@@ -10167,7 +10165,7 @@ export function App() {
                     </span>
                   )}
                 </span>
-                <span>{t.label}</span>
+                {active && <span>{t.label}</span>}
               </button>
             );
           })}

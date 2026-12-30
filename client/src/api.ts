@@ -15,7 +15,7 @@
 // job-render actions that need those bytes. In a plain browser there is
 // no bridge and every call behaves exactly as before.
 //
-// Auto-save glue (APK v1.6+, UI unchanged): listClips results are
+// Auto-save glue (APK v1.6+, v1.7 retry/trigger fixes, UI unchanged): listClips results are
 // scanned and every Ready clip is copied to the phone gallery once
 // per clip version via the native DownloadManager bridge, because
 // the hosted server's ephemeral disk can wipe its library on
@@ -86,6 +86,8 @@ interface ClipkaroNative {
   // clip version (dedupe durable in native SharedPreferences).
   saveClipToPhone?: (url: string, fileName: string, clipKey: string) => string;
   isClipSavedOnPhone?: (clipKey: string) => boolean;
+  // APK v1.7+: "saved" | "queued" (live copy) | "unknown" (retry).
+  getClipSaveStatus?: (clipKey: string) => string;
   extractSegment: (
     url: string,
     startSec: number,
@@ -516,18 +518,31 @@ function prefetchAdjacent(url: string, endSec: number): void {
 // permanent library. The phone copy is. Every listClips result is
 // scanned here (the app polls it every ~2.5s while a job runs and
 // loads it on open), and each Ready clip is handed to the native
-// DownloadManager bridge exactly once per clip version:
+// save bridge exactly once per clip version:
 //   - clipKey = clip id + hash of the video URL, so a re-render /
 //     export (new URL) auto-saves again as a new file and the older
 //     phone copy is kept;
 //   - dedupe is durable in native SharedPreferences (saved/queued),
-//     this in-memory map only throttles repeat bridge calls and lets
-//     a failed download retry after a minute;
+//     and native only marks saved after verified bytes land in the
+//     gallery (v1.7: direct MediaStore copy, DownloadManager only
+//     as fallback);
 //   - on app open this backfills every Ready clip still on the
-//     server that is not on the phone yet (oldest first, staggered
-//     so a big library does not burst the radio);
+//     server that is not on the phone yet (oldest first, lightly
+//     staggered so a big library does not burst the radio);
 //   - each clip row is annotated `savedOnPhone` for the UI (true
-//     only after the native download completed OK).
+//     only after the native copy completed OK).
+//
+// v1.7 retry/trigger fixes (a clip silently never saved in v1.6):
+//   - the blob URL is rewritten onto the page origin before the
+//     native call, so an http:// or proxy-host videoUrl can no
+//     longer be silently "rejected" by the native host check;
+//   - unsaved clips stay in a pending map with a retry timer, so
+//     one transient failure retries even after listClips polling
+//     stops (polling ends once nothing is queued/processing, which
+//     previously made a single failed save permanent until reopen);
+//   - joinClip / processStep-done / rerenderClip also trigger a
+//     scan, as do focus / visibility / online, so a clip that
+//     becomes Ready without a following listClips poll still saves.
 // In a plain browser / older APK there is no bridge method and this
 // is a no-op: manual download/share in the UI still works there.
 
@@ -565,9 +580,113 @@ function clipAutoSaveFileName(clip: ReadyClipLike, clipKey: string): string {
     : `clipkaro-${clip.id}-${clipKey.split("-").pop()}.mp4`;
 }
 
-const autoSaveAttemptAt = new Map<string, number>();
+// The native bridge only accepts https URLs on the app host. The
+// server builds videoUrl from the request origin, which behind a
+// proxy can come back http:// or with a different host than the
+// page actually loaded from — every such save was silently
+// rejected. Blob paths are same-server by construction, so pin
+// them to the page origin (the host the WebView really reached).
+function normalizeClipUrl(url: string): string {
+  try {
+    const parsed = new URL(url, window.location.origin);
+    if (parsed.pathname.startsWith("/blobs/"))
+      return `${window.location.origin}${parsed.pathname}${parsed.search}`;
+    return parsed.toString();
+  } catch {
+    return url;
+  }
+}
+
+interface PendingSave {
+  clipId: number;
+  url: string;
+  fileName: string;
+  attempts: number;
+  nextRetryAt: number;
+}
+
 const autoSaveKnownSaved = new Set<string>();
-let autoSaveStaggerMs = 0;
+const autoSavePending = new Map<string, PendingSave>();
+let autoSaveTimer: ReturnType<typeof setTimeout> | null = null;
+
+function nativeSaveStatus(
+  bridge: ClipkaroNative,
+  key: string,
+): string {
+  try {
+    if (bridge.getClipSaveStatus) return bridge.getClipSaveStatus(key);
+    return bridge.isClipSavedOnPhone?.(key) === true ? "saved" : "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+
+function scheduleAutoSaveTimer(): void {
+  if (autoSaveTimer) clearTimeout(autoSaveTimer);
+  autoSaveTimer = null;
+  if (autoSavePending.size === 0) return;
+  let earliest = Infinity;
+  for (const entry of autoSavePending.values())
+    earliest = Math.min(earliest, entry.nextRetryAt);
+  const delay = Math.min(60_000, Math.max(1_000, earliest - Date.now()));
+  autoSaveTimer = setTimeout(() => {
+    autoSaveTimer = null;
+    attemptDueAutoSaves();
+  }, delay);
+}
+
+function attemptAutoSave(key: string, entry: PendingSave): void {
+  const bridge = nativeBridge();
+  if (!bridge?.saveClipToPhone) return;
+  entry.attempts += 1;
+  let status = "failed";
+  try {
+    status = bridge.saveClipToPhone(entry.url, entry.fileName, key);
+  } catch {
+    status = "failed";
+  }
+  let urlHost = "";
+  let urlScheme = "";
+  try {
+    const parsed = new URL(entry.url);
+    urlHost = parsed.host;
+    urlScheme = parsed.protocol;
+  } catch { /* diagnostics only */ }
+  reportDebug({
+    event: "auto-save",
+    clipId: entry.clipId,
+    status,
+    attempt: entry.attempts,
+    urlHost,
+    urlScheme,
+    pageHost: window.location.host,
+  });
+  if (status === "saved") {
+    autoSaveKnownSaved.add(key);
+    autoSavePending.delete(key);
+  } else if (status === "started" || status === "queued") {
+    // Copy in flight natively. Re-check in 45s: if it landed, the
+    // next call returns "saved"; if the native copy died with the
+    // process, the next call restarts it (stale-queued recovery).
+    entry.nextRetryAt = Date.now() + 45_000;
+  } else {
+    // failed / rejected: retry with backoff, but do not hammer a
+    // dead blob forever (server restart wipes it; the clip row
+    // then disappears from listClips too). Focus/online re-arms.
+    const backoff = Math.min(60_000, 10_000 * entry.attempts);
+    entry.nextRetryAt =
+      entry.attempts >= 8 ? Date.now() + 600_000 : Date.now() + backoff;
+  }
+  scheduleAutoSaveTimer();
+}
+
+function attemptDueAutoSaves(): void {
+  const now = Date.now();
+  for (const [key, entry] of [...autoSavePending.entries()]) {
+    if (entry.nextRetryAt <= now) attemptAutoSave(key, entry);
+  }
+  scheduleAutoSaveTimer();
+}
 
 function autoSaveReadyClips(result: unknown): void {
   try {
@@ -584,36 +703,157 @@ function autoSaveReadyClips(result: unknown): void {
       try {
         clip.savedOnPhone =
           autoSaveKnownSaved.has(key) ||
-          bridge.isClipSavedOnPhone?.(key) === true;
-        if (clip.savedOnPhone) autoSaveKnownSaved.add(key);
+          nativeSaveStatus(bridge, key) === "saved";
+        if (clip.savedOnPhone) {
+          autoSaveKnownSaved.add(key);
+          autoSavePending.delete(key);
+        }
       } catch { /* annotation is best-effort */ }
     }
     // Oldest first for backfill; listClips arrives newest first.
     const pending = ready
       .filter((c) => !c.savedOnPhone)
       .sort((a, b) => a.id - b.id);
+    let staggerIndex = 0;
     for (const clip of pending) {
       const key = clipVersionKey(clip);
-      const last = autoSaveAttemptAt.get(key) ?? 0;
-      if (Date.now() - last < 60_000) continue; // queued or just tried
-      autoSaveAttemptAt.set(key, Date.now());
-      const url = clip.videoUrl!;
-      const fileName = clipAutoSaveFileName(clip, key);
-      // Stagger a backfill burst; a single new clip goes immediately.
-      const delay = pending.length > 1 ? autoSaveStaggerMs : 0;
-      autoSaveStaggerMs = Math.min(autoSaveStaggerMs + 800, 30_000);
-      setTimeout(() => {
-        try {
-          const status = bridge.saveClipToPhone!(url, fileName, key);
-          reportDebug({ event: "auto-save", clipId: clip.id, status });
-          if (status === "saved") autoSaveKnownSaved.add(key);
-          if (status === "failed" || status === "rejected")
-            autoSaveAttemptAt.delete(key); // allow a sooner retry
-        } catch { /* glue only; next poll retries */ }
-      }, delay);
+      if (!autoSavePending.has(key)) {
+        autoSavePending.set(key, {
+          clipId: clip.id,
+          url: normalizeClipUrl(clip.videoUrl!),
+          fileName: clipAutoSaveFileName(clip, key),
+          attempts: 0,
+          // A single new clip saves immediately; a backfill burst
+          // is staggered by at most ~7s total.
+          nextRetryAt:
+            Date.now() +
+            (pending.length > 1 ? Math.min(staggerIndex * 700, 7_000) : 0),
+        });
+        staggerIndex += 1;
+      }
     }
-    if (pending.length === 0) autoSaveStaggerMs = 0;
+    attemptDueAutoSaves();
   } catch { /* glue must never break the API result */ }
+}
+
+// Scan trigger for moments listClips polling may miss (clip became
+// Ready via join/export, app refocused, network came back).
+let autoSaveScanInFlight = false;
+function refreshAutoSaveScan(): void {
+  try {
+    if (!nativeBridge()?.saveClipToPhone || autoSaveScanInFlight) return;
+    autoSaveScanInFlight = true;
+    const listClips = (
+      rawApi as unknown as Record<string, AnyAction>
+    ).listClips!;
+    void listClips({ deviceId: getDeviceId() })
+      .then((result) => autoSaveReadyClips(result))
+      .catch(() => undefined)
+      .finally(() => {
+        autoSaveScanInFlight = false;
+      });
+  } catch { /* glue only */ }
+}
+
+try {
+  const rearm = () => {
+    // User came back / network returned: retry pending saves now
+    // and rescan the library for anything newly Ready.
+    for (const entry of autoSavePending.values()) {
+      entry.nextRetryAt = Math.min(entry.nextRetryAt, Date.now());
+      if (entry.attempts >= 8) entry.attempts = 4;
+    }
+    attemptDueAutoSaves();
+    refreshAutoSaveScan();
+  };
+  window.addEventListener("focus", rearm);
+  window.addEventListener("online", rearm);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") rearm();
+  });
+  // Existing "Direct download" anchors are a dead end in the WebView
+  // (blob/object URLs) or a bare DownloadManager grab. Route MP4
+  // blob links through the native save instead — no UI change.
+  document.addEventListener(
+    "click",
+    (ev) => {
+      try {
+        const bridge = nativeBridge();
+        if (!bridge?.saveClipToPhone) return;
+        const anchor = (ev.target as Element | null)?.closest?.(
+          "a[href]",
+        ) as HTMLAnchorElement | null;
+        if (!anchor) return;
+        const parsed = new URL(anchor.href, window.location.origin);
+        const downloadName = anchor.getAttribute("download") ?? "";
+        const isMp4 =
+          parsed.pathname.toLowerCase().endsWith(".mp4") ||
+          downloadName.toLowerCase().endsWith(".mp4");
+        if (!parsed.pathname.startsWith("/blobs/") || !isMp4) return;
+        ev.preventDefault();
+        const url = normalizeClipUrl(anchor.href);
+        let hash = 0x811c9dc5;
+        for (let i = 0; i < url.length; i++) {
+          hash ^= url.charCodeAt(i);
+          hash = Math.imul(hash, 0x01000193);
+        }
+        const key = `dl-${(hash >>> 0).toString(36)}`;
+        const fileName =
+          downloadName && downloadName.toLowerCase().endsWith(".mp4")
+            ? downloadName
+            : parsed.pathname.split("/").pop() || "clipkaro-clip.mp4";
+        const status = bridge.saveClipToPhone(url, fileName, key);
+        reportDebug({ event: "manual-save", status });
+      } catch { /* let the browser handle it */ }
+    },
+    true,
+  );
+} catch { /* glue only */ }
+
+/**
+ * Explicit save for a UI Save button (parent UI): native gallery
+ * copy first. Returns the bridge status, or "unavailable" in a
+ * plain browser / older APK (caller falls back to share/download).
+ */
+export function saveClipToPhoneNow(clip: {
+  id: number;
+  videoUrl: string | null;
+  title?: string | null;
+  hook?: string | null;
+}): string {
+  const bridge = nativeBridge();
+  if (!bridge?.saveClipToPhone || !clip.videoUrl) return "unavailable";
+  const ready: ReadyClipLike = { ...clip, status: "ready" };
+  const key = clipVersionKey(ready);
+  const status = bridge.saveClipToPhone(
+    normalizeClipUrl(clip.videoUrl),
+    clipAutoSaveFileName(ready, key),
+    key,
+  );
+  reportDebug({ event: "manual-save", clipId: clip.id, status });
+  if (status === "saved") autoSaveKnownSaved.add(key);
+  else if (status !== "rejected")
+    autoSavePending.set(key, {
+      clipId: clip.id,
+      url: normalizeClipUrl(clip.videoUrl),
+      fileName: clipAutoSaveFileName(ready, key),
+      attempts: 1,
+      nextRetryAt: Date.now() + 45_000,
+    });
+  scheduleAutoSaveTimer();
+  return status;
+}
+
+export function isClipSavedOnPhone(clip: {
+  id: number;
+  videoUrl: string | null;
+}): boolean {
+  const bridge = nativeBridge();
+  if (!bridge || !clip.videoUrl) return false;
+  const key = clipVersionKey({ ...clip, status: "ready" });
+  return (
+    autoSaveKnownSaved.has(key) || nativeSaveStatus(bridge, key) === "saved"
+  );
 }
 
 // Inject deviceId into every call so no call site can forget it.
@@ -720,6 +960,17 @@ export const api = new Proxy(rawApi, {
       // A clip just became Ready (or the library just loaded):
       // copy every Ready clip to the phone gallery, once each.
       if (action === "listClips") autoSaveReadyClips(result);
+      // A clip can become Ready through join/export without a
+      // following listClips poll (polling stops once nothing is
+      // processing): scan then too, so its save is not missed.
+      if (
+        action === "joinClip" ||
+        action === "joinClipChunk" ||
+        action === "rerenderClip" ||
+        (action === "processStep" &&
+          (result as { done?: unknown } | null)?.done === true)
+      )
+        refreshAutoSaveScan();
       return result;
     };
   },
