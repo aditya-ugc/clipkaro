@@ -36,6 +36,7 @@ import { Database } from "bun:sqlite";
 import { drizzle } from "drizzle-orm/bun-sqlite";
 import { eq } from "drizzle-orm";
 import {
+  appendFileSync,
   existsSync,
   mkdirSync,
   readdirSync,
@@ -725,10 +726,11 @@ async function serveStatic(pathname: string): Promise<Response> {
 // that privileged.ts findPhoneSegment() reads. Auth is the existing
 // per-device ID model; size-capped; segments expire after 24h.
 
-const PHONE_SEG_DIR = join(
-  process.env.CLIPKARO_CACHE_DIR ?? join(DATA_DIR, "cache"),
-  "phone-segments",
-);
+// Shared cache root: actions.ts cacheDir(ctx) is env-overridden to the
+// same CLIPKARO_CACHE_DIR, so privileged.ts finds phone-segments/ and
+// phone-captions/ under the dir it is handed.
+const CACHE_DIR = process.env.CLIPKARO_CACHE_DIR ?? join(DATA_DIR, "cache");
+const PHONE_SEG_DIR = join(CACHE_DIR, "phone-segments");
 const PHONE_SEG_MAX_BYTES = 60 * 1024 * 1024;
 const PHONE_SEG_TTL_MS = 24 * 60 * 60 * 1000;
 
@@ -876,17 +878,246 @@ async function handlePhoneSegment(req: Request, url: URL): Promise<Response> {
   });
 }
 
+// ---------- phone-uploaded captions ----------
+// The APK races caption tracks on-device (phone IP is not bot-blocked)
+// and uploads the winning json3 here:
+//   POST /phone-captions?videoId=<11>&deviceId=<id>&lang=<lang>
+//   raw body = json3 bytes (cap 5MB)
+// Stored raw at <cacheDir>/phone-captions/<videoId>.json (atomic
+// tmp+rename) for privileged.ts to read; lang/deviceId/bytes go in a
+// <videoId>.meta.json sidecar so the caption file stays byte-identical
+// to what the phone sent. GET ?videoId= -> { ok, have, lang?, bytes }.
+
+const PHONE_CAPTIONS_DIR = join(CACHE_DIR, "phone-captions");
+const PHONE_CAPTIONS_MAX_BYTES = 5 * 1024 * 1024;
+const VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
+const DEVICE_ID_RE = /^[A-Za-z0-9-]{8,80}$/;
+
+function atomicWriteFile(path: string, data: Buffer | string) {
+  mkdirSync(dirname(path), { recursive: true });
+  const tmp = `${path}.tmp-${process.pid}-${Date.now()}-${Math.random()
+    .toString(36)
+    .slice(2, 8)}`;
+  try {
+    writeFileSync(tmp, data);
+    renameSync(tmp, path);
+  } catch (e) {
+    try {
+      unlinkSync(tmp);
+    } catch {
+      // best effort
+    }
+    throw e;
+  }
+}
+
+// Read a raw body with a hard cap, aborting as soon as it is exceeded
+// (a lying/absent content-length cannot balloon server memory).
+async function readBodyCapped(
+  req: Request,
+  cap: number,
+): Promise<Buffer | null> {
+  const declared = Number(req.headers.get("content-length") ?? 0);
+  if (declared > cap) return null;
+  if (!req.body) return Buffer.alloc(0);
+  const chunks: Buffer[] = [];
+  let total = 0;
+  const reader = req.body.getReader();
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > cap) {
+      await reader.cancel().catch(() => undefined);
+      return null;
+    }
+    chunks.push(Buffer.from(value));
+  }
+  return Buffer.concat(chunks, total);
+}
+
+interface PhoneCaptionsMeta {
+  videoId: string;
+  deviceId: string;
+  lang: string | null;
+  bytes: number;
+  updatedAt: number;
+}
+
+function phoneCaptionsStatus(videoId: string): {
+  have: boolean;
+  lang?: string;
+  bytes: number;
+} {
+  // Prefer the .json we write; a .json3 dropped by another lane counts
+  // as present too (privileged.ts reads either).
+  for (const ext of ["json", "json3"]) {
+    const path = join(PHONE_CAPTIONS_DIR, `${videoId}.${ext}`);
+    try {
+      const st = statSync(path);
+      if (!st.isFile() || st.size === 0) continue;
+      let lang: string | undefined;
+      try {
+        const meta = JSON.parse(
+          readFileSync(join(PHONE_CAPTIONS_DIR, `${videoId}.meta.json`), "utf8"),
+        ) as PhoneCaptionsMeta;
+        if (typeof meta.lang === "string" && meta.lang) lang = meta.lang;
+      } catch {
+        // captions without sidecar: still have them, lang unknown
+      }
+      return { have: true, ...(lang ? { lang } : {}), bytes: st.size };
+    } catch {
+      // not present under this extension
+    }
+  }
+  return { have: false, bytes: 0 };
+}
+
+async function handlePhoneCaptions(req: Request, url: URL): Promise<Response> {
+  const q = url.searchParams;
+  const videoId = q.get("videoId") ?? "";
+  if (req.method === "GET") {
+    const deviceId = q.get("deviceId");
+    if (!VIDEO_ID_RE.test(videoId) || (deviceId !== null && !DEVICE_ID_RE.test(deviceId)))
+      return json({ error: "Bad request." }, 400);
+    return json({ ok: true, ...phoneCaptionsStatus(videoId) });
+  }
+  if (req.method !== "POST") return json({ error: "Not found." }, 404);
+
+  const deviceId = q.get("deviceId") ?? "";
+  const langRaw = q.get("lang") ?? "";
+  if (
+    !VIDEO_ID_RE.test(videoId) ||
+    !DEVICE_ID_RE.test(deviceId) ||
+    (langRaw !== "" && !/^[A-Za-z0-9-]{1,16}$/.test(langRaw))
+  )
+    return json({ error: "Bad captions request." }, 400);
+  const lang = langRaw || null;
+
+  const bytes = await readBodyCapped(req, PHONE_CAPTIONS_MAX_BYTES);
+  if (bytes === null) return json({ error: "Captions are too large." }, 413);
+  if (bytes.length === 0) return json({ error: "Captions were empty." }, 400);
+  // json3 is JSON: reject garbage now instead of poisoning the cache
+  // for the privileged reader. Shape is the reader's business.
+  try {
+    JSON.parse(bytes.toString("utf8"));
+  } catch {
+    return json({ error: "Captions were not valid JSON (json3)." }, 400);
+  }
+
+  atomicWriteFile(join(PHONE_CAPTIONS_DIR, `${videoId}.json`), bytes);
+  const meta: PhoneCaptionsMeta = {
+    videoId,
+    deviceId,
+    lang,
+    bytes: bytes.length,
+    updatedAt: Date.now(),
+  };
+  atomicWriteFile(
+    join(PHONE_CAPTIONS_DIR, `${videoId}.meta.json`),
+    JSON.stringify(meta),
+  );
+  console.log(
+    `[phone-captions] ${videoId} lang=${lang ?? "?"} ${bytes.length}B stored`,
+  );
+  return json({
+    ok: true,
+    have: true,
+    ...(lang ? { lang } : {}),
+    bytes: bytes.length,
+  });
+}
+
 // Phone extraction diagnostics (no personal data): APK + api.ts glue
 // POST attempt results; parent reads GET to see the real phone test.
-const phoneDebugLog: Record<string, unknown>[] = [];
-async function handlePhoneDebug(req: Request): Promise<Response> {
-  if (req.method === "GET") return json({ ok: true, entries: phoneDebugLog.slice(-50) });
+// Persisted as JSON lines in <cacheDir>/phone-debug.log (rotated to
+// the last ~500 entries) so a Render restart does not wipe the log;
+// GET merges disk + memory, deduped by entry id.
+const PHONE_DEBUG_FILE = join(CACHE_DIR, "phone-debug.log");
+const PHONE_DEBUG_MAX_ENTRIES = 500;
+let phoneDebugSeq = 0;
+
+function readPhoneDebugDisk(): Record<string, unknown>[] {
+  try {
+    const entries: Record<string, unknown>[] = [];
+    for (const line of readFileSync(PHONE_DEBUG_FILE, "utf8").split("\n")) {
+      if (!line.trim()) continue;
+      try {
+        const parsed = JSON.parse(line) as unknown;
+        if (parsed && typeof parsed === "object")
+          entries.push(parsed as Record<string, unknown>);
+      } catch {
+        // skip a torn/partial line
+      }
+    }
+    return entries.slice(-PHONE_DEBUG_MAX_ENTRIES);
+  } catch {
+    return [];
+  }
+}
+
+const phoneDebugLog: Record<string, unknown>[] = readPhoneDebugDisk();
+
+function persistPhoneDebugEntry(entry: Record<string, unknown>) {
+  try {
+    mkdirSync(CACHE_DIR, { recursive: true });
+    if (phoneDebugLog.length > PHONE_DEBUG_MAX_ENTRIES) {
+      // Rotate: rewrite the file with only the newest entries.
+      phoneDebugLog.splice(0, phoneDebugLog.length - PHONE_DEBUG_MAX_ENTRIES);
+      atomicWriteFile(
+        PHONE_DEBUG_FILE,
+        phoneDebugLog.map((e) => JSON.stringify(e)).join("\n") + "\n",
+      );
+    } else {
+      appendFileSync(PHONE_DEBUG_FILE, JSON.stringify(entry) + "\n");
+    }
+  } catch (e) {
+    // Diagnostics must never fail the request that reported them.
+    console.error("[phone-debug] persist failed:", (e as Error).message);
+  }
+}
+
+async function handlePhoneDebug(req: Request, url: URL): Promise<Response> {
+  if (req.method === "GET") {
+    const limitRaw = Number(url.searchParams.get("limit") ?? 200);
+    const limit = Number.isFinite(limitRaw)
+      ? Math.min(PHONE_DEBUG_MAX_ENTRIES, Math.max(1, Math.floor(limitRaw)))
+      : 200;
+    const seen = new Set<string>();
+    const merged: Record<string, unknown>[] = [];
+    for (const entry of [...readPhoneDebugDisk(), ...phoneDebugLog]) {
+      const key =
+        typeof entry.id === "string" ? entry.id : JSON.stringify(entry);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push(entry);
+    }
+    return json({ ok: true, entries: merged.slice(-limit) });
+  }
   if (req.method !== "POST") return json({ error: "Not found." }, 404);
   const body = (await req.json().catch(() => null)) as Record<string, unknown> | null;
-  if (!body) return json({ error: "Bad request." }, 400);
-  const entry = { at: new Date().toISOString(), ...body };
+  if (!body || typeof body !== "object" || Array.isArray(body))
+    return json({ error: "Bad request." }, 400);
+  let entry: Record<string, unknown> = {
+    ...body,
+    at: new Date().toISOString(),
+    id: `${Date.now().toString(36)}-${(phoneDebugSeq++).toString(36)}-${Math.random()
+      .toString(36)
+      .slice(2, 8)}`,
+  };
+  // Keep one runaway entry from bloating the persisted log.
+  const serialized = JSON.stringify(entry);
+  if (serialized.length > 8192)
+    entry = {
+      at: entry.at,
+      id: entry.id,
+      source: body.source,
+      event: body.event,
+      truncated: true,
+      preview: serialized.slice(0, 2000),
+    };
   phoneDebugLog.push(entry);
-  if (phoneDebugLog.length > 50) phoneDebugLog.splice(0, phoneDebugLog.length - 50);
+  persistPhoneDebugEntry(entry);
   console.log("[phone-debug]", JSON.stringify(entry).slice(0, 600));
   return json({ ok: true });
 }
@@ -906,7 +1137,9 @@ const server = Bun.serve({
         return json({
           ok: true,
           service: "clipkaro",
-          version: "phone-segment-v2",
+          version: "phone-segment-v3",
+          phoneCaptions: true,
+          phoneDebugPersist: true,
           actions: Object.keys(actionMap).length,
           migrationsApplied,
           uptimeSec: Math.round(process.uptime()),
@@ -939,7 +1172,9 @@ const server = Bun.serve({
       }
       if (pathname === "/phone-segment")
         return handlePhoneSegment(req, url);
-      if (pathname === "/phone-debug") return handlePhoneDebug(req);
+      if (pathname === "/phone-captions")
+        return handlePhoneCaptions(req, url);
+      if (pathname === "/phone-debug") return handlePhoneDebug(req, url);
       if (pathname.startsWith("/blobs/") && (req.method === "GET" || req.method === "HEAD")) {
         const key = pathname
           .slice("/blobs/".length)

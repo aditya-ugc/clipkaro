@@ -29,9 +29,18 @@ RUN bun ./build-server.mjs
 
 # ---- runtime ----
 FROM oven/bun:1.4.4
+# Fonts must cover every ASS Fontname in privileged.ts buildAss:
+# DejaVu Sans/Serif/Sans Mono (fonts-dejavu-core), Liberation
+# Sans/Mono (fonts-liberation), Noto Sans + Noto Sans Devanagari
+# Bold/Regular (fonts-noto-core). Without liberation/noto, caption
+# styles silently fell back and Devanagari captions/hook drawtext
+# had no glyphs (or failed the render on a missing fontfile).
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ffmpeg fonts-dejavu-core fonts-dejavu-extra curl unzip \
+      ffmpeg fonts-dejavu-core fonts-dejavu-extra \
+      fonts-liberation fonts-noto-core fontconfig \
+      curl unzip \
       python3 python3-pip ca-certificates \
+ && fc-cache -f >/dev/null 2>&1 || true \
  && rm -rf /var/lib/apt/lists/*
 # Deno JS runtime: lets yt-dlp-ejs solve YouTube n/signature challenges.
 ARG DENO_VERSION=v2.9.10
