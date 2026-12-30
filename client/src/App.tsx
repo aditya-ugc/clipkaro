@@ -53,7 +53,18 @@ import {
   Youtube
 } from "lucide-react";
 import type { Actions } from "../../server/src/actions";
-import { api, type ApiResponse } from "./api";
+import {
+  api,
+  clipPhoneFileName,
+  deletePhoneClip,
+  getCachedPhoneClips,
+  listPhoneClips,
+  pingServerHealth,
+  playPhoneClip,
+  sharePhoneClip,
+  type ApiResponse,
+  type PhoneClip,
+} from "./api";
 
 const FIELDS = actionFields<typeof Actions>();
 
@@ -3546,6 +3557,9 @@ function TemplatesBar({
     queryKey: ["templates"],
     queryFn: () => api.listTemplates({}),
     staleTime: 60 * 1000,
+    // Returning to the app re-syncs the phone mirror with the
+    // server (re-uploads anything a server wipe lost).
+    refetchOnWindowFocus: true,
   });
   const invalidate = () => queryClient.invalidateQueries({ queryKey: ["templates"] });
   const save = useMutation({
@@ -3557,46 +3571,42 @@ function TemplatesBar({
         settings: currentSettings,
       }),
     onSuccess: (res) => {
-      try {
-        const raw = JSON.parse(localStorage.getItem("clipkaro-templates") ?? "[]") as Template[];
-        raw.unshift({
-          id: res.id ?? -Date.now(),
-          name: name.trim() || (kind === "layout" ? "My layout" : "My captions"),
-          kind,
-          layout: currentLayout ?? null,
-          settings: currentSettings,
-          createdAt: new Date().toISOString(),
-        } as Template);
-        localStorage.setItem("clipkaro-templates", JSON.stringify(raw.slice(0, 60)));
-      } catch { /* server copy still saved */ }
+      // api.ts already saved it to the phone mirror first (and to
+      // the server when reachable); localOnly means the server
+      // copy heals automatically on the next sync.
       setName("");
       invalidate();
-      showNotice("Template saved. Reuse it on any future clip, even after restarting the app.");
+      showNotice(
+        (res as { localOnly?: boolean }).localOnly
+          ? "Template saved on this phone. It will sync to the server automatically."
+          : "Template saved. Reuse it on any future clip, even after restarting the app.",
+      );
     },
     onError: () => showNotice("Template could not be saved. Try again."),
   });
   const rename = useMutation({
     mutationFn: (id: number) => api.renameTemplate({ id, name: renameText.trim() }),
-    onSuccess: () => {
+    onSuccess: (res) => {
       setRenamingId(null);
       invalidate();
+      if (!res.ok) showNotice("Rename failed. Try again.");
     },
     onError: () => showNotice("Rename failed. Try again."),
   });
   const remove = useMutation({
     mutationFn: (id: number) => api.deleteTemplate({ id }),
-    onSuccess: (_res, id) => {
-      try {
-        const raw = JSON.parse(localStorage.getItem("clipkaro-templates") ?? "[]") as Template[];
-        localStorage.setItem("clipkaro-templates", JSON.stringify(raw.filter((t) => t.id !== id)));
-      } catch { /* ignore */ }
+    onSuccess: () => {
+      // api.ts removed it from the phone mirror and tombstoned
+      // the server copy, so it cannot resurrect after a wipe.
       invalidate();
       showNotice("Template deleted.");
     },
     onError: () => showNotice("Delete failed. Try again."),
   });
-  // Local mirror: saved templates survive app exit/restart even if
-  // the free server disk was wiped; server copy is the shared one.
+  // Local mirror (maintained by api.ts): saved templates survive
+  // app exit/restart and list/apply even while the server wakes
+  // or after its disk was wiped; api.ts re-uploads them to the
+  // server on the next successful list.
   const localMine = ((): Template[] => {
     try {
       const raw = JSON.parse(localStorage.getItem("clipkaro-templates") ?? "[]") as Template[];
@@ -3626,6 +3636,7 @@ function TemplatesBar({
                 <>
                   <input
                     {...FIELDS.renameTemplate.name}
+                    maxLength={60}
                     aria-label="New template name"
                     value={renameText}
                     onChange={(e) => setRenameText(e.target.value)}
@@ -3690,6 +3701,7 @@ function TemplatesBar({
       <div className="mt-3 flex gap-2">
         <input
           {...FIELDS.saveTemplate.name}
+          maxLength={60}
           aria-label="Template name"
           placeholder={kind === "layout" ? "Name this layout, e.g. My GTA setup" : "Name this caption style"}
           value={name}
@@ -6145,11 +6157,10 @@ function CreateTab({
                         hookTemplate,
                         hookSettings,
                       });
-                      try {
-                        const raw = JSON.parse(localStorage.getItem("clipkaro-templates") ?? "[]") as Template[];
-                        raw.unshift({ id: -Date.now(), name, kind: "layout", layout, settings: combined, createdAt: new Date().toISOString() } as Template);
-                        localStorage.setItem("clipkaro-templates", JSON.stringify(raw.slice(0, 60)));
-                      } catch { /* server save below */ }
+                      // api.ts saves to the phone mirror first, so
+                      // this survives restart/server wipe even if
+                      // the server is asleep right now; the server
+                      // copy syncs automatically when it is back.
                       void api
                         .saveTemplate({
                           name,
@@ -6157,9 +6168,13 @@ function CreateTab({
                           layout,
                           settings: combined,
                         })
-                        .then(() => {
+                        .then((res) => {
                           queryClient.invalidateQueries({ queryKey: ["templates"] });
-                          showNotice(`Saved "${name}". Find it under Saved layouts.`);
+                          showNotice(
+                            (res as { localOnly?: boolean }).localOnly
+                              ? `Saved "${name}" on this phone. It will sync to the server automatically.`
+                              : `Saved "${name}". Find it under Saved layouts.`,
+                          );
                         })
                         .catch(() => showNotice("Layout could not be saved. Try again."));
                     }}
@@ -8907,6 +8922,170 @@ function JobCard({
   );
 }
 
+// ---------- phone-only clip card (gallery copy, server copy gone) ----------
+
+function phoneClipTitle(clip: PhoneClip): string {
+  if (clip.metadata?.title) return clip.metadata.title;
+  return clip.name
+    .replace(/\.mp4$/i, "")
+    .replace(/^clipkaro-\d+-/, "")
+    .replace(/-[a-z0-9]{4,}$/i, "")
+    .replace(/[-_]+/g, " ")
+    .trim() || clip.name;
+}
+
+function PhoneClipCard({
+  clip,
+  showNotice,
+  onDeleted,
+}: {
+  clip: PhoneClip;
+  showNotice: (msg: string) => void;
+  onDeleted: (contentUri: string) => void;
+}) {
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const title = phoneClipTitle(clip);
+  const meta = clip.metadata;
+  const range =
+    meta?.range && typeof meta.range === "object"
+      ? meta.range.startSec !== null && meta.range.endSec !== null
+        ? `${fmtTime(meta.range.startSec)} to ${fmtTime(meta.range.endSec)}`
+        : null
+      : typeof meta?.range === "string"
+        ? meta.range
+        : null;
+  const dateText =
+    clip.dateAdded > 0
+      ? `${new Date(clip.dateAdded).toLocaleDateString()} · ${timeAgo(new Date(clip.dateAdded).toISOString())}`
+      : null;
+  return (
+    <article className="overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface)]">
+      <div className="flex gap-3 p-3">
+        <button
+          type="button"
+          aria-label={`Play saved clip: ${title}`}
+          onClick={() => {
+            if (!playPhoneClip(clip.contentUri))
+              showNotice("Open Movies/clipkaro in your gallery to play this clip.");
+          }}
+          className="relative aspect-[9/16] w-[74px] shrink-0 overflow-hidden rounded-2xl bg-black active:scale-[0.97]"
+        >
+          {clip.thumbnailDataUrl ? (
+            <img src={clip.thumbnailDataUrl} alt="" className="absolute inset-0 h-full w-full object-cover" />
+          ) : (
+            <span className="absolute inset-0 flex items-center justify-center text-[var(--dim)]">
+              <Film className="h-7 w-7" aria-hidden />
+            </span>
+          )}
+          <span className="absolute inset-0 flex items-center justify-center">
+            <span className="flex h-9 w-9 items-center justify-center rounded-full bg-black/55 text-white">
+              <Play className="ml-0.5 h-4 w-4" aria-hidden />
+            </span>
+          </span>
+          {clip.durationMs > 0 && (
+            <span className="absolute bottom-1 right-1 rounded-full bg-black/65 px-1.5 py-0.5 text-[10px] font-bold text-white">
+              {fmtTime(Math.round(clip.durationMs / 1000))}
+            </span>
+          )}
+        </button>
+        <div className="min-w-0 flex-1">
+          <p className="truncate font-mono text-[13px] font-bold">{clip.name}</p>
+          <h3 className="mt-0.5 line-clamp-2 text-sm font-semibold leading-snug text-[var(--text)]/90">
+            {title}
+          </h3>
+          <p className="mt-1 text-xs text-[var(--dim)]">
+            {clip.durationMs > 0 ? `${Math.round(clip.durationMs / 1000)}s` : "Saved clip"}
+            {clip.size > 0 ? ` · ${(clip.size / 1024 / 1024).toFixed(1)} MB` : ""}
+            {dateText ? ` · ${dateText}` : ""}
+          </p>
+          <p className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-[var(--dim)]">
+            <span className="inline-flex items-center gap-1 rounded-full bg-[var(--teal)]/15 px-2 py-0.5 font-extrabold text-[var(--teal)]">
+              <Smartphone className="h-3.5 w-3.5" aria-hidden /> Saved on phone
+            </span>
+            {range && <span>{range}</span>}
+            {meta?.layout && <span>{meta.layout}</span>}
+            {meta?.audio && (
+              <span className="inline-flex items-center gap-1 font-bold text-[var(--teal)]">
+                <Volume2 className="h-3.5 w-3.5" aria-hidden />
+                {meta.audio === "hindi"
+                  ? "Hindi voice"
+                  : meta.audio === "english"
+                    ? "English voice"
+                    : "Original audio"}
+              </span>
+            )}
+          </p>
+        </div>
+      </div>
+      <div className="flex flex-wrap items-center gap-2 px-3 pb-3">
+        <button
+          type="button"
+          onClick={() => {
+            if (!playPhoneClip(clip.contentUri))
+              showNotice("Open Movies/clipkaro in your gallery to play this clip.");
+          }}
+          className="flex min-w-[110px] flex-1 items-center justify-center gap-2 rounded-full bg-[var(--accent)] py-3 text-sm font-extrabold text-white active:scale-[0.98]"
+        >
+          <Play className="h-4 w-4" aria-hidden /> Play
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            if (!sharePhoneClip(clip.contentUri))
+              showNotice("Open Movies/clipkaro in your gallery to share this clip.");
+          }}
+          className="flex items-center justify-center gap-1.5 rounded-full bg-[var(--surface-2)] px-4 py-3 text-sm font-bold active:scale-[0.98]"
+        >
+          <Share2 className="h-4 w-4 text-[var(--accent)]" aria-hidden /> Share
+        </button>
+        {confirmDelete ? (
+          <>
+            <button
+              type="button"
+              disabled={deleting}
+              onClick={() => {
+                setDeleting(true);
+                void deletePhoneClip(clip.contentUri).then((ok) => {
+                  setDeleting(false);
+                  setConfirmDelete(false);
+                  if (ok) {
+                    onDeleted(clip.contentUri);
+                    showNotice("Clip deleted from phone.");
+                  } else {
+                    showNotice("Delete failed. Try deleting it from your gallery.");
+                  }
+                });
+              }}
+              className="flex items-center justify-center gap-1.5 rounded-full bg-[var(--alert)] px-4 py-3 text-sm font-extrabold text-white active:scale-[0.98] disabled:opacity-60"
+            >
+              {deleting ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden /> : <Trash2 className="h-4 w-4" aria-hidden />}
+              Delete?
+            </button>
+            <button
+              type="button"
+              disabled={deleting}
+              onClick={() => setConfirmDelete(false)}
+              className="rounded-full bg-[var(--surface-2)] px-4 py-3 text-sm font-bold active:scale-[0.98]"
+            >
+              Keep
+            </button>
+          </>
+        ) : (
+          <button
+            type="button"
+            aria-label={`Delete saved clip: ${title}`}
+            onClick={() => setConfirmDelete(true)}
+            className="flex h-11 w-11 items-center justify-center rounded-full bg-[var(--surface-2)] active:scale-95"
+          >
+            <Trash2 className="h-5 w-5 text-[var(--alert)]" aria-hidden />
+          </button>
+        )}
+      </div>
+    </article>
+  );
+}
+
 // ---------- My clips tab ----------
 
 type ClipFilter = "all" | "ready" | "active" | "attention";
@@ -8917,6 +9096,7 @@ function ClipsTab({
   clips,
   jobs,
   clipsLoading,
+  clipsFetching,
   clipsError,
   jobsLoading,
   jobsError,
@@ -8934,6 +9114,7 @@ function ClipsTab({
   clips: Clip[];
   jobs: Job[];
   clipsLoading: boolean;
+  clipsFetching?: boolean;
   clipsError: boolean;
   jobsLoading: boolean;
   jobsError: boolean;
@@ -8951,6 +9132,56 @@ function ClipsTab({
   const [fixingClipId, setFixingClipId] = useState<number | null>(null);
   const [doneDismissedFor, setDoneDismissedFor] = useState<number | null>(null);
   const [playingClipId, setPlayingClipId] = useState<number | null>(null);
+  // Phone gallery clips: cached/snapshot list renders instantly,
+  // native list refreshes it; merged with server clips below.
+  const [phoneClips, setPhoneClips] = useState<PhoneClip[]>(() => getCachedPhoneClips());
+  const [wakingSlow, setWakingSlow] = useState(false);
+  useEffect(() => {
+    let alive = true;
+    const refresh = () => {
+      void listPhoneClips({ force: true }).then((list) => {
+        if (alive) setPhoneClips(list);
+      });
+    };
+    refresh();
+    const onVisible = () => {
+      if (document.visibilityState === "visible") refresh();
+    };
+    window.addEventListener("focus", refresh);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      alive = false;
+      window.removeEventListener("focus", refresh);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, []);
+  // A clip that just became Ready auto-saves to the gallery in
+  // api.ts; re-list phone clips shortly after so the merged view
+  // (and dedupe) reflects the new copy without a reopen.
+  const readySignature = clips
+    .filter((c) => c.status === "ready" && c.videoUrl)
+    .map((c) => c.id)
+    .join(",");
+  useEffect(() => {
+    if (!readySignature) return;
+    const t = setTimeout(() => {
+      void listPhoneClips({ force: true }).then(setPhoneClips);
+    }, 5000);
+    return () => clearTimeout(t);
+  }, [readySignature]);
+  // Wake state: ping /health on open; banner only if listClips is
+  // still pending after a short grace (no flash on a warm server).
+  useEffect(() => {
+    void pingServerHealth();
+  }, []);
+  useEffect(() => {
+    if (!clipsLoading) {
+      setWakingSlow(false);
+      return;
+    }
+    const t = setTimeout(() => setWakingSlow(true), 1500);
+    return () => clearTimeout(t);
+  }, [clipsLoading, clipsFetching]);
   const visible = useMemo(() => {
     let list = jobFilter ? clips.filter((c) => c.jobId === jobFilter) : clips;
     if (filter === "ready") list = list.filter((c) => c.status === "ready");
@@ -8978,12 +9209,41 @@ function ClipsTab({
       ? Math.max(1, Math.round((Date.parse(doneJob.finishedAt) - Date.parse(doneJob.startedAt)) / 1000))
       : null;
   const readyVisible = visible.filter((c) => c.status === "ready" && c.videoUrl);
+  // Merge: phone clips whose file name matches a server clip (the
+  // auto-save name, or the manual-download name) are the same clip
+  // and stay hidden behind the server card; the rest are phone-only
+  // (server copy wiped / older version) and get their own cards.
+  const normalizeFileName = (name: string) =>
+    name.toLowerCase().replace(/\s*\(\d+\)(?=\.mp4$)/, "");
+  const serverFileNames = new Set<string>();
+  for (const c of clips) {
+    serverFileNames.add(normalizeFileName(clipFileName(c)));
+    if (c.videoUrl) serverFileNames.add(normalizeFileName(clipPhoneFileName(c)));
+  }
+  const phoneOnly = phoneClips.filter(
+    (p) =>
+      !serverFileNames.has(normalizeFileName(p.name)) &&
+      !(p.metadata?.name && serverFileNames.has(normalizeFileName(p.metadata.name))),
+  );
+  const phoneVisible =
+    jobFilter === null && (filter === "all" || filter === "ready") ? phoneOnly : [];
+  const totalClipCount = clips.length + phoneOnly.length;
+  const phoneCards = phoneVisible.map((p) => (
+    <PhoneClipCard
+      key={p.contentUri || p.name}
+      clip={p}
+      showNotice={showNotice}
+      onDeleted={(uri) =>
+        setPhoneClips((list) => list.filter((c) => c.contentUri !== uri))
+      }
+    />
+  ));
 
   return (
     <div className="mx-auto w-full max-w-[560px] px-4 pb-48 pt-2">
       <div className="flex items-center justify-between gap-3">
         <h1 className="font-[family-name:var(--font-display)] text-[28px] font-extrabold leading-tight">
-          {view === "clips" ? `My clips${clips.length ? ` · ${clips.length}` : ""}` : "Jobs"}
+          {view === "clips" ? `My clips${totalClipCount ? ` · ${totalClipCount}` : ""}` : "Jobs"}
         </h1>
         {view === "clips" ? (
           <button
@@ -9025,6 +9285,23 @@ function ClipsTab({
             ? `${activeJobs.length} job${activeJobs.length === 1 ? " is" : "s are"} being made now. Progress updates on its own.`
             : "Every clipping job is saved here with its stage and progress."}
       </p>
+
+      {view === "clips" && wakingSlow && (
+        <div
+          role="status"
+          className="mt-4 flex items-center gap-3 rounded-2xl border border-[var(--accent)]/30 bg-[var(--surface)] px-4 py-3"
+        >
+          <Loader2 className="h-5 w-5 shrink-0 animate-spin text-[var(--accent)]" aria-hidden />
+          <p className="text-sm font-semibold">
+            Waking server...
+            <span className="block text-xs font-semibold text-[var(--dim)]">
+              {phoneVisible.length > 0
+                ? "Your clips saved on this phone are shown below."
+                : "This can take up to a minute. Your clips will appear here."}
+            </span>
+          </p>
+        </div>
+      )}
 
       {activeJobs.length > 0 && view === "clips" && (
         <div className="mt-4 space-y-2">
@@ -9244,12 +9521,30 @@ function ClipsTab({
             </button>
           )}
 
-          {clipsLoading ? (
+          {clipsLoading && phoneVisible.length > 0 ? (
+            <div className="mt-5 space-y-3">{phoneCards}</div>
+          ) : clipsLoading ? (
             <div className="mt-5 space-y-3">
               {[0, 1, 2, 3].map((i) => (
                 <div key={i} className="shimmer h-32 rounded-2xl" aria-hidden />
               ))}
             </div>
+          ) : clipsError && phoneVisible.length > 0 ? (
+            <>
+              <div className="mt-5 flex items-center justify-between gap-3 rounded-2xl bg-[var(--surface)] px-4 py-3">
+                <p className="text-sm font-semibold">
+                  Server clips could not be loaded. Phone clips are shown below.
+                </p>
+                <button
+                  type="button"
+                  onClick={onReload}
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--accent)] px-4 py-2 text-sm font-bold text-[var(--on-accent)] active:scale-95"
+                >
+                  <RefreshCw className="h-4 w-4" aria-hidden /> Try again
+                </button>
+              </div>
+              <div className="mt-3 space-y-3">{phoneCards}</div>
+            </>
           ) : clipsError ? (
             <div className="mt-10 text-center">
               <AlertTriangle className="mx-auto h-10 w-10 text-[var(--alert)]" aria-hidden />
@@ -9262,19 +9557,19 @@ function ClipsTab({
                 <RefreshCw className="h-4 w-4" aria-hidden /> Try again
               </button>
             </div>
-          ) : visible.length === 0 ? (
+          ) : visible.length === 0 && phoneVisible.length === 0 ? (
             <div className="flex min-h-[46vh] flex-col items-center justify-center text-center">
               <p className="text-xl font-semibold text-[var(--dim)]">
                 {jobFilter !== null
                   ? "Making your clips..."
-                  : clips.length === 0
+                  : totalClipCount === 0
                     ? "Welcome to clipkaro"
                     : "Nothing in this filter."}
               </p>
               <p className="mt-1.5 max-w-xs text-base leading-relaxed text-[var(--dim)]">
                 {jobFilter !== null
                   ? "Your clips will appear here as soon as they are ready. Ready clips also save to your phone gallery (Movies/clipkaro)."
-                  : clips.length === 0
+                  : totalClipCount === 0
                     ? "Paste a YouTube, Twitch or Kick link on the Create tab and your 9:16 clips will show up here — only on this device. Ready clips save to your phone gallery too."
                     : "Choose another filter or make a new clip."}
               </p>
@@ -9306,6 +9601,7 @@ function ClipsTab({
                   onFixCaptions={(c) => setFixingClipId(c.id)}
                 />
               ))}
+              {phoneCards}
             </div>
           )}
         </>
@@ -9853,6 +10149,13 @@ export function App() {
     return () => window.removeEventListener("popstate", onPop);
   }, []);
 
+  // Wake the sleeping server and warm the phone-clip cache on open,
+  // so My clips can show gallery clips instantly while it wakes.
+  useEffect(() => {
+    void pingServerHealth();
+    void listPhoneClips();
+  }, []);
+
   useEffect(() => {
     if (!notice) return;
     const t = setTimeout(() => setNotice(null), 4200);
@@ -10185,6 +10488,7 @@ export function App() {
             clips={clips}
             jobs={jobs}
             clipsLoading={clipsQuery.isPending}
+            clipsFetching={clipsQuery.isFetching}
             clipsError={clipsQuery.isError && !clipsQuery.data}
             jobsLoading={jobsQuery.isPending}
             jobsError={jobsQuery.isError && !jobsQuery.data}

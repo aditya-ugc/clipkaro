@@ -117,6 +117,22 @@ interface ClipkaroNative {
     uploadBase: string,
     callbackId: string,
   ) => void;
+  // APK (phone library): list clips already saved in the phone
+  // gallery (Movies/clipkaro) so My clips can merge them with the
+  // server library — the phone copies survive a server wipe.
+  // Completion via the SAME window.__clipkaroNativeCb[callbackId]
+  // pattern as extractSegment/synthesize: (ok, payloadJson) where
+  // payloadJson is a JSON string of entries
+  // {name,size,durationMs,dateAdded,contentUri,thumbnailDataUrl,
+  // metadata}. Absent on older APKs / plain browser.
+  listSavedClips?: (callbackId: string) => void;
+  playSavedClip?: (contentUri: string) => void;
+  shareSavedClip?: (contentUri: string) => void;
+  // Completion via window.__clipkaroNativeCb[callbackId](ok, error).
+  deleteSavedClip?: (contentUri: string, callbackId: string) => void;
+  // Persist per-clip metadata (JSON string) natively, keyed by the
+  // saved file name, so listSavedClips can return it later.
+  saveClipMetadata?: (jsonString: string) => void;
 }
 
 declare global {
@@ -124,8 +140,18 @@ declare global {
     ClipkaroNative?: ClipkaroNative;
     __clipkaroNativeCb?: Record<
       string,
-      (ok: boolean, error: string) => void
+      // (ok, error) for extract/synthesize/delete; (ok, payloadJson)
+      // for listSavedClips. Extra args tolerated for bridge variants.
+      (ok: boolean, error: string, ...rest: unknown[]) => void
     >;
+    // Singular dispatcher alias, installed by ensureNativeCallback
+    // below in case a bridge build calls
+    // window.__clipkaroNativeCallback(callbackId, ok, payload).
+    __clipkaroNativeCallback?: (
+      callbackId: string,
+      ok: boolean,
+      payload?: unknown,
+    ) => void;
   }
 }
 
@@ -1453,6 +1479,14 @@ interface ReadyClipLike {
   title?: string | null;
   hook?: string | null;
   savedOnPhone?: boolean;
+  // For phone-library metadata (all optional: older callers omit).
+  startSec?: number | null;
+  endSec?: number | null;
+  layout?: string | null;
+  captionTemplate?: string | null;
+  audioMode?: string | null;
+  sourceTitle?: string | null;
+  createdAt?: string | null;
 }
 
 function clipVersionKey(clip: ReadyClipLike): string {
@@ -1495,6 +1529,94 @@ function normalizeClipUrl(url: string): string {
   } catch {
     return url;
   }
+}
+
+// ---------- phone-library metadata (saved with the auto-save) ----------
+// When a Ready clip is auto-saved to the gallery, also persist what
+// the file is (title/range/layout/caption style/audio) natively via
+// saveClipMetadata and mirror it in localStorage, so a phone-only
+// card in My clips still shows a real title after the server copy
+// is gone. Keyed by the saved file name (the merge/dedupe key).
+
+export interface PhoneClipMetadata {
+  name: string;
+  title: string | null;
+  range: { startSec: number | null; endSec: number | null } | string | null;
+  layout: string | null;
+  captionStyle: string | null;
+  audio: string | null;
+  createdAt: string;
+  [key: string]: unknown;
+}
+
+const CLIP_METADATA_KEY = "clipkaro-clip-metadata-v1";
+const metadataSavedKeys = new Set<string>();
+
+function loadMetadataMirror(): Record<string, PhoneClipMetadata> {
+  try {
+    const raw = localStorage.getItem(CLIP_METADATA_KEY);
+    const parsed = raw ? (JSON.parse(raw) as unknown) : null;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, PhoneClipMetadata>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function mirrorClipMetadata(meta: PhoneClipMetadata): void {
+  try {
+    const all = loadMetadataMirror();
+    all[meta.name] = meta;
+    // Keep the mirror bounded (newest 300 by createdAt).
+    const names = Object.keys(all);
+    if (names.length > 300) {
+      names
+        .sort((a, b) =>
+          String(all[a]?.createdAt ?? "").localeCompare(
+            String(all[b]?.createdAt ?? ""),
+          ),
+        )
+        .slice(0, names.length - 300)
+        .forEach((n) => delete all[n]);
+    }
+    localStorage.setItem(CLIP_METADATA_KEY, JSON.stringify(all));
+  } catch { /* mirror is best-effort */ }
+}
+
+/** The gallery file name a server clip auto-saves under (merge key). */
+export function clipPhoneFileName(clip: {
+  id: number;
+  videoUrl: string | null;
+  title?: string | null;
+  hook?: string | null;
+}): string {
+  const ready: ReadyClipLike = { ...clip, status: "ready" };
+  return clipAutoSaveFileName(ready, clipVersionKey(ready));
+}
+
+function saveReadyClipMetadata(clip: ReadyClipLike, fileName: string): void {
+  try {
+    const key = clipVersionKey(clip);
+    if (metadataSavedKeys.has(key)) return;
+    metadataSavedKeys.add(key);
+    // Already mirrored in an earlier session: native got it then too.
+    if (loadMetadataMirror()[fileName]) return;
+    const meta: PhoneClipMetadata = {
+      name: fileName,
+      title: clip.title ?? clip.hook ?? clip.sourceTitle ?? null,
+      range:
+        clip.startSec != null || clip.endSec != null
+          ? { startSec: clip.startSec ?? null, endSec: clip.endSec ?? null }
+          : null,
+      layout: clip.layout ?? null,
+      captionStyle: clip.captionTemplate ?? null,
+      audio: clip.audioMode ?? null,
+      createdAt: clip.createdAt ?? new Date().toISOString(),
+    };
+    mirrorClipMetadata(meta);
+    nativeBridge()?.saveClipMetadata?.(JSON.stringify(meta));
+  } catch { /* metadata must never break auto-save */ }
 }
 
 interface PendingSave {
@@ -1565,6 +1687,7 @@ function attemptAutoSave(key: string, entry: PendingSave): void {
   if (status === "saved") {
     autoSaveKnownSaved.add(key);
     autoSavePending.delete(key);
+    invalidatePhoneClipsCache();
   } else if (status === "started" || status === "queued") {
     // Copy in flight natively. Re-check in 45s: if it landed, the
     // next call returns "saved"; if the native copy died with the
@@ -1616,6 +1739,11 @@ function autoSaveReadyClips(result: unknown): void {
         }
       } catch { /* annotation is best-effort */ }
     }
+    // Persist metadata for every Ready clip (once per version),
+    // including ones saved in earlier sessions before metadata
+    // existed, so phone-only cards keep their title/range/layout.
+    for (const clip of ready)
+      saveReadyClipMetadata(clip, clipAutoSaveFileName(clip, clipVersionKey(clip)));
     // Oldest first for backfill; listClips arrives newest first.
     const pending = ready
       .filter((c) => !c.savedOnPhone)
@@ -1730,11 +1858,19 @@ export function saveClipToPhoneNow(clip: {
   videoUrl: string | null;
   title?: string | null;
   hook?: string | null;
+  startSec?: number | null;
+  endSec?: number | null;
+  layout?: string | null;
+  captionTemplate?: string | null;
+  audioMode?: string | null;
+  sourceTitle?: string | null;
+  createdAt?: string | null;
 }): string {
   const bridge = nativeBridge();
   if (!bridge?.saveClipToPhone || !clip.videoUrl) return "unavailable";
   const ready: ReadyClipLike = { ...clip, status: "ready" };
   const key = clipVersionKey(ready);
+  saveReadyClipMetadata(ready, clipAutoSaveFileName(ready, key));
   const status = bridge.saveClipToPhone(
     normalizeClipUrl(clip.videoUrl),
     clipAutoSaveFileName(ready, key),
@@ -1765,6 +1901,662 @@ export function isClipSavedOnPhone(clip: {
     autoSaveKnownSaved.has(key) || nativeSaveStatus(bridge, key) === "saved"
   );
 }
+
+// ---------- phone library (gallery clips merged into My clips) ----------
+// listSavedClips returns the MP4s already in Movies/clipkaro. Those
+// copies are the durable library (server disk is ephemeral), so the
+// UI shows them instantly from cache/snapshot while listClips is
+// still waking the server, and keeps phone-only clips visible after
+// a server wipe. Never rejects: no bridge / old APK / timeout all
+// resolve to the last known list (possibly empty).
+
+export interface PhoneClip {
+  name: string;
+  size: number;
+  durationMs: number;
+  /** Epoch milliseconds (normalized; bridge may send seconds). */
+  dateAdded: number;
+  contentUri: string;
+  thumbnailDataUrl: string | null;
+  metadata: PhoneClipMetadata | null;
+}
+
+const PHONE_CLIPS_SNAPSHOT_KEY = "clipkaro-phone-clips-v1";
+const PHONE_CLIPS_CACHE_MS = 30_000;
+let phoneClipsCache: PhoneClip[] | null = null;
+let phoneClipsCacheAt = 0;
+let phoneClipsInFlight: Promise<PhoneClip[]> | null = null;
+
+function invalidatePhoneClipsCache(): void {
+  phoneClipsCacheAt = 0;
+}
+
+/** Install the singular dispatcher alias once (see Window type). */
+function ensureNativeCallback(): void {
+  try {
+    window.__clipkaroNativeCb = window.__clipkaroNativeCb ?? {};
+    if (!window.__clipkaroNativeCallback) {
+      window.__clipkaroNativeCallback = (callbackId, ok, payload) => {
+        window.__clipkaroNativeCb?.[callbackId]?.(
+          ok,
+          typeof payload === "string" ? payload : JSON.stringify(payload ?? ""),
+        );
+      };
+    }
+  } catch { /* glue only */ }
+}
+
+function parsePhoneClipMetadata(raw: unknown): PhoneClipMetadata | null {
+  try {
+    const obj =
+      typeof raw === "string" && raw.trim()
+        ? (JSON.parse(raw) as unknown)
+        : raw;
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return null;
+    const m = obj as Record<string, unknown>;
+    return {
+      ...m,
+      name: typeof m.name === "string" ? m.name : "",
+      title: typeof m.title === "string" ? m.title : null,
+      range:
+        m.range && typeof m.range === "object"
+          ? {
+              startSec:
+                typeof (m.range as Record<string, unknown>).startSec === "number"
+                  ? ((m.range as Record<string, unknown>).startSec as number)
+                  : null,
+              endSec:
+                typeof (m.range as Record<string, unknown>).endSec === "number"
+                  ? ((m.range as Record<string, unknown>).endSec as number)
+                  : null,
+            }
+          : typeof m.range === "string"
+            ? m.range
+            : null,
+      layout: typeof m.layout === "string" ? m.layout : null,
+      captionStyle:
+        typeof m.captionStyle === "string"
+          ? m.captionStyle
+          : typeof m.captionTemplate === "string"
+            ? m.captionTemplate
+            : null,
+      audio:
+        typeof m.audio === "string"
+          ? m.audio
+          : typeof m.audioMode === "string"
+            ? m.audioMode
+            : null,
+      createdAt: typeof m.createdAt === "string" ? m.createdAt : "",
+    };
+  } catch {
+    return null;
+  }
+}
+
+function normalizePhoneClips(raw: unknown): PhoneClip[] {
+  let list: unknown = raw;
+  if (typeof list === "string") {
+    try {
+      list = JSON.parse(list) as unknown;
+    } catch {
+      return [];
+    }
+  }
+  if (list && typeof list === "object" && !Array.isArray(list)) {
+    const obj = list as Record<string, unknown>;
+    list = obj.clips ?? obj.entries ?? obj.items ?? [];
+  }
+  if (!Array.isArray(list)) return [];
+  const mirror = loadMetadataMirror();
+  const seen = new Set<string>();
+  const out: PhoneClip[] = [];
+  for (const entry of list) {
+    if (!entry || typeof entry !== "object") continue;
+    const e = entry as Record<string, unknown>;
+    const name = typeof e.name === "string" ? e.name : "";
+    const contentUri =
+      typeof e.contentUri === "string"
+        ? e.contentUri
+        : typeof e.uri === "string"
+          ? e.uri
+          : "";
+    if (!name && !contentUri) continue;
+    const dedupeKey = (contentUri || name).toLowerCase();
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    const rawDate =
+      typeof e.dateAdded === "number"
+        ? e.dateAdded
+        : typeof e.dateAdded === "string"
+          ? Date.parse(e.dateAdded) || 0
+          : 0;
+    const metadata =
+      parsePhoneClipMetadata(e.metadata) ?? mirror[name] ?? null;
+    out.push({
+      name: name || metadata?.name || "clip.mp4",
+      size:
+        typeof e.size === "number"
+          ? e.size
+          : typeof e.sizeBytes === "number"
+            ? e.sizeBytes
+            : 0,
+      durationMs:
+        typeof e.durationMs === "number"
+          ? e.durationMs
+          : typeof e.duration === "number"
+            ? e.duration
+            : 0,
+      // MediaStore DATE_ADDED is seconds; normalize to ms.
+      dateAdded: rawDate > 0 && rawDate < 1e11 ? rawDate * 1000 : rawDate,
+      contentUri,
+      thumbnailDataUrl:
+        typeof e.thumbnailDataUrl === "string" && e.thumbnailDataUrl
+          ? e.thumbnailDataUrl
+          : typeof e.thumbnail === "string" && e.thumbnail
+            ? e.thumbnail
+            : null,
+      metadata,
+    });
+  }
+  return out.sort((a, b) => b.dateAdded - a.dateAdded);
+}
+
+function savePhoneClipsSnapshot(clips: PhoneClip[]): void {
+  try {
+    localStorage.setItem(PHONE_CLIPS_SNAPSHOT_KEY, JSON.stringify(clips));
+  } catch {
+    try {
+      // Thumbnails can blow the quota: snapshot without them.
+      localStorage.setItem(
+        PHONE_CLIPS_SNAPSHOT_KEY,
+        JSON.stringify(clips.map((c) => ({ ...c, thumbnailDataUrl: null }))),
+      );
+    } catch { /* snapshot is best-effort */ }
+  }
+}
+
+/** Synchronous last-known phone clips (memory, else snapshot). */
+export function getCachedPhoneClips(): PhoneClip[] {
+  if (phoneClipsCache) return phoneClipsCache;
+  try {
+    const raw = localStorage.getItem(PHONE_CLIPS_SNAPSHOT_KEY);
+    if (raw) {
+      phoneClipsCache = normalizePhoneClips(JSON.parse(raw) as unknown);
+      return phoneClipsCache;
+    }
+  } catch { /* fall through */ }
+  return [];
+}
+
+export function listPhoneClips(opts?: {
+  force?: boolean;
+}): Promise<PhoneClip[]> {
+  const bridge = nativeBridge();
+  if (!bridge?.listSavedClips) return Promise.resolve(getCachedPhoneClips());
+  if (
+    !opts?.force &&
+    phoneClipsCache &&
+    Date.now() - phoneClipsCacheAt < PHONE_CLIPS_CACHE_MS
+  )
+    return Promise.resolve(phoneClipsCache);
+  if (phoneClipsInFlight) return phoneClipsInFlight;
+  phoneClipsInFlight = new Promise<PhoneClip[]>((resolve) => {
+    const callbackId = `cb-${Date.now().toString(36)}-${Math.random()
+      .toString(36)
+      .slice(2, 10)}`;
+    let settled = false;
+    const finish = (clips: PhoneClip[]) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      delete window.__clipkaroNativeCb?.[callbackId];
+      phoneClipsInFlight = null;
+      resolve(clips);
+    };
+    const timer = setTimeout(
+      () => finish(getCachedPhoneClips()),
+      15_000,
+    );
+    ensureNativeCallback();
+    window.__clipkaroNativeCb![callbackId] = (ok, payload, ...rest) => {
+      // Tolerate (ok, json), (json), (true, "", json) bridge shapes.
+      const data =
+        rest.length > 0 && rest[0] != null && rest[0] !== ""
+          ? rest[0]
+          : typeof (ok as unknown) === "string"
+            ? (ok as unknown)
+            : payload;
+      if (ok === false && typeof payload === "string" && payload && !payload.trim().startsWith("[") && !payload.trim().startsWith("{")) {
+        finish(getCachedPhoneClips());
+        return;
+      }
+      const clips = normalizePhoneClips(data);
+      phoneClipsCache = clips;
+      phoneClipsCacheAt = Date.now();
+      savePhoneClipsSnapshot(clips);
+      finish(clips);
+    };
+    try {
+      bridge.listSavedClips!(callbackId);
+    } catch {
+      finish(getCachedPhoneClips());
+    }
+  });
+  return phoneClipsInFlight;
+}
+
+export function playPhoneClip(contentUri: string): boolean {
+  try {
+    const bridge = nativeBridge();
+    if (!bridge?.playSavedClip || !contentUri) return false;
+    bridge.playSavedClip(contentUri);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function sharePhoneClip(contentUri: string): boolean {
+  try {
+    const bridge = nativeBridge();
+    if (!bridge?.shareSavedClip || !contentUri) return false;
+    bridge.shareSavedClip(contentUri);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function deletePhoneClip(contentUri: string): Promise<boolean> {
+  const bridge = nativeBridge();
+  if (!bridge?.deleteSavedClip || !contentUri) return Promise.resolve(false);
+  return new Promise<boolean>((resolve) => {
+    const callbackId = `cb-${Date.now().toString(36)}-${Math.random()
+      .toString(36)
+      .slice(2, 10)}`;
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      delete window.__clipkaroNativeCb?.[callbackId];
+      if (ok) {
+        const removed = (phoneClipsCache ?? []).find(
+          (c) => c.contentUri === contentUri,
+        );
+        if (removed) {
+          try {
+            const all = loadMetadataMirror();
+            delete all[removed.name];
+            localStorage.setItem(CLIP_METADATA_KEY, JSON.stringify(all));
+          } catch { /* best-effort */ }
+        }
+        phoneClipsCache = (phoneClipsCache ?? []).filter(
+          (c) => c.contentUri !== contentUri,
+        );
+        phoneClipsCacheAt = Date.now();
+        savePhoneClipsSnapshot(phoneClipsCache);
+      }
+      resolve(ok);
+    };
+    // MediaStore delete may show a system consent dialog: wait long.
+    const timer = setTimeout(() => finish(false), 120_000);
+    ensureNativeCallback();
+    window.__clipkaroNativeCb![callbackId] = (ok) => finish(ok === true);
+    try {
+      bridge.deleteSavedClip!(contentUri, callbackId);
+    } catch {
+      finish(false);
+    }
+  });
+}
+
+/** Ping /health to wake the sleeping free-tier server (UI banner). */
+export function pingServerHealth(): Promise<boolean> {
+  return pingHealth();
+}
+
+// ---------- saved templates mirror (survive exit + server wipe) ----------
+//
+// Saved layouts/caption styles live in TWO places: the server
+// (per-device rows) and a localStorage mirror on this phone
+// ("clipkaro-templates", same key the UI has always used). The
+// hosted server's disk is ephemeral, so the mirror is the durable
+// copy and the server is the sync copy:
+//   * save is local-first: the template is on the phone before the
+//     server call, so saving while the server sleeps/wakes still
+//     works (negative temp id until the server confirms);
+//   * listTemplates merges server + mirror, and any mirror entry
+//     the server no longer has (wipe/restart, or saved offline) is
+//     re-uploaded and adopts its new server id;
+//   * rename/delete apply to the mirror first and heal on the
+//     server at the next list (pending rename via serverName,
+//     pending delete via a tombstone list), so local-only entries
+//     can always be renamed/deleted and deleted ones never
+//     resurrect from a stale server copy;
+//   * if the server is unreachable, listTemplates serves the
+//     mirror so saved layouts still list and Apply still works.
+// Identity for dedupe is kind+name+settings: saving the identical
+// template twice keeps one copy instead of stacking duplicates.
+
+type LocalTemplate = {
+  id: number;
+  name: string;
+  kind: "layout" | "caption";
+  layout: string | null;
+  settings: string;
+  createdAt: string;
+  // Last name the server is known to hold; differs from `name`
+  // while a rename still has to heal on the server.
+  serverName?: string;
+};
+type TemplateTombstone = {
+  id: number;
+  kind: string;
+  name: string;
+  settings: string;
+  at: number;
+};
+const TEMPLATES_KEY = "clipkaro-templates";
+const TEMPLATES_DELETED_KEY = "clipkaro-templates-deleted";
+const TEMPLATES_CAP = 60;
+
+function templateIdentity(t: { kind: string; name: string; settings: string }): string {
+  return `${t.kind}\n${t.name}\n${t.settings}`;
+}
+function normalizeTemplate(raw: unknown): LocalTemplate | null {
+  const t = raw as Partial<LocalTemplate> | null;
+  if (!t || typeof t !== "object") return null;
+  if (typeof t.id !== "number" || typeof t.name !== "string" || !t.name) return null;
+  if (t.kind !== "layout" && t.kind !== "caption") return null;
+  if (typeof t.settings !== "string") return null;
+  return {
+    id: t.id,
+    name: t.name.slice(0, 60),
+    kind: t.kind,
+    layout: typeof t.layout === "string" ? t.layout : null,
+    settings: t.settings,
+    createdAt: typeof t.createdAt === "string" ? t.createdAt : new Date().toISOString(),
+    ...(typeof t.serverName === "string" ? { serverName: t.serverName } : {}),
+  };
+}
+function readLocalTemplates(): LocalTemplate[] {
+  try {
+    const raw = JSON.parse(localStorage.getItem(TEMPLATES_KEY) ?? "[]") as unknown[];
+    if (!Array.isArray(raw)) return [];
+    const out: LocalTemplate[] = [];
+    const seen = new Set<string>();
+    for (const item of raw) {
+      const t = normalizeTemplate(item);
+      if (!t || seen.has(templateIdentity(t))) continue;
+      seen.add(templateIdentity(t));
+      out.push(t);
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+function writeLocalTemplates(list: LocalTemplate[]): boolean {
+  try {
+    // Unsynced (local-only) entries are the only copy that exists,
+    // so they win the cap over entries the server also holds.
+    const ordered = [
+      ...list.filter((t) => t.id <= 0),
+      ...list.filter((t) => t.id > 0),
+    ];
+    const seen = new Set<string>();
+    const deduped = ordered.filter((t) => {
+      const key = templateIdentity(t);
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+    localStorage.setItem(TEMPLATES_KEY, JSON.stringify(deduped.slice(0, TEMPLATES_CAP)));
+    return true;
+  } catch {
+    return false;
+  }
+}
+function readTemplateTombstones(): TemplateTombstone[] {
+  try {
+    const raw = JSON.parse(localStorage.getItem(TEMPLATES_DELETED_KEY) ?? "[]") as unknown[];
+    if (!Array.isArray(raw)) return [];
+    return raw.filter(
+      (t): t is TemplateTombstone =>
+        !!t && typeof t === "object" &&
+        typeof (t as TemplateTombstone).id === "number" &&
+        typeof (t as TemplateTombstone).settings === "string",
+    );
+  } catch {
+    return [];
+  }
+}
+function writeTemplateTombstones(list: TemplateTombstone[]): void {
+  try {
+    localStorage.setItem(
+      TEMPLATES_DELETED_KEY,
+      JSON.stringify(list.slice(-TEMPLATES_CAP)),
+    );
+  } catch { /* mirror delete already applied */ }
+}
+
+// Entries the server refused this session (e.g. settings over the
+// server's 4000-char cap): keep them local, don't retry every list.
+const templateUploadFailed = new Set<string>();
+let templateSyncChain: Promise<unknown> = Promise.resolve();
+
+function syncTemplatesWithServer(
+  callRaw: (name: string, args: Record<string, unknown>) => Promise<unknown>,
+  serverRows: unknown,
+): Promise<LocalTemplate[]> {
+  const run = async (): Promise<LocalTemplate[]> => {
+    const server = (Array.isArray(serverRows) ? serverRows : [])
+      .map(normalizeTemplate)
+      .filter((t): t is LocalTemplate => !!t);
+    const local = readLocalTemplates();
+    let tombstones = readTemplateTombstones();
+    const consumed = new Set<number>();
+    const merged: LocalTemplate[] = [];
+    for (const row of server) {
+      const tomb = tombstones.find(
+        (t) =>
+          (t.id > 0 && t.id === row.id) ||
+          templateIdentity(t) === templateIdentity(row),
+      );
+      if (tomb) {
+        // Deleted on this phone while the server was away: finish
+        // the delete now and never show the stale server copy.
+        let deleted = false;
+        try {
+          const res = (await callRaw("deleteTemplate", { id: row.id })) as { ok?: unknown };
+          deleted = res?.ok === true;
+        } catch { /* keep tombstone, retry next sync */ }
+        if (deleted) tombstones = tombstones.filter((t) => t !== tomb);
+        local.forEach((t, i) => {
+          if (templateIdentity(t) === templateIdentity(row)) consumed.add(i);
+        });
+        continue;
+      }
+      let matchIdx = local.findIndex(
+        (t, i) => !consumed.has(i) && t.id > 0 && t.id === row.id,
+      );
+      if (matchIdx < 0)
+        matchIdx = local.findIndex(
+          (t, i) => !consumed.has(i) && templateIdentity(t) === templateIdentity(row),
+        );
+      if (matchIdx < 0)
+        matchIdx = local.findIndex(
+          (t, i) =>
+            !consumed.has(i) &&
+            t.kind === row.kind &&
+            t.settings === row.settings &&
+            t.serverName === row.name,
+        );
+      if (matchIdx >= 0 && local[matchIdx]) {
+        consumed.add(matchIdx);
+        const mine = local[matchIdx] as LocalTemplate;
+        const entry: LocalTemplate = { ...row, name: mine.name, serverName: row.name };
+        if (mine.name !== row.name) {
+          // Rename made while the server was down/wiped copy: heal.
+          try {
+            const res = (await callRaw("renameTemplate", {
+              id: row.id,
+              name: mine.name,
+            })) as { ok?: unknown };
+            if (res?.ok === true) entry.serverName = mine.name;
+          } catch { /* local name still wins in the list */ }
+        }
+        merged.push(entry);
+      } else {
+        merged.push({ ...row, serverName: row.name });
+      }
+    }
+    // Mirror entries the server does not have: server wipe, or
+    // saved while it slept. Re-upload so the server copy is back;
+    // on failure they stay local-only and still list/apply.
+    for (let i = 0; i < local.length; i++) {
+      if (consumed.has(i)) continue;
+      const entry: LocalTemplate = { ...(local[i] as LocalTemplate) };
+      if (
+        tombstones.some((t) => templateIdentity(t) === templateIdentity(entry))
+      )
+        continue;
+      const key = templateIdentity(entry);
+      if (!templateUploadFailed.has(key)) {
+        try {
+          const res = (await callRaw("saveTemplate", {
+            name: entry.name,
+            kind: entry.kind,
+            ...(entry.layout ? { layout: entry.layout } : {}),
+            settings: entry.settings,
+          })) as { ok?: unknown; id?: unknown };
+          if (res?.ok === true && typeof res.id === "number") {
+            entry.id = res.id;
+            entry.serverName = entry.name;
+          } else {
+            templateUploadFailed.add(key);
+          }
+        } catch {
+          templateUploadFailed.add(key);
+        }
+      }
+      merged.push(entry);
+    }
+    // Tombstones the server list no longer contains are confirmed
+    // gone; only keep ones still waiting on a server delete.
+    tombstones = tombstones.filter((t) =>
+      server.some(
+        (row) =>
+          (t.id > 0 && t.id === row.id) ||
+          templateIdentity(t) === templateIdentity(row),
+      ),
+    );
+    writeTemplateTombstones(tombstones);
+    writeLocalTemplates(merged);
+    return merged;
+  };
+  const result = templateSyncChain.then(run, run);
+  templateSyncChain = result.catch(() => undefined);
+  return result;
+}
+
+function templateLocalFirstSave(args: Record<string, unknown>): {
+  entry: LocalTemplate;
+  localSaved: boolean;
+  existingSynced: boolean;
+} | null {
+  const kind = args.kind === "caption" ? "caption" : "layout";
+  const name =
+    String(args.name ?? "").trim().slice(0, 60) ||
+    (kind === "layout" ? "My layout" : "My captions");
+  args.name = name;
+  const settings = String(args.settings ?? "");
+  const local = readLocalTemplates();
+  const existing = local.find(
+    (t) => templateIdentity(t) === templateIdentity({ kind, name, settings }),
+  );
+  if (existing)
+    return { entry: existing, localSaved: true, existingSynced: existing.id > 0 };
+  const entry: LocalTemplate = {
+    id: -Date.now(),
+    name,
+    kind,
+    layout: typeof args.layout === "string" ? args.layout : null,
+    settings,
+    createdAt: new Date().toISOString(),
+  };
+  // Re-saving a template the user deleted earlier cancels its
+  // tombstone, or the next sync would delete the fresh copy.
+  writeTemplateTombstones(
+    readTemplateTombstones().filter(
+      (t) => templateIdentity(t) !== templateIdentity(entry),
+    ),
+  );
+  const localSaved = writeLocalTemplates([entry, ...local]);
+  return { entry, localSaved, existingSynced: false };
+}
+
+function templateLocalRename(id: number, name: string): boolean {
+  const local = readLocalTemplates();
+  const entry = local.find((t) => t.id === id);
+  if (!entry) return false;
+  entry.name = name;
+  writeLocalTemplates(local);
+  return true;
+}
+
+function templateLocalDelete(id: number): boolean {
+  const local = readLocalTemplates();
+  const entry = local.find((t) => t.id === id);
+  if (entry) writeLocalTemplates(local.filter((t) => t.id !== id));
+  const tombstones = readTemplateTombstones();
+  tombstones.push({
+    id,
+    kind: entry?.kind ?? "",
+    name: entry?.name ?? "",
+    settings: entry?.settings ?? "",
+    at: Date.now(),
+  });
+  writeTemplateTombstones(tombstones);
+  return !!entry;
+}
+
+function markTemplateSynced(tempId: number, serverId: number, name: string): void {
+  const local = readLocalTemplates();
+  const entry = local.find((t) => t.id === tempId);
+  if (!entry) return;
+  entry.id = serverId;
+  entry.serverName = name;
+  writeLocalTemplates(local);
+}
+
+// Heal the server copy in the background when the app opens (or
+// comes back online), even if the user never opens Saved layouts:
+// a wiped server gets the mirror re-uploaded on its own. Only
+// runs when this phone actually has templates/tombstones.
+function backgroundTemplateSync(): void {
+  try {
+    if (readLocalTemplates().length === 0 && readTemplateTombstones().length === 0)
+      return;
+    const raw = rawApi as unknown as Record<string, AnyAction>;
+    const callRaw = (name: string, a: Record<string, unknown>) =>
+      (raw[name] as AnyAction)({ deviceId: getDeviceId(), ...a });
+    void callRaw("listTemplates", {})
+      .then((res) =>
+        syncTemplatesWithServer(
+          callRaw,
+          (res as { templates?: unknown })?.templates,
+        ),
+      )
+      .catch(() => undefined);
+  } catch { /* next listTemplates heals instead */ }
+}
+try {
+  setTimeout(backgroundTemplateSync, 3000);
+  if (typeof window !== "undefined")
+    window.addEventListener("online", backgroundTemplateSync);
+} catch { /* best effort */ }
 
 // Last-good library snapshot: a server restart / wake must never
 // turn My clips into an error screen or an empty Welcome page.
@@ -1820,6 +2612,27 @@ export const api = new Proxy(rawApi, {
     };
     return async (args: Record<string, unknown> = {}) => {
       rememberUrl(args);
+      // Saved templates: mirror first, server second (see the
+      // templates mirror above). Local-only entries (negative id)
+      // never hit the server rename/delete actions, which require
+      // a positive server id; the next list sync heals the server.
+      let templateSave: ReturnType<typeof templateLocalFirstSave> = null;
+      let templateLocalHandled = false;
+      if (action === "saveTemplate") {
+        templateSave = templateLocalFirstSave(args);
+        if (templateSave?.existingSynced)
+          return { ok: true, id: templateSave.entry.id };
+      } else if (action === "renameTemplate") {
+        const name = String(args.name ?? "").trim().slice(0, 60);
+        args.name = name;
+        templateLocalHandled = templateLocalRename(Number(args.id), name);
+        if (Number(args.id) <= 0)
+          return { ok: true, localOnly: true };
+      } else if (action === "deleteTemplate") {
+        templateLocalHandled = templateLocalDelete(Number(args.id));
+        if (Number(args.id) <= 0)
+          return { ok: true, localOnly: true };
+      }
       try {
         if (nativeBridge()) {
           if (action === "getPreviewSegment") {
@@ -1950,6 +2763,14 @@ export const api = new Proxy(rawApi, {
         // response could double-create). Library reads fall back
         // to the last-good snapshot instead of an error screen.
         if (action === "createJob") throw err;
+        // saveTemplate is non-idempotent too (a lost response
+        // would double-save on retry); the mirror already holds
+        // it and the next list sync re-uploads/adopts it.
+        if (action === "saveTemplate") {
+          if (templateSave?.localSaved)
+            result = { ok: true, id: templateSave.entry.id, localOnly: true };
+          else throw err;
+        } else {
         let lastErr: unknown = err;
         let recovered = false;
         for (let attempt = 0; attempt < 3 && !recovered; attempt++) {
@@ -1970,11 +2791,46 @@ export const api = new Proxy(rawApi, {
               reportDebug({ event: "library-snapshot-served", action });
               result = snap;
             } else throw lastErr;
+          } else if (action === "listTemplates") {
+            // Server still waking/unreachable: serve the phone
+            // mirror so saved layouts list and apply right away.
+            const local = readLocalTemplates();
+            if (local.length > 0) result = { templates: local };
+            else throw lastErr;
+          } else if (
+            (action === "renameTemplate" || action === "deleteTemplate") &&
+            templateLocalHandled
+          ) {
+            // Already applied to the mirror; heals on next sync.
+            result = { ok: true, localOnly: true };
           } else throw lastErr;
+        }
         }
       }
       if (action === "listClips" || action === "listJobs")
         saveSnapshot(action, result);
+      if (action === "listTemplates") {
+        // Merge mirror + server and re-upload anything the server
+        // lost (wipe) or never got (saved while it slept).
+        try {
+          const rows = (result as { templates?: unknown })?.templates;
+          result = { templates: await syncTemplatesWithServer(callRaw, rows) };
+        } catch { /* server rows still returned as-is */ }
+      } else if (action === "saveTemplate" && templateSave) {
+        const res = result as { ok?: unknown; id?: unknown } | null;
+        if (res?.ok === true && typeof res.id === "number")
+          markTemplateSynced(templateSave.entry.id, res.id, templateSave.entry.name);
+        else if (templateSave.localSaved)
+          result = { ok: true, id: templateSave.entry.id, localOnly: true };
+      } else if (
+        (action === "renameTemplate" || action === "deleteTemplate") &&
+        templateLocalHandled &&
+        (result as { ok?: unknown } | null)?.ok === false
+      ) {
+        // Server row already gone (wipe) or not owned: the mirror
+        // change stands and the next sync re-uploads/finishes it.
+        result = { ok: true, localOnly: true };
+      }
       // Mute-clip guard: the render refused a video-only phone
       // segment ("sound track has not arrived..."). Force ONE fresh
       // phone extraction for that clip's range so the next step
