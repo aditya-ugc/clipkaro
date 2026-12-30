@@ -426,7 +426,8 @@ async function ensureJobSegments(
       a.id === clipId ? -1 : b.id === clipId ? 1 : a.id - b.id,
     );
     const focus = clips[0];
-    if (!focus) return;
+    reportDebug({ event: "job-ranges-known", jobId, clipId: clipId ?? null, ranges: clips.map((c) => ({ clipId: c.id, start: c.startSec, end: c.endSec, status: c.status })) });
+    if (!focus) { reportDebug({ event: "job-ensure-skip", jobId, reason: "no-ranged-youtube-clips" }); return; }
     for (const clip of clips.slice(1)) {
       void extractOnPhone(
         clip.sourceUrl,
@@ -444,6 +445,54 @@ async function ensureJobSegments(
   } catch {
     // Glue must never break the step machine.
   }
+}
+
+
+// Decisive auto-job glue: ranges are only known after analyze, and the
+// App lane can die (timeout/navigation) before its next processStep.
+// So extraction is ALSO driven from here: watch a fresh job until its
+// ranges appear, and scan every listClips (My clips polls it) for
+// pending YouTube clips with ranges. extractOnPhone dedupes + checks
+// the server first, so repeat scans are cheap.
+const watchedJobs = new Set<number>();
+function watchJobRanges(
+  callRaw: (action: string, args: Record<string, unknown>) => Promise<unknown>,
+  jobId: unknown,
+): void {
+  if (!nativeBridge() || typeof jobId !== "number" || watchedJobs.has(jobId)) return;
+  watchedJobs.add(jobId);
+  reportDebug({ event: "job-watch-start", jobId });
+  void (async () => {
+    try {
+      for (let i = 0; i < 100; i++) {
+        const data = (await callRaw("listClips", { jobId }).catch(() => null)) as { clips?: ClipRowLike[] } | null;
+        const clips = (data?.clips ?? []).filter((c) => c.platform === "youtube" && c.status !== "ready" && c.startSec !== null && c.endSec !== null && c.endSec > c.startSec);
+        if (clips.length > 0) {
+          reportDebug({ event: "job-ranges-known", jobId, via: "watch", ranges: clips.map((c) => ({ clipId: c.id, start: c.startSec, end: c.endSec, status: c.status })) });
+          for (const clip of clips) {
+            const ok = await extractOnPhone(clip.sourceUrl, clip.startSec!, clip.endSec!, heightForQuality(clip.quality));
+            reportDebug({ event: "job-extract-result", jobId, clipId: clip.id, start: clip.startSec, end: clip.endSec, height: heightForQuality(clip.quality), ok });
+          }
+          return;
+        }
+        const all = data?.clips ?? [];
+        if (all.length > 0 && all.every((c) => c.status === "ready")) return;
+        await new Promise((r) => setTimeout(r, 3000));
+      }
+      reportDebug({ event: "job-watch-timeout", jobId });
+    } finally { watchedJobs.delete(jobId); }
+  })();
+}
+function scanPendingClips(result: unknown): void {
+  try {
+    if (!nativeBridge()) return;
+    const clips = ((result as { clips?: ClipRowLike[] } | null)?.clips ?? []).filter(
+      (c) => c.platform === "youtube" && (c.status === "processing" || c.status === "queued") && c.startSec !== null && c.endSec !== null && c.endSec > c.startSec && youtubeId(c.sourceUrl),
+    );
+    for (const clip of clips.slice(0, 3)) {
+      void extractOnPhone(clip.sourceUrl, clip.startSec!, clip.endSec!, heightForQuality(clip.quality)).catch(() => undefined);
+    }
+  } catch { /* glue only */ }
 }
 
 // Report bridge presence once on load so a phone test is visible
@@ -968,7 +1017,18 @@ export const api = new Proxy(rawApi, {
       }
       // A clip just became Ready (or the library just loaded):
       // copy every Ready clip to the phone gallery, once each.
-      if (action === "listClips") autoSaveReadyClips(result);
+      if (action === "listClips") { autoSaveReadyClips(result); scanPendingClips(result); }
+      if (action === "createJob" || action === "retryJob") {
+        const res = result as { ok?: unknown; jobId?: unknown } | null;
+        reportDebug({ event: action === "createJob" ? "createJob-auto-glue" : "retryJob-glue", mode: args.mode ?? null, jobId: res?.jobId ?? args.jobId ?? null, ok: res?.ok ?? null, bridge: !!nativeBridge() });
+        watchJobRanges(callRaw, action === "createJob" ? res?.jobId : args.jobId);
+      }
+      if (action === "processStep") {
+        // Analyze may have just assigned auto ranges in this very step:
+        // extract now instead of waiting for a next step that may
+        // never come if the lane dies.
+        void ensureJobSegments(callRaw, args.jobId, args.clipId);
+      }
       // A clip can become Ready through join/export without a
       // following listClips poll (polling stops once nothing is
       // processing): scan then too, so its save is not missed.
