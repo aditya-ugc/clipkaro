@@ -8,7 +8,8 @@
 // the fragmented-MP4 segments (parsed from the sidx box) in parallel 1MB
 // chunks take ~5s for the same 60s. Rendering 60s split 720x1280 ultrafast
 // is ~9s. So: ranged segment download + whole-clip render in ONE call
-// (parts only for very long clips / forward-recorded live), Fast quality
+// (parts only for clips over 60s, or as fallback if the whole render
+// fails; join is concat-demuxer stream copy, never a re-encode), Fast quality
 // caps the source at 720p and renders 720x1280, HD caps at 1080p and
 // renders 1080x1920. (540p source made split-layout facecams blurry:
 // the cam inset is only ~1/4 of the frame width, so it needs the pixels.)
@@ -639,7 +640,7 @@ async function probeDuration(path: string): Promise<number> {
       "-of", "csv=p=0",
       path,
     ],
-    { timeoutMs: 30000 },
+    { timeoutMs: 10000 },
   );
   const dur = Number(res.stdout.trim());
   return Number.isFinite(dur) ? dur : 0;
@@ -676,15 +677,41 @@ async function probeAudio(
 }
 
 // Mean audio level of a rendered file, so a Ready clip can prove its
-// audio track is really there (and a dub is not silent).
-async function audioMeanDb(path: string): Promise<number | null> {
-  const res = await run(
-    "ffmpeg",
-    ["-hide_banner", "-i", path, "-vn", "-af", "volumedetect", "-f", "null", "-"],
-    { timeoutMs: 60000 },
-  );
-  const m = res.stderr.match(/mean_volume:\s*(-?[\d.]+) dB/);
-  return m ? Number(m[1]) : null;
+// audio track is really there (and a dub is not silent). Sampled, not
+// a full decode: on Render free (0.1 CPU) volumedetect over a whole
+// 60s clip costs real seconds for a yes/no mute check. One 6s window
+// starting a quarter in is enough for real audio; only if that window
+// is silent do we probe two more windows (3/4 in, then the start), so
+// a quiet intro / dub gap can never false-fail a clip that has sound,
+// while a truly mute render still returns null after 3 short windows
+// instead of a full decode. "Silent" = mean <= -85dB: AAC-encoded
+// digital silence measures -91dB (not -inf — verified 2026-12-30, so
+// the old null-only check let encoded silence through), while even a
+// 1%-volume original measures ~-55dB.
+async function audioMeanDb(
+  path: string,
+  durationSec?: number,
+): Promise<number | null> {
+  const dur = durationSec && durationSec > 0 ? durationSec : 0;
+  const win = dur > 0 ? Math.min(6, dur) : 6;
+  const starts =
+    dur > win
+      ? [dur * 0.25, Math.max(0, dur * 0.75 - win / 2), 0]
+      : [0];
+  for (const start of starts) {
+    const res = await run(
+      "ffmpeg",
+      [
+        "-hide_banner", "-loglevel", "info",
+        "-ss", start.toFixed(2), "-t", win.toFixed(2),
+        "-i", path, "-vn", "-af", "volumedetect", "-f", "null", "-",
+      ],
+      { timeoutMs: 30000 },
+    );
+    const m = res.stderr.match(/mean_volume:\s*(-?[\d.]+) dB/);
+    if (m && Number(m[1]) > -85) return Number(m[1]);
+  }
+  return null;
 }
 
 function friendlyDownloadError(stderr: string): string {
@@ -1023,6 +1050,55 @@ export interface PhoneSegment {
   segEndSec: number;
 }
 
+// Parsed sidecar cache, validated by the directory mtime: uploads land via tmp+rename (which bumps the dir mtime), so
+// a stale index is never served after a new segment arrives, while
+// repeat have-checks (render parts, analyze, preview, driver waits)
+// stop re-reading/parsing every sidecar on disk each call
+// (measured ~2ms/call with 200 sidecars, now a dir stat + scan).
+interface PhoneSegMeta {
+  videoId?: string;
+  segStartSec?: number;
+  segEndSec?: number;
+  audioSegStartSec?: number;
+  height?: number;
+  muxed?: boolean;
+  videoFile?: string;
+  audioFile?: string | null;
+  createdAt?: number;
+  deviceId?: string;
+}
+let phoneSegCache: { dir: string; mtimeMs: number; metas: PhoneSegMeta[] } | null = null;
+function phoneSegMetas(cacheDir: string): PhoneSegMeta[] {
+  const dir = join(cacheDir, "phone-segments");
+  let mtimeMs = 0;
+  try {
+    mtimeMs = statSync(dir).mtimeMs;
+  } catch {
+    return [];
+  }
+  // Dir mtime alone validates: segment files land via rename and
+  // the sidecar is written synchronously in the same handler, so
+  // no reader can observe a renamed file with a stale sidecar.
+  if (phoneSegCache && phoneSegCache.dir === dir && phoneSegCache.mtimeMs === mtimeMs)
+    return phoneSegCache.metas;
+  let names: string[] = [];
+  try {
+    names = readdirSync(dir).filter((n) => n.endsWith(".json"));
+  } catch {
+    return [];
+  }
+  const metas: PhoneSegMeta[] = [];
+  for (const name of names) {
+    try {
+      metas.push(JSON.parse(readFileSync(join(dir, name), "utf8")) as PhoneSegMeta);
+    } catch {
+      // skip unreadable sidecar
+    }
+  }
+  phoneSegCache = { dir, mtimeMs, metas };
+  return metas;
+}
+
 export function findPhoneSegment(
   cacheDir: string,
   videoId: string | null,
@@ -1034,83 +1110,71 @@ export function findPhoneSegment(
 ): PhoneSegment | null {
   if (!videoId) return null;
   const dir = join(cacheDir, "phone-segments");
-  let names: string[];
-  try {
-    names = readdirSync(dir).filter((n) => n.endsWith(".json"));
-  } catch {
-    return null;
-  }
-  let best: (PhoneSegment & { createdAt: number }) | null = null;
-  for (const name of names) {
-    try {
-      const meta = JSON.parse(readFileSync(join(dir, name), "utf8")) as {
-        videoId?: string;
-        segStartSec?: number;
-        segEndSec?: number;
-        audioSegStartSec?: number;
-        height?: number;
-        muxed?: boolean;
-        videoFile?: string;
-        audioFile?: string | null;
-        createdAt?: number;
-        deviceId?: string;
-      };
-      if (meta.videoId !== videoId) continue;
-      if (deviceId && meta.deviceId && meta.deviceId !== deviceId) continue;
+  // Filter + rank from the cached sidecars first; only stat files
+  // for candidates in rank order until one actually validates.
+  // Sound beats sharpness: a video-only 1080p segment must never
+  // shadow a 720p segment that actually has its audio track
+  // (that shadowing was a mute-clip path). Height decides only
+  // among segments that both carry sound (or both lack it).
+  const cands = phoneSegMetas(cacheDir)
+    .filter((meta) => {
+      if (meta.videoId !== videoId) return false;
+      if (deviceId && meta.deviceId && meta.deviceId !== deviceId) return false;
       const segStart = Number(meta.segStartSec);
       const segEnd = Number(meta.segEndSec);
-      if (!Number.isFinite(segStart) || !Number.isFinite(segEnd)) continue;
+      if (!Number.isFinite(segStart) || !Number.isFinite(segEnd)) return false;
       // Must cover the whole requested window (small tolerance: the
       // last DASH segment may end a hair before endSec).
-      if (segStart > startSec + 0.6 || segEnd < endSec - 0.6) continue;
-      if (!meta.videoFile || meta.videoFile.includes("/") || meta.videoFile.includes(".."))
-        continue;
-      const videoPath = join(dir, meta.videoFile);
+      if (segStart > startSec + 0.6 || segEnd < endSec - 0.6) return false;
+      return !!meta.videoFile && !meta.videoFile.includes("/") && !meta.videoFile.includes("..");
+    })
+    .sort((a, b) => {
+      const sound = (m: PhoneSegMeta) => (m.audioFile || m.muxed ? 1 : 0);
+      return (
+        sound(b) - sound(a) ||
+        (Number(b.height) || 0) - (Number(a.height) || 0) ||
+        (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0)
+      );
+    });
+  for (const meta of cands) {
+    const segStart = Number(meta.segStartSec);
+    const segEnd = Number(meta.segEndSec);
+    const videoPath = join(dir, meta.videoFile!);
+    try {
       if (!existsSync(videoPath) || statSync(videoPath).size < 10000) continue;
-      let audioPath: string | null = null;
-      if (
-        meta.audioFile &&
-        !meta.audioFile.includes("/") &&
-        !meta.audioFile.includes("..")
-      ) {
-        const p = join(dir, meta.audioFile);
-        if (existsSync(p) && statSync(p).size > 1000) audioPath = p;
-      }
-      const cand = {
-        videoPath,
-        audioPath,
-        muxed: meta.muxed === true,
-        offsetSec: Math.max(0, startSec - segStart),
-        audioOffsetSec: Math.max(
-          0,
-          startSec - (Number.isFinite(Number(meta.audioSegStartSec))
-            ? Number(meta.audioSegStartSec)
-            : segStart),
-        ),
-        height: Number(meta.height) || 0,
-        segStartSec: segStart,
-        segEndSec: segEnd,
-        createdAt: Number(meta.createdAt) || 0,
-      };
-      // Sound beats sharpness: a video-only 1080p segment must never
-      // shadow a 720p segment that actually has its audio track
-      // (that shadowing was a mute-clip path). Height decides only
-      // among segments that both carry sound (or both lack it).
-      const candSound = cand.audioPath || cand.muxed ? 1 : 0;
-      const bestSound = best && (best.audioPath || best.muxed) ? 1 : 0;
-      if (
-        !best ||
-        candSound > bestSound ||
-        (candSound === bestSound &&
-          (cand.height > best.height ||
-            (cand.height === best.height && cand.createdAt > best.createdAt)))
-      )
-        best = cand;
     } catch {
-      // skip unreadable sidecar
+      continue;
     }
+    let audioPath: string | null = null;
+    if (
+      meta.audioFile &&
+      !meta.audioFile.includes("/") &&
+      !meta.audioFile.includes("..")
+    ) {
+      const ap = join(dir, meta.audioFile);
+      try {
+        if (existsSync(ap) && statSync(ap).size > 1000) audioPath = ap;
+      } catch {
+        // treat as video-only
+      }
+    }
+    return {
+      videoPath,
+      audioPath,
+      muxed: meta.muxed === true,
+      offsetSec: Math.max(0, startSec - segStart),
+      audioOffsetSec: Math.max(
+        0,
+        startSec - (Number.isFinite(Number(meta.audioSegStartSec))
+          ? Number(meta.audioSegStartSec)
+          : segStart),
+      ),
+      height: Number(meta.height) || 0,
+      segStartSec: segStart,
+      segEndSec: segEnd,
+    };
   }
-  return best;
+  return null;
 }
 
 // Any phone segment for this video (any range): the phone is clearly
@@ -1123,30 +1187,14 @@ export function hasPhoneSegmentAny(
 ): boolean {
   if (!videoId) return false;
   const dir = join(cacheDir, "phone-segments");
-  try {
-    for (const name of readdirSync(dir).filter((n) => n.endsWith(".json"))) {
-      try {
-        const meta = JSON.parse(readFileSync(join(dir, name), "utf8")) as {
-          videoId?: string;
-          videoFile?: string;
-          deviceId?: string;
-        };
-        if (
-          meta.videoId === videoId &&
-          (!deviceId || !meta.deviceId || meta.deviceId === deviceId) &&
-          meta.videoFile &&
-          !meta.videoFile.includes("/") &&
-          existsSync(join(dir, meta.videoFile))
-        )
-          return true;
-      } catch {
-        // skip
-      }
-    }
-  } catch {
-    return false;
-  }
-  return false;
+  return phoneSegMetas(cacheDir).some(
+    (meta) =>
+      meta.videoId === videoId &&
+      (!deviceId || !meta.deviceId || meta.deviceId === deviceId) &&
+      !!meta.videoFile &&
+      !meta.videoFile.includes("/") &&
+      existsSync(join(dir, meta.videoFile)),
+  );
 }
 
 // ---------- phone-uploaded captions ----------
@@ -1157,6 +1205,11 @@ export function hasPhoneSegmentAny(
 // json3 {events:[{tStartMs,dDurationMs,segs:[{utf8}]}]}. Wrapper
 // shapes ({cues:[...]}, {json3:{events}}, lang-suffixed file names)
 // are also accepted so a convention drift cannot silently lose cues.
+const phoneCaptionsCache = new Map<
+  string,
+  { dirMtimeMs: number; result: { cues: Cue[]; lang: string | null } }
+>();
+
 export function readPhoneCaptions(
   cacheDir: string,
   videoId: string | null,
@@ -1166,6 +1219,30 @@ export function readPhoneCaptions(
   deviceId?: string | null,
 ): { cues: Cue[]; lang: string | null } {
   if (!videoId) return { cues: [], lang: null };
+  const dir = join(cacheDir, "phone-captions");
+  // Parsed-cue cache: caption files run to MBs and analyze/render/
+  // dub all re-read them per step. Uploads land via atomic rename
+  // (dir mtime bumps), so validation is one stat.
+  let dirMtimeMs = -1;
+  try {
+    dirMtimeMs = statSync(dir).mtimeMs;
+  } catch {
+    return { cues: [], lang: null };
+  }
+  const cacheKey = `${dir}|${videoId}|${deviceId ?? ""}`;
+  const hit = phoneCaptionsCache.get(cacheKey);
+  if (hit && hit.dirMtimeMs === dirMtimeMs) return hit.result;
+  const result = readPhoneCaptionsUncached(cacheDir, videoId, deviceId);
+  if (phoneCaptionsCache.size > 64) phoneCaptionsCache.clear();
+  phoneCaptionsCache.set(cacheKey, { dirMtimeMs, result });
+  return result;
+}
+
+function readPhoneCaptionsUncached(
+  cacheDir: string,
+  videoId: string,
+  deviceId?: string | null,
+): { cues: Cue[]; lang: string | null } {
   const dir = join(cacheDir, "phone-captions");
   let names: string[] = [];
   try {
@@ -2102,7 +2179,10 @@ function cropScale(
   const cy = clamp(region.y, 0, 1) * srcH;
   const x = Math.round(clamp(cx - cropW / 2, 0, Math.max(0, srcW - cropW)));
   const y = Math.round(clamp(cy - cropH / 2, 0, Math.max(0, srcH - cropH)));
-  return `crop=${cropW}:${cropH}:${x}:${y},scale=${targetW}:${targetH}:flags=lanczos,unsharp=5:5:0.6:5:5:0.0,setsar=1`;
+  // Bilinear, no unsharp: lanczos+unsharp per region per frame was a
+  // measurable slice of render CPU on 0.1-CPU hosting and its edge
+  // gain is invisible after ultrafast CRF23 at 720x1280.
+  return `crop=${cropW}:${cropH}:${x}:${y},scale=${targetW}:${targetH}:flags=bilinear,setsar=1`;
 }
 
 // Crop exactly the user's GAME/CAM box (fractions of the source frame),
@@ -2147,7 +2227,7 @@ function cropBox(
   else y = (boxTop + boxBottom) / 2 - cropH / 2;
   x = Math.round(clamp(x, 0, Math.max(0, srcW - cropW)));
   y = Math.round(clamp(y, 0, Math.max(0, srcH - cropH)));
-  return `crop=${cropW}:${cropH}:${x}:${y},scale=${targetW}:${targetH}:flags=lanczos,unsharp=5:5:0.6:5:5:0.0,setsar=1`;
+  return `crop=${cropW}:${cropH}:${x}:${y},scale=${targetW}:${targetH}:flags=bilinear,setsar=1`;
 }
 
 function fitWidth(srcW: number, srcH: number, targetW: number): number {
@@ -2167,7 +2247,20 @@ function buildLayoutFilter(
   const botH = H - topH;
   const stack = (top: string, bot: string) =>
     `[0:v]fps=30,split=2[a][b];[a]${top}[top];[b]${bot}[bot];[top][bot]vstack=inputs=2`;
-  const blurBg = `split=2[bg][fg];[bg]scale=${W}:${H}:force_original_aspect_ratio=increase,crop=${W}:${H},boxblur=24:2,setsar=1[bgb]`;
+  // Solid-colour background WITHOUT scaling the full frame first (the
+  // old scale=W:H + drawbox-fill painted over a full-size scale every
+  // frame): shrink to 2x2, paint it, pad out to size. Same pixels.
+  const solid = (w: number, h: number, color: string) =>
+    `scale=2:2:flags=bilinear,drawbox=x=0:y=0:w=2:h=2:color=${color}:t=fill,pad=${w}:${h}:0:0:color=${color},setsar=1`;
+  // Fit-width foreground, bilinear, no unsharp (see cropScale).
+  const fitFg = (fh: number) =>
+    `scale=${W}:${fh}:flags=bilinear,setsar=1`;
+  // Blurred background at 1/4 size, then one cheap bilinear upscale:
+  // the old chain cover-scaled a 720p source to ~2276x1280 and
+  // boxblurred at full res. Blurred pixels look identical this way.
+  const bw4 = even(W / 4);
+  const bh4 = even(H / 4);
+  const blurBg = `split=2[bg][fg];[bg]scale=${bw4}:${bh4}:force_original_aspect_ratio=increase:flags=bilinear,crop=${bw4}:${bh4},boxblur=6:2,scale=${W}:${H}:flags=bilinear,setsar=1[bgb]`;
 
   const gameTop = cropBox(srcW, srcH, W, topH, s.gameBox);
   const gameBot = cropBox(srcW, srcH, W, botH, s.gameBox);
@@ -2254,18 +2347,18 @@ function buildLayoutFilter(
     case "whole": {
       const fh = fitWidth(srcW, srcH, W);
       const barY = Math.round((H - fh) / 2);
-      return `[0:v]fps=30,split=2[bg][fg];[bg]scale=${W}:${H},drawbox=x=0:y=0:w=${W}:h=${H}:color=0x071426:t=fill,setsar=1[bgb];[fg]scale=${W}:${fh}:flags=lanczos,unsharp=5:5:0.5:5:5:0.0,setsar=1[fgs];[bgb][fgs]overlay=0:${barY}`;
+      return `[0:v]fps=30,split=2[bg][fg];[bg]${solid(W, H, "0x071426")}[bgb];[fg]${fitFg(fh)}[fgs];[bgb][fgs]overlay=0:${barY}`;
     }
     case "cam_game": {
       const fh = fitWidth(srcW, srcH, W);
       const camH = even(H * 0.34);
       const y = camH + Math.round((H - camH - fh) / 2);
-      return `[0:v]fps=30,split=3[bg][fg][cm];[bg]scale=${W}:${H},drawbox=x=0:y=0:w=${W}:h=${H}:color=0x071426:t=fill,setsar=1[bgb];[fg]scale=${W}:${fh}:flags=lanczos,unsharp=5:5:0.5:5:5:0.0,setsar=1[fgs];[cm]${cropBox(srcW, srcH, W, camH, s.camBox)}[cams];[bgb][fgs]overlay=0:${y}[mid];[mid][cams]overlay=0:0`;
+      return `[0:v]fps=30,split=3[bg][fg][cm];[bg]${solid(W, H, "0x071426")}[bgb];[fg]${fitFg(fh)}[fgs];[cm]${cropBox(srcW, srcH, W, camH, s.camBox)}[cams];[bgb][fgs]overlay=0:${y}[mid];[mid][cams]overlay=0:0`;
     }
     case "blur_cam": {
       const fh = fitWidth(srcW, srcH, W);
       const camH = even(H * 0.3);
-      return `[0:v]fps=30,split=3[bg][fg][cm];[bg]scale=${W}:${H}:force_original_aspect_ratio=increase,crop=${W}:${H},boxblur=24:2,setsar=1[bgb];[fg]scale=${W}:${fh}:flags=lanczos,unsharp=5:5:0.5:5:5:0.0,setsar=1[fgs];[cm]${cropBox(srcW, srcH, W, camH, s.camBox)}[cams];[bgb][cams]overlay=0:${Math.round(H * 0.06)}[mid];[mid][fgs]overlay=0:${Math.round(H * 0.42)}`;
+      return `[0:v]fps=30,split=3[bg][fg][cm];[bg]scale=${bw4}:${bh4}:force_original_aspect_ratio=increase:flags=bilinear,crop=${bw4}:${bh4},boxblur=6:2,scale=${W}:${H}:flags=bilinear,setsar=1[bgb];[fg]${fitFg(fh)}[fgs];[cm]${cropBox(srcW, srcH, W, camH, s.camBox)}[cams];[bgb][cams]overlay=0:${Math.round(H * 0.06)}[mid];[mid][fgs]overlay=0:${Math.round(H * 0.42)}`;
     }
     case "polaroid": {
       const cardW = even(W * 0.86);
@@ -2274,13 +2367,13 @@ function buildLayoutFilter(
       const x = Math.round((W - cardW) / 2);
       const y = Math.round(H * 0.1);
       const pad = Math.round(W * 0.035);
-      return `[0:v]fps=30,split=3[bg][fg][cm];[bg]scale=${W}:${H},drawbox=x=0:y=0:w=${W}:h=${H}:color=0x0A1C33:t=fill,drawbox=x=${x}:y=${y}:w=${cardW}:h=${cardH}:color=0xFFFFFF:t=fill,setsar=1[bgb];[fg]${cropBox(srcW, srcH, cardW - pad * 2, imgH, s.gameBox)}[fgs];[cm]${cropBox(srcW, srcH, even(W * 0.3), even(W * 0.22), s.camBox)},drawbox=x=0:y=0:w=iw:h=ih:color=0x60A5FA:t=5[cams];[bgb][fgs]overlay=${x + pad}:${y + pad}[mid];[mid][cams]overlay=W-w-${Math.round(W * 0.06)}:H-h-${Math.round(H * 0.16)}`;
+      return `[0:v]fps=30,split=3[bg][fg][cm];[bg]${solid(W, H, "0x0A1C33")},drawbox=x=${x}:y=${y}:w=${cardW}:h=${cardH}:color=0xFFFFFF:t=fill[bgb];[fg]${cropBox(srcW, srcH, cardW - pad * 2, imgH, s.gameBox)}[fgs];[cm]${cropBox(srcW, srcH, even(W * 0.3), even(W * 0.22), s.camBox)},drawbox=x=0:y=0:w=iw:h=ih:color=0x60A5FA:t=5[cams];[bgb][fgs]overlay=${x + pad}:${y + pad}[mid];[mid][cams]overlay=W-w-${Math.round(W * 0.06)}:H-h-${Math.round(H * 0.16)}`;
     }
     case "square": {
       const t = Math.min(W, even(H * split));
       const hasBar = (s.textBar ?? "").trim().length > 0;
       const divider = hasBar ? even(H * 0.07) : 8;
-      return `[0:v]fps=30,split=3[a][b][bg];[a]${cropBox(srcW, srcH, W, t, s.gameBox)}[top];[b]${cropBox(srcW, srcH, W, H - t - divider, s.camBox)}[bot];[bg]scale=${W}:${divider},drawbox=x=0:y=0:w=${W}:h=${divider}:color=${hasBar ? "0x071426" : "0xFFFFFF"}:t=fill,setsar=1[div];[top][div][bot]vstack=inputs=3`;
+      return `[0:v]fps=30,split=3[a][b][bg];[a]${cropBox(srcW, srcH, W, t, s.gameBox)}[top];[b]${cropBox(srcW, srcH, W, H - t - divider, s.camBox)}[bot];[bg]${solid(W, divider, hasBar ? "0x071426" : "0xFFFFFF")}[div];[top][div][bot]vstack=inputs=3`;
     }
     case "podcast_split": {
       const left = { ...s.main, x: s.main.x === 0.5 ? 0.25 : s.main.x };
@@ -2291,26 +2384,26 @@ function buildLayoutFilter(
     }
     case "blur": {
       const fh = fitWidth(srcW, srcH, W);
-      return `[0:v]fps=30,${blurBg};[fg]scale=${W}:${fh}:flags=lanczos,unsharp=5:5:0.5:5:5:0.0,setsar=1[fgs];[bgb][fgs]overlay=0:(H-h)/2`;
+      return `[0:v]fps=30,${blurBg};[fg]${fitFg(fh)}[fgs];[bgb][fgs]overlay=0:(H-h)/2`;
     }
     case "minimal_fit": {
       const fh = fitWidth(srcW, srcH, W);
       const barY = Math.round((H - fh) / 2);
-      return `[0:v]fps=30,split=2[bg][fg];[bg]scale=${W}:${H},drawbox=x=0:y=0:w=${W}:h=${H}:color=0x071426:t=fill,setsar=1[bgb];[fg]scale=${W}:${fh}:flags=lanczos,unsharp=5:5:0.5:5:5:0.0,setsar=1[fgs];[bgb][fgs]overlay=0:${barY},drawbox=x=0:y=${barY - 6}:w=${W}:h=6:color=0x2F7CFF:t=fill,drawbox=x=0:y=${barY + fh}:w=${W}:h=6:color=0x2F7CFF:t=fill`;
+      return `[0:v]fps=30,split=2[bg][fg];[bg]${solid(W, H, "0x071426")}[bgb];[fg]${fitFg(fh)}[fgs];[bgb][fgs]overlay=0:${barY},drawbox=x=0:y=${barY - 6}:w=${W}:h=6:color=0x2F7CFF:t=fill,drawbox=x=0:y=${barY + fh}:w=${W}:h=6:color=0x2F7CFF:t=fill`;
     }
     case "hook_banner": {
       const fh = fitWidth(srcW, srcH, W);
       const bandH = even(H * 0.2);
       const y = bandH + Math.round((H - bandH - fh) / 2);
-      return `[0:v]fps=30,${blurBg};[fg]scale=${W}:${fh}:flags=lanczos,unsharp=5:5:0.5:5:5:0.0,setsar=1[fgs];[bgb][fgs]overlay=0:${y},drawbox=x=0:y=0:w=${W}:h=${bandH}:color=0x2F7CFF:t=fill`;
+      return `[0:v]fps=30,${blurBg};[fg]${fitFg(fh)}[fgs];[bgb][fgs]overlay=0:${y},drawbox=x=0:y=0:w=${W}:h=${bandH}:color=0x2F7CFF:t=fill`;
     }
     case "caption_focus": {
       const top = cropScale(srcW, srcH, W, even(H * 0.6), s.main);
-      return `[0:v]fps=30,split=2[a][b];[a]${top}[top];[b]scale=${W}:${H - even(H * 0.6)},drawbox=x=0:y=0:w=${W}:h=${H - even(H * 0.6)}:color=0x071426:t=fill,setsar=1[bot];[top][bot]vstack=inputs=2`;
+      return `[0:v]fps=30,split=2[a][b];[a]${top}[top];[b]${solid(W, H - even(H * 0.6), "0x071426")}[bot];[top][bot]vstack=inputs=2`;
     }
     case "podcast_solo": {
       const top = cropScale(srcW, srcH, W, even(H * 0.55), s.main);
-      return `[0:v]fps=30,split=2[a][b];[a]${top}[top];[b]scale=${W}:${H - even(H * 0.55)},drawbox=x=0:y=0:w=${W}:h=${H - even(H * 0.55)}:color=0x0A1C33:t=fill,setsar=1[bot];[top][bot]vstack=inputs=2`;
+      return `[0:v]fps=30,split=2[a][b];[a]${top}[top];[b]${solid(W, H - even(H * 0.55), "0x0A1C33")}[bot];[top][bot]vstack=inputs=2`;
     }
     case "full_zoom": {
       const zoomed = { ...s.main, zoom: Math.max(1.55, s.main.zoom || 1) };
@@ -4295,8 +4388,38 @@ function findPhoneTtsLine(
   return null;
 }
 
-const sleepMs = (ms: number) =>
-  new Promise<void>((resolve) => setTimeout(resolve, ms));
+// Batch have-check for a whole dub script: one directory listing
+// instead of two stats per line. Returns hash -> audio path.
+function phoneTtsIndex(
+  cacheDir: string,
+  deviceId: string | undefined,
+): Map<string, string> {
+  const index = new Map<string, string>();
+  if (!deviceId || !/^[A-Za-z0-9-]{8,80}$/.test(deviceId)) return index;
+  const dir = join(cacheDir, "phone-tts", deviceId);
+  let names: string[] = [];
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return index;
+  }
+  // wav wins over mp3 for the same hash (phone uploads are wav;
+  // a stale mp3 beside it is the older synthesis).
+  for (const ext of ["mp3", "wav"]) {
+    for (const name of names) {
+      if (!name.endsWith(`.${ext}`)) continue;
+      const hash = name.slice(0, -4);
+      if (!/^[a-f0-9]{64}$/.test(hash)) continue;
+      const p = join(dir, name);
+      try {
+        if (statSync(p).size >= 512) index.set(hash, p);
+      } catch {
+        // unreadable candidate: skip
+      }
+    }
+  }
+  return index;
+}
 
 // Split into <=180-char chunks on sentence/space boundaries (gTTS
 // rejects longer q values). Hard-splits a single over-long word.
@@ -4340,31 +4463,36 @@ async function gttsLineOnce(
 ): Promise<string | null> {
   if (process.env.CLIPKARO_GTTS_DISABLED === "1")
     return "gTTS disabled (CLIPKARO_GTTS_DISABLED=1)";
-  const parts: Buffer[] = [];
-  for (const chunk of chunkTtsText(text)) {
-    const url =
-      `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob` +
-      `&tl=${lang}&q=${encodeURIComponent(chunk)}`;
-    let res: Response;
-    try {
-      res = await fetch(url, {
-        headers: {
-          "user-agent":
-            "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 " +
-            "(KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36",
-          referer: "https://translate.google.com/",
-        },
-        signal: AbortSignal.timeout(12000),
-      });
-    } catch (e) {
-      return `gTTS fetch failed: ${e instanceof Error ? e.message : String(e)}`;
-    }
-    if (!res.ok) return `gTTS HTTP ${res.status}`;
-    const bytes = Buffer.from(await res.arrayBuffer());
-    if (!looksLikeMp3(bytes))
-      return `gTTS returned non-audio (${bytes.length}B)`;
-    parts.push(bytes);
-  }
+  // Chunks (<=2 for a 320-char line) fetch in parallel, order kept.
+  const fetched = await Promise.all(
+    chunkTtsText(text).map(async (chunk): Promise<Buffer | string> => {
+      const url =
+        `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob` +
+        `&tl=${lang}&q=${encodeURIComponent(chunk)}`;
+      let res: Response;
+      try {
+        res = await fetch(url, {
+          headers: {
+            "user-agent":
+              "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 " +
+              "(KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36",
+            referer: "https://translate.google.com/",
+          },
+          signal: AbortSignal.timeout(7000),
+        });
+      } catch (e) {
+        return `gTTS fetch failed: ${e instanceof Error ? e.message : String(e)}`;
+      }
+      if (!res.ok) return `gTTS HTTP ${res.status}`;
+      const bytes = Buffer.from(await res.arrayBuffer());
+      if (!looksLikeMp3(bytes))
+        return `gTTS returned non-audio (${bytes.length}B)`;
+      return bytes;
+    }),
+  );
+  const bad = fetched.find((f): f is string => typeof f === "string");
+  if (bad) return bad;
+  const parts = fetched as Buffer[];
   if (parts.length === 0) return "gTTS produced no audio";
   writeFileSync(out, Buffer.concat(parts));
   return null;
@@ -4388,10 +4516,10 @@ async function edgeLineOnce(
       "--voice", neuralVoice,
       "--language", lang,
       "--speed", String(speedPct),
-      "--timeout-secs", "15",
+      "--timeout-secs", "12",
       "--text", text,
     ],
-    { timeoutMs: 35000 },
+    { timeoutMs: 28000 },
   );
   if (res.code === 0 && existsSync(out) && statSync(out).size >= 512)
     return null;
@@ -4412,38 +4540,45 @@ async function synthDubLine(opts: {
   speedPct: number;
   text: string;
   out: string;
+  // Precomputed by the caller's batch phone-TTS index (dubVoice);
+  // undefined = look it up here (single-line callers).
+  phonePath?: string | null;
 }): Promise<{ path: string } | { error: string }> {
-  const phone = findPhoneTtsLine(
-    opts.cacheDir,
-    opts.deviceId,
-    opts.lang,
-    opts.gender,
-    opts.text,
-  );
+  const phone =
+    opts.phonePath !== undefined
+      ? opts.phonePath
+      : findPhoneTtsLine(
+          opts.cacheDir,
+          opts.deviceId,
+          opts.lang,
+          opts.gender,
+          opts.text,
+        );
   if (phone) return { path: phone };
   const speakText = opts.text.startsWith("-") ? ` ${opts.text}` : opts.text;
   const errors: string[] = [];
-  for (let attempt = 0; attempt < 2; attempt++) {
-    if (attempt > 0) await sleepMs(700 * attempt);
-    const err = await gttsLineOnce(speakText, opts.lang, opts.out);
-    if (!err) return { path: opts.out };
-    errors.push(err);
-  }
+  // gTTS, then edge, then gTTS once more: interleaving means a hung
+  // provider costs one capped attempt before the next provider runs,
+  // instead of two serial failures of the same provider. No sleeps
+  // between attempts — the caps are the backoff.
+  const gtts1 = await gttsLineOnce(speakText, opts.lang, opts.out);
+  if (!gtts1) return { path: opts.out };
+  errors.push(gtts1);
+  // One wrapper call: tts-wrapper.py itself retries the alternate
+  // gender voice, so a second call here only repeated both voices.
   const primary = EDGE_VOICES[opts.lang][opts.gender];
-  const alternate =
-    EDGE_VOICES[opts.lang][opts.gender === "male" ? "female" : "male"];
-  for (const [attempt, voice] of [primary, alternate].entries()) {
-    if (attempt > 0) await sleepMs(700);
-    const err = await edgeLineOnce(
-      speakText,
-      opts.lang,
-      voice,
-      opts.speedPct,
-      opts.out,
-    );
-    if (!err) return { path: opts.out };
-    errors.push(`edge ${voice}: ${err}`);
-  }
+  const edgeErr = await edgeLineOnce(
+    speakText,
+    opts.lang,
+    primary,
+    opts.speedPct,
+    opts.out,
+  );
+  if (!edgeErr) return { path: opts.out };
+  errors.push(`edge ${primary}: ${edgeErr}`);
+  const gtts2 = await gttsLineOnce(speakText, opts.lang, opts.out);
+  if (!gtts2) return { path: opts.out };
+  errors.push(gtts2);
   return { error: errors.join(" | ").slice(0, 400) };
 }
 
@@ -4513,16 +4648,15 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
           viewers: fast?.viewers ?? null,
         };
       }
-      // Phone already uploaded segment+captions: skip yt-dlp entirely
+      // Phone already uploaded a segment: skip yt-dlp entirely
       // (ensure + 6 parallel resolve processes measured ~6-7s even
-      // though render/preview/captions all use the phone files).
-      // streamUrls stays empty; analyzeStep's phone fallback adds
-      // the phone:// marker, and caption callers use cues directly.
+      // though render/preview use the phone files; on a bot-blocked
+      // IP those resolves only burn their caps and return nothing).
+      // Captions still come from the phone file or the watch page
+      // below — a missing phone caption track is not a reason to
+      // pay for stream resolves the render will never use.
       const phoneFast =
-        !!vid &&
-        hasPhoneSegmentAny(args.cacheDir, vid, args.deviceId) &&
-        (args.captionsOn === false ||
-          readPhoneCaptions(args.cacheDir, vid, args.deviceId).cues.length > 0);
+        !!vid && hasPhoneSegmentAny(args.cacheDir, vid, args.deviceId);
       const ytdlp = phoneFast ? [] : await ensureYtDlp(args.cacheDir);
       if (vid) {
         // Fast path: watch-page metadata + parallel stream resolve,
@@ -4542,7 +4676,7 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
             : resolveStreamUrls(ytdlp, args.cacheDir, args.url, "preview", false),
         ]);
         if (phoneFast)
-          console.log("[analyzeSource] phone segment+captions: yt-dlp skipped");
+          console.log("[analyzeSource] phone segment: yt-dlp skipped");
         let cues: Cue[] = [];
         let captionLang: string | null = null;
         if (args.captionsOn !== false) {
@@ -4585,7 +4719,16 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
           heatmap: fast?.heatmap ?? [],
           cues,
           captionLang,
-          streamUrls: streamUrls.length ? streamUrls : dataUrls,
+          // Phone segment is the stream: hand back the marker so
+          // callers/cache treat analyze as done instead of retrying
+          // yt-dlp on the next step.
+          streamUrls: streamUrls.length
+            ? streamUrls
+            : dataUrls.length
+              ? dataUrls
+              : phoneFast
+                ? [`phone://${vid}`]
+                : [],
           dataUrls: dataUrls.length ? dataUrls : streamUrls,
           previewUrls,
           viewers: fast?.viewers ?? null,
@@ -5077,6 +5220,11 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
       // Animated progress bar: a full-width teal strip slides in from
       // the left, so the visible part grows with clip progress
       // (including across part renders via progressOffsetSec).
+      // (A single drawbox with a t-based width does NOT animate —
+      // drawbox geometry is evaluated once at config, verified
+      // 2026-12-30; overlay x is the per-frame expression.)
+      // Caption/hook ASS + drawtext extras are already in baseFilter,
+      // so everything burns in this single filtergraph pass.
       const videoFilter = args.progressBar
         ? `${baseFilter},split=2[pbBase][pbSrc];[pbSrc]crop=${W}:10:0:${H - 10},drawbox=x=0:y=0:w=${W}:h=10:color=0x2DD4BF:t=fill[pbStrip];[pbBase][pbStrip]overlay=x='-${W}+${W}*min((${args.progressOffsetSec.toFixed(2)}+t)/${Math.max(1, args.progressTotalSec).toFixed(2)},1)':y=${H - 10}[v]`
         : `${baseFilter}[v]`;
@@ -5149,29 +5297,45 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
       }
       const dubIdx = 1 + (audioPath ? 1 : 0);
       const audioChains: string[] = [];
-      if (origRef) {
-        audioChains.push(
-          `${origRef}aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo${args.normalizeAudio ? ",dynaudnorm=f=150:g=15:p=0.9" : ""},volume=${origGain.toFixed(3)}[orig]`,
-        );
-      }
-      if (dubPath) {
-        audioChains.push(
-          `[${dubIdx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=${voiceGain.toFixed(3)}[voice]`,
-        );
-      }
       const trim = `apad,atrim=0:${args.durationSec.toFixed(3)}`;
-      if (origRef && dubPath) {
+      // Fast path (the common case): single original track, gain 1, no
+      // normalize -> no aresample/aformat/volume chain at all; the AAC
+      // encoder's -ac 2 -ar 48000 does the one conversion that matters.
+      // Resample/format matching is only needed to amix two tracks.
+      if (origRef && !dubPath && !args.normalizeAudio) {
         audioChains.push(
-          `[orig][voice]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.95,${trim}[aout]`,
+          origGain === 1
+            ? `${origRef}${trim}[aout]`
+            : `${origRef}volume=${origGain.toFixed(3)},${trim}[aout]`,
         );
-      } else if (dubPath) {
-        audioChains.push(`[voice]alimiter=limit=0.95,${trim}[aout]`);
-      } else if (origRef) {
-        audioChains.push(`[orig]${trim}[aout]`);
+      } else {
+        if (origRef) {
+          audioChains.push(
+            `${origRef}aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo${args.normalizeAudio ? ",dynaudnorm=f=150:g=15:p=0.9" : ""}${origGain === 1 ? "" : `,volume=${origGain.toFixed(3)}`}[orig]`,
+          );
+        }
+        if (dubPath) {
+          audioChains.push(
+            `[${dubIdx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo${voiceGain === 1 ? "" : `,volume=${voiceGain.toFixed(3)}`}[voice]`,
+          );
+        }
+        if (origRef && dubPath) {
+          audioChains.push(
+            `[orig][voice]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.95,${trim}[aout]`,
+          );
+        } else if (dubPath) {
+          audioChains.push(`[voice]alimiter=limit=0.95,${trim}[aout]`);
+        } else if (origRef) {
+          audioChains.push(`[orig]${trim}[aout]`);
+        }
       }
       const silentIdx = dubIdx + (dubPath ? 1 : 0);
       const ffArgs = [
         "-hide_banner", "-loglevel", "error",
+        // Bound decoder threads too: on the Render host many cores are
+        // visible but the quota is 0.1 CPU, so auto threads only add
+        // contention + frame-buffer memory (512MB box).
+        "-threads", "2",
         "-ss", String(Math.max(0, liveOffsetSec ?? args.offsetSec)),
         "-t", String(args.durationSec),
         "-i", segmentPath,
@@ -5202,16 +5366,27 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
           : videoFilter,
         "-map", "[v]",
         "-map", audioChains.length ? "[aout]" : `${silentIdx}:a`,
+        // Threads measured 2026-12-30 (45s split+captions, 1 CPU
+        // pinned): encoder threads 0/1/2 all ~12.4-12.6s — no gain
+        // past 1 on a quota'd CPU. threads 0 = host core count, which
+        // on Render free means many threads fighting over a 0.1-CPU
+        // quota + frame buffers on a 512MB box, so cap at 2 (lets
+        // decode/filter/encode overlap). Filter graph stays
+        // single-threaded (split branches are cheap crops/scales,
+        // threading them only copies frames).
         "-threads", "2",
         "-filter_threads", "1",
         "-filter_complex_threads", "1",
         "-c:v", "libx264",
-        // veryfast + CRF 18-22 (was ultrafast/zerolatency CRF 25-30,
-        // which smeared the upscaled facecam crop). veryfast keeps
-        // Render-free CPU time sane vs fast; maxrate caps raised so
-        // CRF, not the cap, decides quality on detailed scenes.
-        "-preset", "veryfast",
-        "-crf", args.quality === "data" ? "22" : "20",
+        // ultrafast CRF23 at 720x1280 (was veryfast CRF20): on
+        // 0.1 CPU the preset is the render time. Measured same 45s
+        // split clip, 1 CPU: veryfast parts ~43s total, ultrafast
+        // one-pass ~15s, superfast ~25s. CRF23 + the maxrate cap
+        // below keeps gaming motion clean enough at phone size;
+        // HD (1080x1920, user explicitly chose quality) gets
+        // superfast CRF22, still far faster than veryfast CRF20.
+        "-preset", args.quality === "hd" ? "superfast" : "ultrafast",
+        "-crf", args.quality === "hd" ? "22" : args.quality === "data" ? "24" : "23",
         "-maxrate", args.quality === "hd" ? "6000k" : args.quality === "data" ? "1800k" : "3200k",
         "-bufsize", args.quality === "hd" ? "12000k" : args.quality === "data" ? "3600k" : "6400k",
         "-r", "30",
@@ -5246,13 +5421,13 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
           posterBase64 = readFileSync(posterPath).toString("base64");
         }
       }
-      // Audio proof before Ready: volumedetect decodes AUDIO ONLY
-      // (-vn), ~0.1-0.3s even for 60s — cheap insurance against ever
-      // shipping another mute clip. mean_volume -inf (null here) is
-      // exact digital silence: an empty/mis-seeked track, not a quiet
-      // scene (real audio always measures a finite dB). If sound was
-      // expected, fail retryable instead of marking Ready-mute.
-      const meanDb = await audioMeanDb(outPath).catch(() => null);
+      // Audio proof before Ready: sampled volumedetect (6s window,
+      // more only if silent — see audioMeanDb), cheap insurance
+      // against ever shipping another mute clip. Null here means
+      // every sampled window was digital silence (<= -85dB): an
+      // empty/mis-seeked track, not a quiet scene. If sound was expected, fail
+      // retryable instead of marking Ready-mute.
+      const meanDb = await audioMeanDb(outPath, args.durationSec).catch(() => null);
       console.log(
         `[renderClip] done ${Date.now() - started}ms cues=${args.captionsOn ? renderCues.length : 0} audioMeanDb=${meanDb ?? "-inf"} origGain=${origGain} dub=${!!dubPath}`,
       );
@@ -5317,17 +5492,19 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
       const stamp = `${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
       const linePaths: (string | null)[] = lines.map(() => null);
       let firstError: string | null = null;
-      // Speak lines in parallel (each line is a few seconds of TTS);
-      // 2 at a time keeps a 30s clip's voice inside one action step.
-      // Per line: phone-uploaded TTS first, then gTTS, then edge-tts
-      // primary/alternate Neural voices (see synthDubLine) — one
-      // provider dying (edge close 1006 on Render) no longer kills
-      // the clip.
+      // Speak lines in parallel, capped at 4: synthesis is network
+      // bound (gTTS fetch / edge websocket / phone file), and 2-wide
+      // left a 12-line dub queueing behind itself. Identical lines
+      // synthesize once and share the audio. Per line: phone TTS
+      // (batch index below), then gTTS/edge (see synthDubLine).
+      const phoneIndex = phoneTtsIndex(args.cacheDir, args.deviceId);
+      const uniqueTexts = [...new Set(lines.map((l) => l.text))];
+      const pathByText = new Map<string, string>();
       let next = 0;
       const worker = async () => {
-        while (next < lines.length && !firstError) {
+        while (next < uniqueTexts.length && !firstError) {
           const i = next++;
-          const line = lines[i]!;
+          const text = uniqueTexts[i]!;
           const out = join(args.cacheDir, `dubline-${stamp}-${i}.mp3`);
           const res = await synthDubLine({
             cacheDir: args.cacheDir,
@@ -5335,22 +5512,38 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
             lang: args.lang,
             gender: args.gender,
             speedPct,
-            text: line.text,
+            text,
             out,
+            phonePath:
+              phoneIndex.get(dubLineHash(args.lang, args.gender, text)) ??
+              null,
           });
           if ("error" in res) {
             firstError =
-              `The ${args.lang === "hi" ? "Hindi" : "English"} voice could not be generated for line ${i + 1}. ` +
+              `The ${args.lang === "hi" ? "Hindi" : "English"} voice could not be generated for a line. ` +
               res.error;
             return;
           }
-          linePaths[i] = res.path;
+          pathByText.set(text, res.path);
         }
       };
-      await Promise.all([worker(), worker()]);
+      await Promise.all(
+        Array.from({ length: Math.min(4, uniqueTexts.length) }, worker),
+      );
       if (firstError) return fail(firstError);
+      lines.forEach((line, i) => {
+        linePaths[i] = pathByText.get(line.text)!;
+      });
+      const durationByPath = new Map<string, Promise<number>>();
       const durations = await Promise.all(
-        linePaths.map((p) => probeDuration(p!)),
+        linePaths.map((p) => {
+          let d = durationByPath.get(p!);
+          if (!d) {
+            d = probeDuration(p!);
+            durationByPath.set(p!, d);
+          }
+          return d;
+        }),
       );
       const chains: string[] = [];
       lines.forEach((line, i) => {
@@ -5399,7 +5592,9 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
         durationSec: args.durationSec,
         genMs: Date.now() - started,
         lineCount: lines.length,
-        audioMeanDb: await audioMeanDb(outPath),
+        // No volumedetect pass: nothing reads this field, and it was
+        // a full extra ffmpeg decode of the assembled track per dub.
+        audioMeanDb: null,
       };
     } catch (e) {
       return fail(
