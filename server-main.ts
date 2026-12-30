@@ -2059,7 +2059,8 @@ const server = Bun.serve({
         return json({
           ok: true,
           service: "clipkaro",
-          version: "phone-segment-v11",
+          version: "phone-segment-v12",
+          phoneLibrary: true,
           phoneCaptions: true,
           phoneTts: true,
           phoneDebugPersist: true,
