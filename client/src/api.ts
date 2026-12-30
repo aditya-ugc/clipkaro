@@ -102,9 +102,58 @@ function youtubeId(url: unknown): string | null {
 // One extraction at a time on the phone (slow net + radio), deduped by
 // video+range+height. Failures are remembered briefly so a blocked
 // extraction does not stall every retry of the step machine.
+//
+// Priority: real requests (preview/layout/createJob/processStep) jump
+// ahead of any queued prefetch; a prefetch only runs when the phone is
+// completely idle, otherwise it is skipped outright (never cached,
+// never marked failed) so it can never delay a real extraction. An
+// already-running prefetch cannot be cancelled through the bridge, but
+// it is a small 360p/15s segment and a real request for the same range
+// dedupes onto that very promise.
 const extractCache = new Map<string, Promise<boolean>>();
 const extractFailedAt = new Map<string, number>();
-let extractChain: Promise<unknown> = Promise.resolve();
+let extractRunning = false;
+const extractQueue: {
+  prefetch: boolean;
+  run: () => Promise<boolean>;
+  resolve: (ok: boolean) => void;
+}[] = [];
+
+function extractBusy(): boolean {
+  return extractRunning || extractQueue.length > 0;
+}
+
+function pumpExtractQueue(): void {
+  if (extractRunning) return;
+  const task = extractQueue.shift();
+  if (!task) return;
+  extractRunning = true;
+  task
+    .run()
+    .then(task.resolve, () => task.resolve(false))
+    .finally(() => {
+      extractRunning = false;
+      pumpExtractQueue();
+    });
+}
+
+function enqueueExtract(
+  prefetch: boolean,
+  run: () => Promise<boolean>,
+): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    const task = { prefetch, run, resolve };
+    if (prefetch) {
+      extractQueue.push(task);
+    } else {
+      // Real request: insert ahead of queued prefetches.
+      const firstPrefetch = extractQueue.findIndex((t) => t.prefetch);
+      if (firstPrefetch === -1) extractQueue.push(task);
+      else extractQueue.splice(firstPrefetch, 0, task);
+    }
+    pumpExtractQueue();
+  });
+}
 
 async function serverHasSegment(
   videoId: string,
@@ -129,10 +178,12 @@ function extractOnPhone(
   startSec: number,
   endSec: number,
   height: number,
+  opts?: { prefetch?: boolean },
 ): Promise<boolean> {
+  const prefetch = opts?.prefetch === true;
   const bridge = nativeBridge();
   const videoId = youtubeId(url);
-  reportDebug({ event: "extract-request", bridge: !!bridge, videoId, startSec, endSec, height });
+  reportDebug({ event: "extract-request", bridge: !!bridge, videoId, startSec, endSec, height, prefetch });
   if (!bridge || !videoId || endSec <= startSec) return Promise.resolve(false);
   const start = Math.max(0, Math.floor(startSec));
   const end = Math.ceil(endSec);
@@ -141,10 +192,16 @@ function extractOnPhone(
   if (cached) return cached;
   const failedAt = extractFailedAt.get(key) ?? 0;
   if (Date.now() - failedAt < 60_000) return Promise.resolve(false);
+  // Prefetch is opportunistic: only when the phone is idle. Skipping
+  // leaves no cache/failure trace, so a later real request for this
+  // range still extracts normally.
+  if (prefetch && extractBusy()) {
+    reportDebug({ event: "prefetch-skip-busy", videoId, start, end, height });
+    return Promise.resolve(false);
+  }
 
-  const job = extractChain.then(async (): Promise<boolean> => {
-    if (await serverHasSegment(videoId, start, end)) return true;
-    return new Promise<boolean>((resolve) => {
+  const nativeRun = (): Promise<boolean> =>
+    new Promise<boolean>((resolve) => {
       const callbackId = `cb-${Date.now().toString(36)}-${Math.random()
         .toString(36)
         .slice(2, 10)}`;
@@ -154,7 +211,7 @@ function extractOnPhone(
       }, 240_000);
       window.__clipkaroNativeCb = window.__clipkaroNativeCb ?? {};
       window.__clipkaroNativeCb[callbackId] = (ok, error) => {
-        reportDebug({ event: "extract-result", videoId, start, end, height, ok, error: String(error ?? "").slice(0, 300) });
+        reportDebug({ event: "extract-result", videoId, start, end, height, prefetch, ok, error: String(error ?? "").slice(0, 300) });
         clearTimeout(timer);
         delete window.__clipkaroNativeCb?.[callbackId];
         resolve(ok === true);
@@ -174,24 +231,92 @@ function extractOnPhone(
         resolve(false);
       }
     });
-  });
+
+  const job = (async (): Promise<boolean> => {
+    // Already on the server (e.g. an earlier prefetch covered this
+    // range): answer without queueing behind an unrelated extraction.
+    if (await serverHasSegment(videoId, start, end)) return true;
+    // A real request may have started while we checked: prefetch yields.
+    if (prefetch && extractBusy()) {
+      reportDebug({ event: "prefetch-skip-busy", videoId, start, end, height });
+      return false;
+    }
+    return enqueueExtract(prefetch, async () => {
+      // Re-check at the front of the queue: a covering segment may
+      // have landed while this task waited.
+      if (await serverHasSegment(videoId, start, end)) return true;
+      return nativeRun();
+    });
+  })();
   const tracked = job.then(
     (ok) => {
       if (!ok) {
-        extractFailedAt.set(key, Date.now());
+        // A failed/skipped prefetch must not poison the 60s failure
+        // window for a later real request on the same range.
+        if (!prefetch) extractFailedAt.set(key, Date.now());
         extractCache.delete(key);
       }
       return ok;
     },
     () => {
-      extractFailedAt.set(key, Date.now());
+      if (!prefetch) extractFailedAt.set(key, Date.now());
       extractCache.delete(key);
       return false;
     },
   );
   extractCache.set(key, tracked);
-  extractChain = tracked.catch(() => undefined);
   return tracked;
+}
+
+// Default-moment prefetch: as soon as a probe succeeds, start pulling
+// the likely first preview segment (360p, 15s) on the phone in the
+// background so the preview step finds it already on the server.
+// Fire-and-forget: never blocks or fails the probe response.
+function urlStartSec(url: string): number {
+  // youtu.be/<id>?t=90 | watch?v=<id>&t=1m30s | #t=45
+  const m = url.match(/[?&#]t=([0-9hms]+)/);
+  if (!m) return 0;
+  const raw = m[1]!;
+  if (/^\d+$/.test(raw)) return Number(raw);
+  const parts = raw.match(/(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?/);
+  if (!parts) return 0;
+  return (
+    Number(parts[1] ?? 0) * 3600 +
+    Number(parts[2] ?? 0) * 60 +
+    Number(parts[3] ?? 0)
+  );
+}
+
+function prefetchDefaultMoment(
+  args: Record<string, unknown>,
+  result: unknown,
+): void {
+  try {
+    if (!nativeBridge()) return;
+    const url = String(args.url ?? "");
+    if (!youtubeId(url)) return;
+    const res =
+      result && typeof result === "object"
+        ? (result as Record<string, unknown>)
+        : null;
+    if (!res || res.ok !== true) return;
+    if (res.isLive === true) return; // live edge is not second 0
+    const argStart = Number(args.startSec ?? args.start ?? NaN);
+    const start =
+      Number.isFinite(argStart) && argStart >= 0 ? argStart : urlStartSec(url);
+    let end = start + 15;
+    const duration = Number(res.durationSec ?? NaN);
+    if (Number.isFinite(duration) && duration > 0) {
+      if (duration <= start) return;
+      end = Math.min(end, duration);
+    }
+    reportDebug({ event: "prefetch-probe", videoId: youtubeId(url), start, end, height: 360 });
+    void extractOnPhone(url, start, end, 360, { prefetch: true }).catch(
+      () => undefined,
+    );
+  } catch {
+    // Prefetch is best-effort glue only.
+  }
 }
 
 function heightForQuality(quality: unknown): number {
@@ -275,10 +400,12 @@ export const api = new Proxy(rawApi, {
           if (action === "getPreviewSegment") {
             const start = Number(args.startSec ?? 0);
             const end = Math.min(Number(args.endSec ?? start + 15), start + 15);
-            await extractOnPhone(String(args.url ?? ""), start, end, 480);
+            // 360p preview: roughly half the bytes of 480p on slow
+            // nets; the render still uses the clip's real quality.
+            await extractOnPhone(String(args.url ?? ""), start, end, 360);
           } else if (action === "getLayoutFrame") {
             const at = Number(args.atSec ?? 0);
-            await extractOnPhone(String(args.url ?? ""), at, at + 6, 480);
+            await extractOnPhone(String(args.url ?? ""), at, at + 6, 360);
           } else if (action === "createJob") {
             const ranges = Array.isArray(args.ranges)
               ? (args.ranges as { startSec: number; endSec: number }[])
@@ -299,7 +426,13 @@ export const api = new Proxy(rawApi, {
         // Phone extraction is best-effort glue; the server action still
         // runs and reports its own honest result.
       }
-      return fn({ deviceId: getDeviceId(), ...args });
+      const result = await fn({ deviceId: getDeviceId(), ...args });
+      // Probe succeeded: warm the default-moment segment on the phone
+      // in the background (deduped across probeMetaFast+probeSource,
+      // skipped if the phone is busy). Never blocks this response.
+      if (action === "probeMetaFast" || action === "probeSource")
+        prefetchDefaultMoment(args, result);
+      return result;
     };
   },
 }) as typeof rawApi;
