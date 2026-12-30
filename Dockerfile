@@ -49,13 +49,15 @@ RUN curl -fsSL "https://github.com/denoland/deno/releases/download/${DENO_VERSIO
 # Node runtime (for bgutil POT server) copied from the build stage.
 COPY --from=bgutil-build /usr/local/bin/node /usr/local/bin/node
 # Pinned Python tools: yt-dlp + EJS challenge solver + bgutil POT
-# plugin + edge-tts (dub voices).
+# plugin + edge-tts (dub voices) + curl-cffi (Kick/Twitch
+# impersonation; without it yt-dlp warns and Kick truncates).
 ARG YTDLP_VERSION=2026.12.12
 RUN pip3 install --no-cache-dir --break-system-packages \
       "yt-dlp==${YTDLP_VERSION}" \
       "yt-dlp-ejs==0.9.0" \
       "bgutil-ytdlp-pot-provider==2.0.2" \
       "edge-tts==7.4.3" \
+      "curl-cffi==0.13.0" \
  && yt-dlp --version
 WORKDIR /app
 COPY --from=bgutil-build /build/build /app/bgutil/build

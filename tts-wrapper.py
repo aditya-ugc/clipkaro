@@ -19,6 +19,7 @@ Mapped to Microsoft edge-tts neural voices (free, no key):
 """
 import argparse
 import asyncio
+import os
 import sys
 
 VOICES = {
@@ -45,7 +46,32 @@ def pick_voice(voice_id: str, language: str) -> str:
 async def synth(text: str, voice: str, rate: str, output: str, timeout: float) -> None:
     import edge_tts
 
-    communicate = edge_tts.Communicate(text, voice, rate=rate)
+    # edge-tts/aiohttp ignores proxy env vars: on a proxied host the
+    # direct TLS handshake to speech.platform.bing.com fails with
+    # WRONG_VERSION_NUMBER. Pass https_proxy through when present
+    # (unset on Render, where direct egress works).
+    proxy = (
+        os.environ.get("https_proxy")
+        or os.environ.get("HTTPS_PROXY")
+        or os.environ.get("all_proxy")
+        or os.environ.get("ALL_PROXY")
+        or None
+    )
+    cafile = os.environ.get("SSL_CERT_FILE")
+    if proxy and cafile and os.path.exists(cafile):
+        # Proxied hosts MITM TLS with a private CA named by
+        # SSL_CERT_FILE; edge-tts hardcodes a certifi-only SSL context
+        # (edge_tts.network.SSL_CTX) and verification fails. Swap in a
+        # context trusting the env CA bundle when one is provided.
+        import ssl
+
+        import edge_tts.communicate
+        import edge_tts.network
+
+        ctx = ssl.create_default_context(cafile=cafile)
+        edge_tts.network.SSL_CTX = ctx
+        edge_tts.communicate.SSL_CTX = ctx
+    communicate = edge_tts.Communicate(text, voice, rate=rate, proxy=proxy)
     await asyncio.wait_for(communicate.save(output), timeout=timeout)
 
 
