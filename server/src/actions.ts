@@ -2705,7 +2705,7 @@ async function clipStep(
     // A clip must never die on the first 403, throttle or dropped segment.
     const audioErr = /sound track|came out silent/i.test(err);
     const blockedErr = /blocking|not arrived from your phone|bot/i.test(err) || audioErr;
-    if (job.platform !== "upload" && clip.attempts < (audioErr ? 5 : blockedErr ? 1 : 7)) {
+    if (job.platform !== "upload" && clip.attempts < (audioErr ? 5 : blockedErr ? 8 : 7)) {
       if (!hasPhoneMarker)
         await db
           .update(schema.jobs)
@@ -2717,10 +2717,12 @@ async function clipStep(
           status: "processing",
           stage: audioErr
             ? "Getting sound from your phone"
-            : job.isLive ? "Capturing live moment" : "Refreshing link",
+            : blockedErr && job.platform === "youtube" && !job.isLive ? "Getting video from your phone" : job.isLive ? "Capturing live moment" : "Refreshing link",
           statusNote: audioErr
             ? err
-            : `Attempt ${clip.attempts + 2}: refreshing the ${job.isLive ? "live feed" : "stream link"} and trying again...`,
+            : blockedErr && job.platform === "youtube" && !job.isLive
+              ? "YouTube blocks this server, so your phone is sending this part. Keep the app open..."
+              : `Attempt ${clip.attempts + 2}: refreshing the ${job.isLive ? "live feed" : "stream link"} and trying again...`,
           attempts: clip.attempts + 1,
           updatedAt: new Date(),
         })
