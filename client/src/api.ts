@@ -15,6 +15,13 @@
 // job-render actions that need those bytes. In a plain browser there is
 // no bridge and every call behaves exactly as before.
 //
+// Phone-TTS glue (APK v1.9+, UI unchanged): the server's edge-tts is
+// blocked from Render, so Hindi/English dub lines are synthesized by
+// the phone's own TTS engine and uploaded as WAVs (POST /phone-tts)
+// before preview/render actions that need them; the server dub uses
+// phone files first. Older APKs lack bridge.synthesize and every
+// hook below is a no-op. See ensurePhoneTts.
+//
 // Auto-save glue (APK v1.6+, v1.7 retry/trigger fixes, UI unchanged): listClips results are
 // scanned and every Ready clip is copied to the phone gallery once
 // per clip version via the native DownloadManager bridge, because
@@ -93,6 +100,19 @@ interface ClipkaroNative {
     startSec: number,
     endSec: number,
     height: number,
+    deviceId: string,
+    uploadBase: string,
+    callbackId: string,
+  ) => void;
+  // APK v1.9+: synthesize one dub line with the phone TTS engine and
+  // upload the WAV to POST {uploadBase}/phone-tts?deviceId&lang&gender&hash
+  // (hash = sha256 hex of `${lang}|${gender}|${normalizedText}`).
+  // Completion via window.__clipkaroNativeCb[callbackId](ok, error),
+  // same pattern as extractSegment. Absent on older APKs.
+  synthesize?: (
+    text: string,
+    lang: string,
+    gender: string,
     deviceId: string,
     uploadBase: string,
     callbackId: string,
@@ -348,6 +368,317 @@ function extractOnPhone(
   return tracked;
 }
 
+// ---------- native phone-TTS bridge (APK v1.9+) ----------
+//
+// Dub lines the client already knows (previewDub `lines`, createJob /
+// rerenderClip `dubScript`, a clip's stored dubScript from listClips,
+// the fixed voiceSample texts) are synthesized on the phone and
+// uploaded BEFORE the server action that renders/previews the voice,
+// because edge-tts is blocked from the server. Lines only the server
+// knows (auto clips: script translated during render) are picked up
+// afterwards by the listClips scan / job watcher / next processStep,
+// so the server's retry finds the phone WAVs and succeeds.
+//
+// Best-effort throughout: failures are logged to phone-debug
+// (phone-tts-*) and never throw or block the clip — the server action
+// still runs and reports its own honest result. One line at a time
+// (single phone TTS engine), deduped in-flight by line hash, failed
+// lines cool down 60s, and a server "have it" answer is trusted for
+// 20s only (Render restarts wipe its disk, same as segments).
+
+type TtsLang = "hi" | "en";
+type TtsGender = "male" | "female";
+
+const ttsInFlight = new Map<string, Promise<boolean>>();
+const ttsFailedAt = new Map<string, number>();
+const ttsVerifiedAt = new Map<string, number>();
+let ttsChain: Promise<unknown> = Promise.resolve();
+
+function enqueueTts(run: () => Promise<boolean>): Promise<boolean> {
+  const result = ttsChain.then(run, run);
+  ttsChain = result.then(
+    () => undefined,
+    () => undefined,
+  );
+  return result;
+}
+
+function normalizeTtsText(text: string): string {
+  return text.trim().replace(/\s+/g, " ");
+}
+
+async function ttsLineHash(
+  lang: TtsLang,
+  gender: TtsGender,
+  normalizedText: string,
+): Promise<string | null> {
+  try {
+    if (!crypto?.subtle) return null;
+    const bytes = new TextEncoder().encode(
+      `${lang}|${gender}|${normalizedText}`,
+    );
+    const digest = await crypto.subtle.digest("SHA-256", bytes);
+    return [...new Uint8Array(digest)]
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+  } catch {
+    return null;
+  }
+}
+
+async function serverHasPhoneTts(hash: string): Promise<boolean> {
+  try {
+    const res = await fetch(
+      `./phone-tts?deviceId=${encodeURIComponent(getDeviceId())}&hash=${hash}`,
+      { signal: AbortSignal.timeout(8000) },
+    );
+    if (!res.ok) return false;
+    const data = (await res.json()) as { have?: boolean };
+    return data.have === true;
+  } catch {
+    return false;
+  }
+}
+
+function synthesizeOnPhone(
+  bridge: ClipkaroNative,
+  text: string,
+  lang: TtsLang,
+  gender: TtsGender,
+): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    const callbackId = `cb-${Date.now().toString(36)}-${Math.random()
+      .toString(36)
+      .slice(2, 10)}`;
+    const timer = setTimeout(() => {
+      delete window.__clipkaroNativeCb?.[callbackId];
+      reportDebug({ event: "phone-tts-failed", lang, gender, error: "timeout" });
+      resolve(false);
+    }, 120_000);
+    window.__clipkaroNativeCb = window.__clipkaroNativeCb ?? {};
+    window.__clipkaroNativeCb[callbackId] = (ok, error) => {
+      clearTimeout(timer);
+      delete window.__clipkaroNativeCb?.[callbackId];
+      if (ok !== true)
+        reportDebug({
+          event: "phone-tts-failed",
+          lang,
+          gender,
+          error: String(error ?? "").slice(0, 300),
+        });
+      resolve(ok === true);
+    };
+    try {
+      bridge.synthesize!(
+        text,
+        lang,
+        gender,
+        getDeviceId(),
+        window.location.origin,
+        callbackId,
+      );
+    } catch (e) {
+      clearTimeout(timer);
+      delete window.__clipkaroNativeCb?.[callbackId];
+      reportDebug({
+        event: "phone-tts-failed",
+        lang,
+        gender,
+        error: String(e instanceof Error ? e.message : e).slice(0, 300),
+      });
+      resolve(false);
+    }
+  });
+}
+
+async function ensurePhoneTtsLine(
+  bridge: ClipkaroNative,
+  rawText: string,
+  lang: TtsLang,
+  gender: TtsGender,
+): Promise<boolean> {
+  const text = normalizeTtsText(rawText);
+  if (!text) return true;
+  const hash = await ttsLineHash(lang, gender, text);
+  // No crypto.subtle (non-secure context): the native side still
+  // hashes for its upload, so synthesize blind; dedupe/cooldown key
+  // on the line itself and only the have-check is skipped.
+  const key = hash ?? `${lang}|${gender}|${text}`;
+  if (Date.now() - (ttsVerifiedAt.get(key) ?? 0) < 20_000) return true;
+  const inFlight = ttsInFlight.get(key);
+  if (inFlight) return inFlight;
+  if (Date.now() - (ttsFailedAt.get(key) ?? 0) < 60_000) return false;
+  const job = enqueueTts(async () => {
+    if (hash && (await serverHasPhoneTts(hash))) {
+      ttsVerifiedAt.set(key, Date.now());
+      return true;
+    }
+    const ok = await synthesizeOnPhone(bridge, text, lang, gender);
+    if (ok) {
+      ttsVerifiedAt.set(key, Date.now());
+      ttsFailedAt.delete(key);
+    } else {
+      ttsFailedAt.set(key, Date.now());
+    }
+    return ok;
+  });
+  ttsInFlight.set(key, job);
+  try {
+    return await job;
+  } catch {
+    ttsFailedAt.set(key, Date.now());
+    return false;
+  } finally {
+    if (ttsInFlight.get(key) === job) ttsInFlight.delete(key);
+  }
+}
+
+/**
+ * Make sure every dub line exists on the server as a phone-synthesized
+ * WAV. Sequential, deduped, best-effort: resolves true only if every
+ * line is confirmed present; never rejects. No-op (false) when the
+ * bridge lacks synthesize (plain browser / APK older than v1.9).
+ */
+export async function ensurePhoneTts(
+  lines: readonly (string | { text?: unknown })[],
+  lang: TtsLang,
+  gender: TtsGender,
+): Promise<boolean> {
+  try {
+    const bridge = nativeBridge();
+    if (!bridge?.synthesize) return false;
+    const texts = lines
+      .map((l) => (typeof l === "string" ? l : String(l?.text ?? "")))
+      .map(normalizeTtsText)
+      .filter(Boolean)
+      .slice(0, 40);
+    if (texts.length === 0) return true;
+    reportDebug({ event: "phone-tts-start", lang, gender, lines: texts.length });
+    let okCount = 0;
+    for (const text of texts) {
+      if (await ensurePhoneTtsLine(bridge, text, lang, gender)) okCount += 1;
+    }
+    reportDebug({
+      event: "phone-tts-done",
+      lang,
+      gender,
+      lines: texts.length,
+      ok: okCount,
+    });
+    return okCount === texts.length;
+  } catch (e) {
+    reportDebug({
+      event: "phone-tts-failed",
+      lang,
+      gender,
+      error: String(e instanceof Error ? e.message : e).slice(0, 300),
+    });
+    return false;
+  }
+}
+
+// --- dub argument/clip parsing helpers ---
+
+function ttsLangForMode(mode: unknown): TtsLang | null {
+  return mode === "hindi" ? "hi" : mode === "english" ? "en" : null;
+}
+
+function ttsGenderFromSettings(audioSettings: unknown): TtsGender {
+  try {
+    const parsed =
+      typeof audioSettings === "string"
+        ? (JSON.parse(audioSettings) as { gender?: unknown })
+        : (audioSettings as { gender?: unknown } | null);
+    return parsed?.gender === "female" ? "female" : "male";
+  } catch {
+    return "male";
+  }
+}
+
+// dubScript is JSON.stringify([{start,end,text}, ...]) (server
+// parseDubScript); accept that or a bare array, nothing else — a
+// non-JSON script is ignored server-side too, so don't speak it.
+function ttsLinesFromDubScript(
+  raw: unknown,
+): { text: string }[] {
+  try {
+    const data = typeof raw === "string" ? JSON.parse(raw) : raw;
+    if (!Array.isArray(data)) return [];
+    return data
+      .filter(
+        (c): c is { text: string } =>
+          !!c && typeof c.text === "string" && c.text.trim().length > 0,
+      )
+      .map((c) => ({ text: c.text.trim().slice(0, 320) }))
+      .slice(0, 40);
+  } catch {
+    return [];
+  }
+}
+
+interface DubClipLike {
+  id: number;
+  status: string;
+  audioMode?: string | null;
+  audioSettings?: string | null;
+  dubScript?: string | null;
+}
+
+// Pre-generate phone TTS for the dub clips in a listClips result.
+// The focus clip (the one this step renders) is awaited; the rest run
+// in the background behind it on the sequential TTS queue.
+async function ensureClipsPhoneTts(
+  clips: readonly DubClipLike[],
+  focusClipId?: unknown,
+  statuses: readonly string[] = ["queued", "processing"],
+  maxClips = 6,
+): Promise<void> {
+  try {
+    if (!nativeBridge()?.synthesize) return;
+    const dubClips = clips.filter(
+      (c) =>
+        statuses.includes(c.status) &&
+        ttsLangForMode(c.audioMode) !== null &&
+        ttsLinesFromDubScript(c.dubScript).length > 0,
+    );
+    dubClips.sort((a, b) =>
+      a.id === focusClipId ? -1 : b.id === focusClipId ? 1 : a.id - b.id,
+    );
+    dubClips.splice(maxClips);
+    const [focus, ...rest] = dubClips;
+    for (const clip of rest) {
+      void ensurePhoneTts(
+        ttsLinesFromDubScript(clip.dubScript),
+        ttsLangForMode(clip.audioMode)!,
+        ttsGenderFromSettings(clip.audioSettings),
+      ).catch(() => undefined);
+    }
+    if (focus) {
+      await ensurePhoneTts(
+        ttsLinesFromDubScript(focus.dubScript),
+        ttsLangForMode(focus.audioMode)!,
+        ttsGenderFromSettings(focus.audioSettings),
+      );
+    }
+  } catch { /* glue must never break the step machine */ }
+}
+
+// Background-only variant for listClips scans / job watcher polls:
+// fire and forget (dedupe + have-check + cooldown make polls cheap).
+function scanClipsPhoneTts(clips: readonly DubClipLike[]): void {
+  try {
+    if (!nativeBridge()?.synthesize) return;
+    void ensureClipsPhoneTts(clips).catch(() => undefined);
+  } catch { /* glue only */ }
+}
+
+// Fixed voiceSample texts (server actions.ts voiceSample) — known
+// client-side, so the sample can be phone-synthesized up front too.
+const VOICE_SAMPLE_TEXT: Record<TtsLang, string> = {
+  hi: "हैलो! मैं आपकी क्लिप की हिंदी आवाज़ हूँ।",
+  en: "Hello! I am the English voice for your clip.",
+};
+
 // Default-moment prefetch: as soon as a probe succeeds, start pulling
 // the likely first preview segment (360p, 15s) on the phone in the
 // background so the preview step finds it already on the server.
@@ -418,6 +749,9 @@ interface ClipRowLike {
   platform: string;
   sourceUrl: string;
   quality: string;
+  audioMode?: string | null;
+  audioSettings?: string | null;
+  dubScript?: string | null;
 }
 
 // Before a render step, make sure the phone segment for every pending
@@ -434,6 +768,16 @@ async function ensureJobSegments(
     const data = (await callRaw("listClips", { jobId })) as {
       clips?: ClipRowLike[];
     };
+    // Phone TTS for this job's dub clips first (short lines; the
+    // focus clip awaited, the rest background). Includes
+    // needs_attention/failed so a retryJob finds the WAVs ready.
+    // No-op without bridge.synthesize.
+    await ensureClipsPhoneTts(data.clips ?? [], clipId, [
+      "queued",
+      "processing",
+      "needs_attention",
+      "failed",
+    ]);
     const clips = (data.clips ?? []).filter(
       (c) =>
         c.platform === "youtube" &&
@@ -491,6 +835,10 @@ function watchJobRanges(
     try {
       for (let i = 0; i < 100; i++) {
         const data = (await callRaw("listClips", { jobId }).catch(() => null)) as { clips?: ClipRowLike[] } | null;
+        // Dub script may have just been stored server-side (auto
+        // clips): phone-synthesize its lines so the render/retry
+        // finds WAVs instead of hitting blocked edge-tts.
+        scanClipsPhoneTts(data?.clips ?? []);
         const clips = (data?.clips ?? []).filter((c) => c.platform === "youtube" && c.status !== "ready" && c.startSec !== null && c.endSec !== null && c.endSec > c.startSec);
         if (clips.length > 0) {
           reportDebug({ event: "job-ranges-known", jobId, via: "watch", ranges: clips.map((c) => ({ clipId: c.id, start: c.startSec, end: c.endSec, status: c.status })) });
@@ -511,6 +859,11 @@ function watchJobRanges(
 function scanPendingClips(result: unknown): void {
   try {
     if (!nativeBridge()) return;
+    // Making clips with a Hindi/English dub script: upload phone
+    // TTS in the background so the server step/retry succeeds.
+    scanClipsPhoneTts(
+      (result as { clips?: ClipRowLike[] } | null)?.clips ?? [],
+    );
     const clips = ((result as { clips?: ClipRowLike[] } | null)?.clips ?? []).filter(
       (c) => c.platform === "youtube" && (c.status === "processing" || c.status === "queued") && c.startSec !== null && c.endSec !== null && c.endSec > c.startSec && youtubeId(c.sourceUrl),
     );
@@ -523,7 +876,7 @@ function scanPendingClips(result: unknown): void {
 // Report bridge presence once on load so a phone test is visible
 // server-side even if extraction is never reached.
 try {
-  setTimeout(() => reportDebug({ event: "bridge-check", bridge: !!nativeBridge(), ua: navigator.userAgent.slice(0, 120) }), 1500);
+  setTimeout(() => reportDebug({ event: "bridge-check", bridge: !!nativeBridge(), synthesize: !!nativeBridge()?.synthesize, ua: navigator.userAgent.slice(0, 120) }), 1500);
 } catch { /* diagnostics only */ }
 
 // Wake the free-tier server early (it sleeps when idle; cold wake
@@ -823,13 +1176,17 @@ function autoSaveReadyClips(result: unknown): void {
 let autoSaveScanInFlight = false;
 function refreshAutoSaveScan(): void {
   try {
-    if (!nativeBridge()?.saveClipToPhone || autoSaveScanInFlight) return;
+    const bridge = nativeBridge();
+    if ((!bridge?.saveClipToPhone && !bridge?.synthesize) || autoSaveScanInFlight) return;
     autoSaveScanInFlight = true;
     const listClips = (
       rawApi as unknown as Record<string, AnyAction>
     ).listClips!;
     void listClips({ deviceId: getDeviceId() })
-      .then((result) => autoSaveReadyClips(result))
+      .then((result) => {
+        autoSaveReadyClips(result);
+        scanPendingClips(result);
+      })
       .catch(() => undefined)
       .finally(() => {
         autoSaveScanInFlight = false;
@@ -1000,20 +1357,105 @@ export const api = new Proxy(rawApi, {
             const vid = youtubeId(String(args.url ?? ""));
             if (vid) extractFailedAt.delete(`${vid}|${Math.floor(at)}|${Math.ceil(at + 6)}|360`);
             await extractOnPhone(String(args.url ?? ""), at, at + 6, 360);
-          } else if (action === "createJob") {
-            const ranges = Array.isArray(args.ranges)
-              ? (args.ranges as { startSec: number; endSec: number }[])
-              : [];
-            for (const r of ranges) {
-              await extractOnPhone(
-                String(args.url ?? ""),
-                r.startSec,
-                r.endSec,
-                heightForQuality(args.quality),
+          } else if (action === "createJob" || action === "createUploadJob") {
+            if (action === "createJob") {
+              const ranges = Array.isArray(args.ranges)
+                ? (args.ranges as { startSec: number; endSec: number }[])
+                : [];
+              for (const r of ranges) {
+                await extractOnPhone(
+                  String(args.url ?? ""),
+                  r.startSec,
+                  r.endSec,
+                  heightForQuality(args.quality),
+                );
+              }
+            }
+            // Edited dub script known up front: phone-synthesize it
+            // before the job renders. Auto scripts are caught later
+            // by the watcher/listClips scan/processStep glue.
+            const lang = ttsLangForMode(args.audioMode);
+            if (lang)
+              await ensurePhoneTts(
+                ttsLinesFromDubScript(args.dubScript),
+                lang,
+                ttsGenderFromSettings(args.audioSettings),
               );
+          } else if (action === "previewDub") {
+            const lang = ttsLangForMode(args.mode);
+            if (lang) {
+              const gender = ttsGenderFromSettings(args.audioSettings);
+              const lines = Array.isArray(args.lines)
+                ? (args.lines as { text?: unknown }[])
+                : [];
+              if (lines.length > 0) {
+                await ensurePhoneTts(lines, lang, gender);
+              } else if (
+                typeof args.clipId === "number" &&
+                !(Array.isArray(args.sourceCues) && args.sourceCues.length > 0)
+              ) {
+                // Regenerate with the stored script: pre-generate it
+                // when it is already in the requested language. A
+                // mode switch re-derives the script server-side; that
+                // script is captured from the result below instead.
+                const data = (await callRaw("listClips", {}).catch(
+                  () => null,
+                )) as { clips?: ClipRowLike[] } | null;
+                const clip = (data?.clips ?? []).find(
+                  (c) => c.id === args.clipId,
+                );
+                if (clip && clip.audioMode === args.mode)
+                  await ensurePhoneTts(
+                    ttsLinesFromDubScript(clip.dubScript),
+                    lang,
+                    gender,
+                  );
+              }
+            }
+          } else if (action === "voiceSample") {
+            const lang = ttsLangForMode(args.lang);
+            if (lang)
+              await ensurePhoneTts(
+                [VOICE_SAMPLE_TEXT[lang]],
+                lang,
+                args.gender === "female" ? "female" : "male",
+              );
+          } else if (action === "rerenderClip") {
+            const argLang = ttsLangForMode(args.audioMode);
+            const argLines = ttsLinesFromDubScript(args.dubScript);
+            if (argLang && argLines.length > 0) {
+              await ensurePhoneTts(
+                argLines,
+                argLang,
+                ttsGenderFromSettings(args.audioSettings),
+              );
+            } else if (args.audioMode !== "original") {
+              // Script/mode inherited from the stored clip: look it
+              // up and pre-generate the effective dub lines. A mode
+              // switch without fresh lines invalidates the stored
+              // script server-side, so only reuse it when the mode
+              // is unchanged (or inherited).
+              const data = (await callRaw("listClips", {}).catch(
+                () => null,
+              )) as { clips?: ClipRowLike[] } | null;
+              const clip = (data?.clips ?? []).find(
+                (c) => c.id === args.clipId,
+              );
+              const lang = argLang ?? ttsLangForMode(clip?.audioMode);
+              if (clip && lang && (!argLang || clip.audioMode === args.audioMode))
+                await ensurePhoneTts(
+                  ttsLinesFromDubScript(clip.dubScript),
+                  lang,
+                  ttsGenderFromSettings(
+                    args.audioSettings ?? clip.audioSettings,
+                  ),
+                );
             }
           } else if (action === "processStep" || action === "retryJob") {
-            if (action === "retryJob") extractFailedAt.clear();
+            if (action === "retryJob") {
+              extractFailedAt.clear();
+              ttsFailedAt.clear();
+            }
             await ensureJobSegments(callRaw, args.jobId, args.clipId);
           }
         }
@@ -1104,10 +1546,32 @@ export const api = new Proxy(rawApi, {
       // A clip just became Ready (or the library just loaded):
       // copy every Ready clip to the phone gallery, once each.
       if (action === "listClips") { autoSaveReadyClips(result); scanPendingClips(result); }
-      if (action === "createJob" || action === "retryJob") {
+      if (action === "previewDub") {
+        // Script was derived server-side (translation/captions) and
+        // is only known now: phone-synthesize it in the background
+        // so the following createJob/rerender/processStep render
+        // finds WAVs. (On preview failure the server returns no
+        // script, so there is nothing to synthesize yet.)
+        const lang = ttsLangForMode(args.mode);
+        const script = (result as { script?: { text?: unknown }[] } | null)
+          ?.script;
+        if (lang && Array.isArray(script) && script.length > 0)
+          void ensurePhoneTts(
+            script,
+            lang,
+            ttsGenderFromSettings(args.audioSettings),
+          ).catch(() => undefined);
+      }
+      if (
+        action === "createJob" ||
+        action === "createUploadJob" ||
+        action === "duplicateJob" ||
+        action === "retryJob" ||
+        action === "rerenderClip"
+      ) {
         const res = result as { ok?: unknown; jobId?: unknown } | null;
-        reportDebug({ event: action === "createJob" ? "createJob-auto-glue" : "retryJob-glue", mode: args.mode ?? null, jobId: res?.jobId ?? args.jobId ?? null, ok: res?.ok ?? null, bridge: !!nativeBridge() });
-        watchJobRanges(callRaw, action === "createJob" ? res?.jobId : args.jobId);
+        reportDebug({ event: action === "createJob" ? "createJob-auto-glue" : action === "retryJob" ? "retryJob-glue" : `${action}-glue`, mode: args.mode ?? null, jobId: res?.jobId ?? args.jobId ?? null, ok: res?.ok ?? null, bridge: !!nativeBridge() });
+        watchJobRanges(callRaw, action === "retryJob" ? args.jobId : res?.jobId);
       }
       if (action === "processStep") {
         // Analyze may have just assigned auto ranges in this very step:

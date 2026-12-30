@@ -1416,6 +1416,9 @@ async function ensureDub(
     speed: opts.settings.speed,
     durationSec: duration,
     cacheDir: cacheDir(ctx),
+    // Lets dubVoice use phone-synthesized line audio (POST
+    // /phone-tts) for this device before server TTS fallbacks.
+    deviceId: job.deviceId ?? undefined,
   });
   if (!res.ok || !res.base64) {
     throw new Error(res.error ?? "Voice generation failed. Tap Retry.");
@@ -2403,7 +2406,46 @@ async function clipStep(
         if (!dubUrl && !dubBase64) throw new Error("The generated voice track could not be loaded. Tap Retry.");
       }
     } catch (e) {
-      const note = `${friendlyError(e instanceof Error ? e.message : "Voice generation failed.")} The clip was not rendered with the wrong audio — tap Retry to generate the ${audio.mode === "hindi" ? "Hindi" : "English"} voice again, or switch Audio to Original in the clip editor.`;
+      // Voice generation is flaky server-side (edge-tts close 1006 on
+      // Render): one failed dub must NOT terminally fail the clip.
+      // Stay in Making and let the next processStep retry — that
+      // also gives the phone time to upload its own TTS lines
+      // (POST /phone-tts), which dubVoice picks up first. Attempt
+      // count persists in dubNote (no schema change); a successful
+      // dub or the terminal note overwrites it, resetting the count.
+      // One ensureDub per step (not 3 in-step) keeps each step
+      // inside its time budget: dubVoice alone can take minutes
+      // across its per-line fallbacks.
+      const langLabel = audio.mode === "hindi" ? "Hindi" : "English";
+      const MAX_DUB_ATTEMPTS = 3;
+      const prevAttempt = Number(
+        /retrying \(attempt (\d+) of \d+\)/.exec(clip.dubNote ?? "")?.[1] ?? 0,
+      );
+      const attempt = (Number.isFinite(prevAttempt) ? prevAttempt : 0) + 1;
+      console.error(
+        `[dub] clip ${clip.id} ${langLabel} voice attempt ${attempt}/${MAX_DUB_ATTEMPTS} failed:`,
+        e instanceof Error ? e.message : e,
+      );
+      if (attempt < MAX_DUB_ATTEMPTS) {
+        const note = `Making ${langLabel} voice · retrying (attempt ${attempt} of ${MAX_DUB_ATTEMPTS}). The voice service hiccuped — trying again automatically. Keep the app open.`;
+        await db
+          .update(schema.clips)
+          .set({
+            status: "processing",
+            stage: `Making ${langLabel} voice`,
+            statusNote: note,
+            dubNote: note,
+            updatedAt: new Date(),
+          })
+          .where(eq(schema.clips.id, clip.id));
+        ctx.invalidateQueries();
+        // Backoff before the driver immediately calls the next step.
+        await new Promise((resolve) =>
+          setTimeout(resolve, Math.min(5000, 2000 * attempt)),
+        );
+        return step({ ok: true, done: false, note, clipId: clip.id });
+      }
+      const note = `The clip was not rendered with the wrong audio. Tap Retry to generate the ${langLabel} voice again, or switch Audio to Original in the clip editor.`;
       await db
         .update(schema.clips)
         .set({ dubNote: note, updatedAt: new Date() })
@@ -4413,6 +4455,7 @@ export const Actions = {
           speed: 1,
           durationSec: 3.5,
           cacheDir: cacheDir(ctx),
+          deviceId: args.deviceId,
         });
         if (!res.ok || !res.base64)
           return { ok: false, url: null, note: res.error ?? "Sample could not be made. Try again." };
@@ -4577,6 +4620,7 @@ export const Actions = {
           speed: settings.speed,
           durationSec: duration,
           cacheDir: cacheDir(ctx),
+          deviceId: args.deviceId,
         });
         if (!res.ok || !res.base64)
           return fail(res.error ?? "Voice generation failed. Tap Retry.");

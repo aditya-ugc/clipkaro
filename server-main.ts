@@ -1338,6 +1338,133 @@ async function handlePhoneCaptions(req: Request, url: URL): Promise<Response> {
   });
 }
 
+// ---------- phone-synthesized TTS ----------
+// edge-tts (hi-IN-MadhurNeural) dies with websocket close 1006 from
+// Render's datacenter IP, so the APK synthesizes each dub line with
+// the phone's own TTS engine and uploads the audio here:
+//   POST /phone-tts?deviceId=<id>&lang=hi|en&gender=male|female
+//        &hash=<sha256 hex>   raw body = wav or mp3 (cap 5MB)
+//   GET  /phone-tts?deviceId=<id>&hash=<sha256 hex> -> { ok, have }
+// hash = sha256(`${lang}|${gender}|${text}`) where text is the dub
+// line whitespace-collapsed + trimmed (max 320 chars) — the exact
+// normalisation privileged.ts dubVoice applies before hashing, so
+// the phone and the server agree without exchanging the script.
+// Stored device-scoped at <cacheDir>/phone-tts/<deviceId>/<hash>.<ext>
+// (atomic tmp+rename, JSON sidecar) for dubVoice to pick up FIRST,
+// before its gTTS / edge-tts server fallbacks.
+
+const PHONE_TTS_DIR = join(CACHE_DIR, "phone-tts");
+const PHONE_TTS_MAX_BYTES = 5 * 1024 * 1024;
+const PHONE_TTS_HASH_RE = /^[a-f0-9]{64}$/;
+const PHONE_TTS_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+// wav: RIFF....WAVE. mp3: ID3 tag or an MPEG frame sync
+// (0xFF, top 3 bits of byte 1 set, layer bits non-zero).
+function sniffPhoneTtsExt(bytes: Buffer): "wav" | "mp3" | null {
+  if (
+    bytes.length >= 12 &&
+    bytes.toString("ascii", 0, 4) === "RIFF" &&
+    bytes.toString("ascii", 8, 12) === "WAVE"
+  )
+    return "wav";
+  if (bytes.length >= 3 && bytes.toString("ascii", 0, 3) === "ID3")
+    return "mp3";
+  if (
+    bytes.length >= 2 &&
+    bytes[0] === 0xff &&
+    (bytes[1]! & 0xe0) === 0xe0 &&
+    (bytes[1]! & 0x06) !== 0
+  )
+    return "mp3";
+  return null;
+}
+
+function phoneTtsStatus(
+  deviceId: string,
+  hash: string,
+): { have: boolean; ext?: string; bytes: number } {
+  for (const ext of ["wav", "mp3"]) {
+    try {
+      const st = statSync(join(PHONE_TTS_DIR, deviceId, `${hash}.${ext}`));
+      if (st.isFile() && st.size >= 512)
+        return { have: true, ext, bytes: st.size };
+    } catch {
+      // not present under this extension
+    }
+  }
+  return { have: false, bytes: 0 };
+}
+
+async function handlePhoneTts(req: Request, url: URL): Promise<Response> {
+  const q = url.searchParams;
+  const deviceId = q.get("deviceId") ?? "";
+  const hash = q.get("hash") ?? "";
+  if (req.method === "GET") {
+    if (!DEVICE_ID_RE.test(deviceId) || !PHONE_TTS_HASH_RE.test(hash))
+      return json({ error: "Bad request." }, 400);
+    return json({ ok: true, ...phoneTtsStatus(deviceId, hash) });
+  }
+  if (req.method !== "POST") return json({ error: "Not found." }, 404);
+
+  const lang = q.get("lang") ?? "";
+  const gender = q.get("gender") ?? "";
+  if (
+    !DEVICE_ID_RE.test(deviceId) ||
+    !PHONE_TTS_HASH_RE.test(hash) ||
+    (lang !== "hi" && lang !== "en") ||
+    (gender !== "male" && gender !== "female")
+  )
+    return json({ error: "Bad phone-tts request." }, 400);
+
+  const bytes = await readBodyCapped(req, PHONE_TTS_MAX_BYTES);
+  if (bytes === null) return json({ error: "Voice audio is too large." }, 413);
+  if (bytes.length < 512) return json({ error: "Voice audio was empty." }, 400);
+  const ext = sniffPhoneTtsExt(bytes);
+  if (!ext)
+    return json({ error: "Voice audio must be wav or mp3." }, 400);
+
+  const dir = join(PHONE_TTS_DIR, deviceId);
+  atomicWriteFile(join(dir, `${hash}.${ext}`), bytes);
+  // One canonical file per hash: drop a stale copy under the other
+  // extension so dubVoice never picks the older synthesis.
+  try {
+    unlinkSync(join(dir, `${hash}.${ext === "wav" ? "mp3" : "wav"}`));
+  } catch {
+    // none stored under the other extension
+  }
+  atomicWriteFile(
+    join(dir, `${hash}.json`),
+    JSON.stringify({
+      deviceId,
+      lang,
+      gender,
+      hash,
+      ext,
+      bytes: bytes.length,
+      updatedAt: Date.now(),
+    }),
+  );
+  // Best-effort TTL sweep of this device's dir (lines are cheap to
+  // re-synthesize on the phone; Render disk is not a vault).
+  try {
+    const now = Date.now();
+    for (const name of readdirSync(dir)) {
+      try {
+        const p = join(dir, name);
+        if (now - statSync(p).mtimeMs > PHONE_TTS_TTL_MS) unlinkSync(p);
+      } catch {
+        // best effort
+      }
+    }
+  } catch {
+    // best effort
+  }
+  console.log(
+    `[phone-tts] ${lang}/${gender} ${hash.slice(0, 12)}… ${ext} ${bytes.length}B stored`,
+  );
+  return json({ ok: true, have: true, ext, bytes: bytes.length });
+}
+
 // Phone extraction diagnostics (no personal data): APK + api.ts glue
 // POST attempt results; parent reads GET to see the real phone test.
 // Persisted as JSON lines in <cacheDir>/phone-debug.log (rotated to
@@ -1447,8 +1574,9 @@ const server = Bun.serve({
         return json({
           ok: true,
           service: "clipkaro",
-          version: "phone-segment-v9",
+          version: "phone-segment-v10",
           phoneCaptions: true,
+          phoneTts: true,
           phoneDebugPersist: true,
           clipRetention: "no-ttl",
           clipAutoSaveToPhone: "v2-mediastore-retry",
@@ -1486,6 +1614,7 @@ const server = Bun.serve({
         return handlePhoneSegment(req, url);
       if (pathname === "/phone-captions")
         return handlePhoneCaptions(req, url);
+      if (pathname === "/phone-tts") return handlePhoneTts(req, url);
       if (pathname === "/phone-debug") return handlePhoneDebug(req, url);
       if (pathname.startsWith("/blobs/") && (req.method === "GET" || req.method === "HEAD")) {
         const key = pathname

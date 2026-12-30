@@ -8299,9 +8299,9 @@ function ClipCard({
       {clip.statusNote && (
         <p
           className={`mx-3 mb-3 rounded-xl px-2.5 py-2 text-[11px] leading-snug ${
-            clip.status === "ready"
-              ? "bg-[var(--surface-2)] text-[var(--dim)]"
-              : "bg-[var(--alert)]/10 text-[var(--alert)]"
+            clip.status === "needs_attention" || clip.status === "failed"
+              ? "bg-[var(--alert)]/10 text-[var(--alert)]"
+              : "bg-[var(--surface-2)] text-[var(--dim)]"
           }`}
         >
           {clip.statusNote}
