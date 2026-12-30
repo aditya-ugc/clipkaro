@@ -2047,6 +2047,12 @@ const CAPTION_DEFAULTS: Record<string, CaptionDefaults> = {
   "shadow-3d": { fontSize: 68, color: "#FFFFFF", highlight: "#FFD54F", bg: false, position: "bottom", customY: 0.78, font: "bold", wordsPerLine: 4 },
   "clean-pop": { fontSize: 54, color: "#FFFFFF", highlight: "#2dd4bf", bg: false, position: "bottom", customY: 0.82, font: "clean", wordsPerLine: 6 },
   "meme-pop": { fontSize: 72, color: "#FFFFFF", highlight: "#FFFFFF", bg: false, position: "top", customY: 0.12, font: "bold", wordsPerLine: 5 },
+  "royal-gold": { fontSize: 66, color: "#FFD54F", highlight: "#FFFFFF", bg: false, position: "bottom", customY: 0.78, font: "serif", wordsPerLine: 4 },
+  "mint-fresh": { fontSize: 60, color: "#6EE7B7", highlight: "#FFFFFF", bg: true, position: "bottom", customY: 0.78, font: "carlito", wordsPerLine: 4 },
+  "sunset-pop": { fontSize: 68, color: "#FF9F43", highlight: "#FF5C8A", bg: false, position: "bottom", customY: 0.78, font: "baloo", wordsPerLine: 3 },
+  "sky-bold": { fontSize: 66, color: "#7DD3FC", highlight: "#FFE600", bg: false, position: "middle", customY: 0.55, font: "grotesk", wordsPerLine: 3 },
+  "pink-pop": { fontSize: 66, color: "#FF7EB6", highlight: "#FFFFFF", bg: false, position: "bottom", customY: 0.78, font: "rounded", wordsPerLine: 4 },
+  "script-pop": { fontSize: 64, color: "#FFFFFF", highlight: "#2dd4bf", bg: false, position: "bottom", customY: 0.78, font: "script", wordsPerLine: 4 },
 };
 
 function parseCaptionSettings(raw: string, template: string): CaptionSettings {
@@ -2363,6 +2369,12 @@ function buildAss(
     mukta: { name: "Noto Sans", scaleX: 96, italic: 0 },
     narrow: { name: "Liberation Sans", scaleX: 82, italic: 0 },
     grotesk: { name: "Liberation Sans", scaleX: 104, italic: 0 },
+    serif: { name: "DejaVu Serif", scaleX: 100, italic: 0 },
+    carlito: { name: "Carlito", scaleX: 100, italic: 0 },
+    caladea: { name: "Caladea", scaleX: 100, italic: 0 },
+    gothic: { name: "URW Gothic", scaleX: 100, italic: 0 },
+    script: { name: "Z003", scaleX: 110, italic: -1 },
+    "typewriter-font": { name: "Nimbus Mono PS", scaleX: 100, italic: 0 },
   };
   const fontChoice = fontByChoice[cs.font] ?? fontByChoice.bold!;
   const hasDeva = cues.some((c) => /[\u0900-\u097F]/.test(c.text));
@@ -2397,12 +2409,16 @@ function buildAss(
     borderStyle === 3 ? boxColour : assColor(cs.stroke || "#000000");
   // No shadow behind an opaque box: it reads as a second offset copy of
   // the text ("double text" in the user's clip).
+  // Stroke slider = outline only. Shadow stays 0 (it read as a
+  // second offset copy) except the styles that ARE shadow/glow.
   const shadow =
     borderStyle === 3
       ? 0
       : template === "shadow-3d"
         ? Math.round(7 * scale)
-        : Math.round(2 * scale);
+        : template === "glitch" || template === "neon-pop" || template === "ice-pop"
+          ? Math.round(2 * scale)
+          : 0;
   const backColour = "&H30000000";
   const spacing = template === "pixel-pop" || template === "typewriter" ? 2 : 0;
   const primary = assColor(cs.color);
@@ -2458,7 +2474,7 @@ function buildAss(
   const templateUpper = [
     "bold-yellow", "neon-gaming", "violet-pop", "beast-pop", "box-pop",
     "neon-pop", "comic-pop", "fire-pop", "ice-pop", "outline",
-    "shadow-3d", "meme-pop", "glitch", "bubble",
+    "shadow-3d", "meme-pop", "glitch", "bubble", "royal-gold", "mint-fresh", "sunset-pop", "sky-bold", "pink-pop",
   ].includes(template);
   const upper =
     cs.capitals === "all" ? true : cs.capitals === "spoken" ? false : templateUpper;

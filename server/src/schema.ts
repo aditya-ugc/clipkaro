@@ -55,6 +55,12 @@ export const CAPTION_TEMPLATES = [
   "shadow-3d",
   "clean-pop",
   "meme-pop",
+  "royal-gold",
+  "mint-fresh",
+  "sunset-pop",
+  "sky-bold",
+  "pink-pop",
+  "script-pop",
 ] as const;
 export type CaptionTemplate = (typeof CAPTION_TEMPLATES)[number];
 

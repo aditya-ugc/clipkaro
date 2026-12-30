@@ -247,6 +247,12 @@ const CAPTION_TEMPLATES: {
   { value: "neon-gaming", label: "Neon Gaming", desc: "Teal and blue, made for gaming clips", defaults: { fontSize: 66, color: "#2dd4bf", highlight: "#60a5fa", bg: true, position: "bottom", customY: 0.78, font: "bold", wordsPerLine: 4 }, sampleClass: "font-extrabold uppercase text-[#2dd4bf]", sampleHighlight: "text-[#60a5fa]" },
   { value: "hindi", label: "Hindi Captions", desc: "Devanagari captions for Hindi speech", defaults: { fontSize: 60, color: "#FFFFFF", highlight: "#FFD54F", bg: true, position: "bottom", customY: 0.78, font: "bold", wordsPerLine: 5 }, sampleClass: "font-bold text-white", sampleHighlight: "text-[#FFD54F]" },
   { value: "boxed", label: "Boxed Subtitle", desc: "Classic subtitle box, always readable", defaults: { fontSize: 50, color: "#FFFFFF", highlight: "#FFE600", bg: true, position: "bottom", customY: 0.82, font: "clean", wordsPerLine: 6 }, sampleClass: "font-semibold text-white", sampleHighlight: "text-[#FFE600]" },
+  { value: "royal-gold", label: "Royal Gold", desc: "Gold words, white punch", defaults: { fontSize: 66, color: "#FFD54F", highlight: "#FFFFFF", bg: false, position: "bottom", customY: 0.78, font: "serif", wordsPerLine: 4 }, sampleClass: "font-extrabold uppercase text-[#FFD54F]", sampleHighlight: "text-white" },
+  { value: "mint-fresh", label: "Mint Fresh", desc: "Mint words on dark box", defaults: { fontSize: 60, color: "#6EE7B7", highlight: "#FFFFFF", bg: true, position: "bottom", customY: 0.78, font: "carlito", wordsPerLine: 4 }, sampleClass: "font-extrabold uppercase text-[#6EE7B7]", sampleHighlight: "text-white" },
+  { value: "sunset-pop", label: "Sunset Pop", desc: "Orange words, pink punch", defaults: { fontSize: 68, color: "#FF9F43", highlight: "#FF5C8A", bg: false, position: "bottom", customY: 0.78, font: "baloo", wordsPerLine: 3 }, sampleClass: "font-extrabold uppercase text-[#FF9F43]", sampleHighlight: "text-[#FF5C8A]" },
+  { value: "sky-bold", label: "Sky Bold", desc: "Sky blue, clean and big", defaults: { fontSize: 66, color: "#7DD3FC", highlight: "#FFE600", bg: false, position: "middle", customY: 0.55, font: "grotesk", wordsPerLine: 3 }, sampleClass: "font-extrabold uppercase text-[#7DD3FC]", sampleHighlight: "text-[#FFE600]" },
+  { value: "pink-pop", label: "Pink Pop", desc: "Pink words, white punch", defaults: { fontSize: 66, color: "#FF7EB6", highlight: "#FFFFFF", bg: false, position: "bottom", customY: 0.78, font: "rounded", wordsPerLine: 4 }, sampleClass: "font-extrabold uppercase text-[#FF7EB6]", sampleHighlight: "text-white" },
+  { value: "script-pop", label: "Script Pop", desc: "Handwritten script words", defaults: { fontSize: 64, color: "#FFFFFF", highlight: "#2dd4bf", bg: false, position: "bottom", customY: 0.78, font: "script", wordsPerLine: 4 }, sampleClass: "font-bold italic text-white", sampleHighlight: "text-[#2dd4bf]" },
 ];
 
 const CAPTION_BASE: CaptionSettings = {
@@ -268,7 +274,7 @@ const CAPTION_BASE: CaptionSettings = {
 const UPPER_TEMPLATES = [
   "bold-yellow", "neon-gaming", "violet-pop", "beast-pop", "box-pop",
   "neon-pop", "comic-pop", "fire-pop", "ice-pop", "outline",
-  "shadow-3d", "meme-pop", "glitch", "bubble",
+  "shadow-3d", "meme-pop", "glitch", "bubble", "royal-gold", "mint-fresh", "sunset-pop", "sky-bold", "pink-pop",
 ];
 
 function captionDefaults(template: CaptionTemplate): CaptionSettings {
@@ -905,7 +911,7 @@ function Segmented<T extends string>({
           type="button"
           aria-pressed={value === opt.value}
           onClick={() => onChange(opt.value)}
-          className={`flex min-w-0 items-center justify-center gap-1 whitespace-nowrap rounded-xl px-0.5 py-2.5 text-[13px] font-semibold transition active:scale-[0.98] ${
+          className={`flex min-h-[44px] min-w-0 items-center justify-center gap-1 rounded-xl px-2 py-2 text-center text-[13px] font-semibold leading-tight transition active:scale-[0.98] ${
             value === opt.value ? "bg-[var(--accent)] text-[var(--on-accent)]" : "text-[var(--dim)]"
           }`}
         >
@@ -1849,9 +1855,13 @@ function CaptionSample({
           : Math.max(10, Math.min(17, settings.fontSize / 4.4)),
         color: settings.color,
         backgroundColor: boxBg,
-        textShadow: settings.bg
-          ? "none"
-          : `${strokePx}px ${strokePx}px 0 ${settings.stroke}, ${-strokePx / 2}px 0 0 ${settings.stroke}`,
+        // Real outline (stroke), never an offset shadow.
+        WebkitTextStroke: settings.bg ? undefined : `${strokePx}px ${settings.stroke}`,
+        paintOrder: "stroke fill",
+        textShadow:
+          template === "shadow-3d" && !settings.bg
+            ? `${strokePx}px ${strokePx}px 0 rgba(0,0,0,0.75)`
+            : "none",
       }}
     >
       {words.map((w, i) => (
@@ -2515,11 +2525,13 @@ function DraggableBox({
   // 18px dot then ends exactly at the box edge, so a box clamped to
   // the frame edge keeps its dots fully visible inside the frame's
   // overflow-hidden clip instead of half-escaping the container.
+  // 44px touch targets fully INSIDE the box corners (simple to grab
+  // on a phone, never clipped by the frame edge).
   const corners: { id: BoxCorner; name: string; className: string; cursor: string }[] = [
-    { id: "nw", name: "top-left", className: "left-0 top-0 -translate-x-1/4 -translate-y-1/4", cursor: "cursor-nwse-resize" },
-    { id: "ne", name: "top-right", className: "right-0 top-0 translate-x-1/4 -translate-y-1/4", cursor: "cursor-nesw-resize" },
-    { id: "sw", name: "bottom-left", className: "bottom-0 left-0 -translate-x-1/4 translate-y-1/4", cursor: "cursor-nesw-resize" },
-    { id: "se", name: "bottom-right", className: "bottom-0 right-0 translate-x-1/4 translate-y-1/4", cursor: "cursor-nwse-resize" },
+    { id: "nw", name: "top-left", className: "left-0 top-0", cursor: "cursor-nwse-resize" },
+    { id: "ne", name: "top-right", className: "right-0 top-0", cursor: "cursor-nesw-resize" },
+    { id: "sw", name: "bottom-left", className: "bottom-0 left-0", cursor: "cursor-nesw-resize" },
+    { id: "se", name: "bottom-right", className: "bottom-0 right-0", cursor: "cursor-nwse-resize" },
   ];
   return (
     <div
@@ -2567,7 +2579,7 @@ function DraggableBox({
       }}
     >
       <span
-        className="pointer-events-none absolute left-1 top-1 z-[1] whitespace-nowrap rounded px-1.5 py-0.5 text-[10px] font-extrabold tracking-wide text-[#071426]"
+        className="pointer-events-none absolute left-1/2 top-1 z-[1] -translate-x-1/2 whitespace-nowrap rounded px-1.5 py-0.5 text-[10px] font-extrabold tracking-wide text-[#071426]"
         style={{ backgroundColor: color }}
       >
         {label}
@@ -2581,10 +2593,10 @@ function DraggableBox({
           onPointerMove={move}
           onPointerUp={end}
           onPointerCancel={end}
-          className={`absolute z-[2] flex h-9 w-9 touch-none items-center justify-center rounded-full ${corner.className} ${corner.cursor}`}
+          className={`absolute z-[2] flex h-11 w-11 touch-none items-center justify-center rounded-full ${corner.className} ${corner.cursor}`}
         >
           <span
-            className="block h-[18px] w-[18px] rounded-full border-[3px] bg-[#071426] shadow-[0_2px_8px_rgba(0,0,0,0.6)]"
+            className="block h-[22px] w-[22px] rounded-full border-[3px] bg-white shadow-[0_2px_8px_rgba(0,0,0,0.6)]"
             style={{ borderColor: color }}
             aria-hidden
           />
@@ -2682,7 +2694,6 @@ function BoxEditor({
   const showSplit = ["split", "cam_top", "gaming_pro", "gaming", "reaction_split", "two_cams", "square"].includes(layout);
   const showOrder = ["split", "cam_top", "gaming_pro", "gaming", "reaction_split", "big_cam", "side_cam"].includes(layout);
   const isPip = ["circle_cam", "cam_box", "free_cam", "gaming_pip"].includes(layout);
-  const [fineOpen, setFineOpen] = useState(false);
   const orderLabels: [string, string] =
     layout === "side_cam"
       ? ["Game left", "Cam left"]
@@ -2881,76 +2892,6 @@ function BoxEditor({
               />
             </>
           )}
-          {(showSplit || isPip || layout === "full_cam") && (
-            <div className="mt-4">
-              <button
-                type="button"
-                aria-expanded={fineOpen}
-                onClick={() => setFineOpen((o) => !o)}
-                className="flex w-full items-center justify-between rounded-2xl bg-[var(--bg)] px-4 py-3 text-left text-sm font-extrabold active:scale-[0.99]"
-              >
-                Fine-tune size and position
-                <ChevronDown className={`h-5 w-5 text-[var(--dim)] transition ${fineOpen ? "rotate-180" : ""}`} aria-hidden />
-              </button>
-              {fineOpen && (
-                <div className="mt-3 space-y-3">
-                  {showSplit && (
-                    <SliderRow
-                      label="Top part height"
-                      value={settings.split}
-                      min={0.3}
-                      max={0.8}
-                      step={0.01}
-                      format={(v) => `${Math.round(v * 100)}%`}
-                      onChange={(split) => set({ split })}
-                    />
-                  )}
-                  {isPip && (
-                    <>
-                      <SliderRow
-                        label="Facecam size"
-                        value={settings.pipSize}
-                        min={0.2}
-                        max={0.55}
-                        step={0.01}
-                        format={(v) => `${Math.round(v * 100)}%`}
-                        onChange={(pipSize) => set({ pipSize })}
-                      />
-                      <SliderRow
-                        label="Facecam left to right"
-                        value={settings.pipX}
-                        min={0}
-                        max={1}
-                        step={0.01}
-                        format={(v) => `${Math.round(v * 100)}%`}
-                        onChange={(pipX) => set({ pipX })}
-                      />
-                      <SliderRow
-                        label="Facecam top to bottom"
-                        value={settings.pipY}
-                        min={0}
-                        max={1}
-                        step={0.01}
-                        format={(v) => `${Math.round(v * 100)}%`}
-                        onChange={(pipY) => set({ pipY })}
-                      />
-                    </>
-                  )}
-                  {layout === "full_cam" && (
-                    <SliderRow
-                      label="Game inset size"
-                      value={settings.pipSize}
-                      min={0.2}
-                      max={0.55}
-                      step={0.01}
-                      format={(v) => `${Math.round(v * 100)}%`}
-                      onChange={(pipSize) => set({ pipSize })}
-                    />
-                  )}
-                </div>
-              )}
-            </div>
-          )}
         </div>
       </div>
     </div>
@@ -2978,6 +2919,12 @@ const CAPTION_FONTS: { value: string; label: string; className: string }[] = [
   { value: "marker", label: "Marker", className: "font-bold italic" },
   { value: "narrow", label: "Narrow", className: "font-bold tracking-tighter" },
   { value: "grotesk", label: "Grotesk", className: "font-semibold" },
+  { value: "serif", label: "Serif Bold", className: "font-serif font-extrabold" },
+  { value: "carlito", label: "Carlito", className: "font-bold" },
+  { value: "caladea", label: "Caladea", className: "font-serif font-bold" },
+  { value: "gothic", label: "Gothic", className: "font-extrabold tracking-wide" },
+  { value: "script", label: "Script", className: "font-bold italic" },
+  { value: "typewriter-font", label: "Typewriter", className: "font-mono font-semibold" },
 ];
 
 function ColorDots({
@@ -3340,9 +3287,14 @@ function StylePreview({
               ),
               color: settings.color,
               backgroundColor: boxBg,
-              textShadow: settings.bg
-                ? "none"
-                : `${Math.max(1, settings.strokePct / 12)}px ${Math.max(1, settings.strokePct / 12)}px 0 ${settings.stroke}`,
+              WebkitTextStroke: settings.bg
+                ? undefined
+                : `${Math.max(0.5, settings.strokePct / 12)}px ${settings.stroke}`,
+              paintOrder: "stroke fill",
+              textShadow:
+                template === "shadow-3d" && !settings.bg
+                  ? "2px 2px 0 rgba(0,0,0,0.75)"
+                  : "none",
             }}
           >
             {chunk.map((w, i) => (
@@ -3604,10 +3556,22 @@ function TemplatesBar({
         layout: currentLayout,
         settings: currentSettings,
       }),
-    onSuccess: () => {
+    onSuccess: (res) => {
+      try {
+        const raw = JSON.parse(localStorage.getItem("clipkaro-templates") ?? "[]") as Template[];
+        raw.unshift({
+          id: res.id ?? -Date.now(),
+          name: name.trim() || (kind === "layout" ? "My layout" : "My captions"),
+          kind,
+          layout: currentLayout ?? null,
+          settings: currentSettings,
+          createdAt: new Date().toISOString(),
+        } as Template);
+        localStorage.setItem("clipkaro-templates", JSON.stringify(raw.slice(0, 60)));
+      } catch { /* server copy still saved */ }
       setName("");
       invalidate();
-      showNotice("Template saved. Reuse it on any future clip.");
+      showNotice("Template saved. Reuse it on any future clip, even after restarting the app.");
     },
     onError: () => showNotice("Template could not be saved. Try again."),
   });
@@ -3621,13 +3585,31 @@ function TemplatesBar({
   });
   const remove = useMutation({
     mutationFn: (id: number) => api.deleteTemplate({ id }),
-    onSuccess: () => {
+    onSuccess: (_res, id) => {
+      try {
+        const raw = JSON.parse(localStorage.getItem("clipkaro-templates") ?? "[]") as Template[];
+        localStorage.setItem("clipkaro-templates", JSON.stringify(raw.filter((t) => t.id !== id)));
+      } catch { /* ignore */ }
       invalidate();
       showNotice("Template deleted.");
     },
     onError: () => showNotice("Delete failed. Try again."),
   });
-  const mine = (templatesQuery.data?.templates ?? []).filter((t) => t.kind === kind);
+  // Local mirror: saved templates survive app exit/restart even if
+  // the free server disk was wiped; server copy is the shared one.
+  const localMine = ((): Template[] => {
+    try {
+      const raw = JSON.parse(localStorage.getItem("clipkaro-templates") ?? "[]") as Template[];
+      return raw.filter((t) => t.kind === kind);
+    } catch { return []; }
+  })();
+  const serverMine = (templatesQuery.data?.templates ?? []).filter((t) => t.kind === kind);
+  const mine = [
+    ...serverMine,
+    ...localMine.filter(
+      (l) => !serverMine.some((t) => t.name === l.name && t.settings === l.settings),
+    ),
+  ];
   return (
     <div className="mt-4 rounded-3xl bg-[var(--bg)] p-4">
       <p className="font-[family-name:var(--font-display)] text-sm font-bold">My templates</p>
@@ -3912,7 +3894,11 @@ function CreateTab({
   const isLive = !file && probe.isLive;
   const durationSec = file ? fileDuration : probe.durationSec;
   const realFrameUrl = file ? fileFrame : probe.frameUrl;
-  const thumbnailUrl = file ? fileFrame : probe.thumbnailUrl;
+  const instantThumb =
+    !file && parsed.ok && parsed.platform === "youtube"
+      ? `https://i.ytimg.com/vi/${parsed.normalizedUrl.match(/([A-Za-z0-9_-]{11})(?:[?&#]|$)/)?.[1] ?? ""}/hqdefault.jpg`
+      : null;
+  const thumbnailUrl = file ? fileFrame : (probe.thumbnailUrl ?? instantThumb);
   const filmstripFrame =
     !file && !isLive && mode === "manual" && frames.length > 0
       ? frames.reduce(
@@ -3926,12 +3912,16 @@ function CreateTab({
   // only as a last resort the thumbnail (labelled as such).
   // Only show the sharp frame when it belongs to the current moment;
   // a stale frame from a previous moment must not sit under the boxes.
+  const autoStart = durationSec
+    ? Math.min(Math.max(30, Math.round(durationSec * 0.1)), Math.max(0, durationSec - 20))
+    : 60;
+  const momentStart = mode === "auto" ? autoStart : rangeStart;
   const sharpFrameUrl =
     !file &&
     !isLive &&
     layoutFrame.url &&
     layoutFrame.atSec !== null &&
-    Math.abs(layoutFrame.atSec - rangeStart) <= 3
+    Math.abs(layoutFrame.atSec - momentStart) <= 3
       ? layoutFrame.url
       : null;
   const frameUrl =
@@ -4031,7 +4021,7 @@ function CreateTab({
             author: meta.author ?? p.author,
             thumbnailUrl: meta.thumbnailBase64
               ? `data:${meta.thumbnailMimeType ?? "image/jpeg"};base64,${meta.thumbnailBase64}`
-              : p.thumbnailUrl,
+              : (meta.thumbnailUrl ?? p.thumbnailUrl),
             linkCheckedSec: p.linkCheckedSec ?? Math.max(1, Math.round((Date.now() - started) / 1000)),
           }));
         })
@@ -4076,7 +4066,7 @@ function CreateTab({
             error: "The link check timed out. You can still continue — details load while clips are made.",
           }));
         });
-    }, 120);
+    }, 0);
     return () => {
       clearTimeout(debounce);
       clearInterval(timer);
@@ -4336,20 +4326,27 @@ function CreateTab({
   // When the picked range settles, load its preview (debounced so dragging
   // the edges does not spam requests).
   useEffect(() => {
-    if (step !== 2 || mode !== "manual" || isLive || windowStart === null) return;
+    if (isLive) return;
+    if (mode === "auto") {
+      if (step !== 2 && step !== 3) return;
+      const t = setTimeout(() => loadPreview(autoStart, autoStart + 15), 250);
+      return () => clearTimeout(t);
+    }
+    if (step !== 2 || windowStart === null) return;
     const t = setTimeout(() => loadPreview(rangeStart, rangeEnd), 250);
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [step, mode, isLive, windowStart, rangeStart, file, fileVideoUrl]);
+  }, [step, mode, isLive, windowStart, rangeStart, autoStart, file, fileVideoUrl]);
 
   // Keep the sharp layout frame at the clip start as the user adjusts.
   useEffect(() => {
-    if (mode !== "manual" || isLive || file || windowStart === null) return;
+    if (isLive || file) return;
+    if (mode === "manual" && windowStart === null) return;
     if (step !== 2 && step !== 3) return;
-    const t = setTimeout(() => loadLayoutFrame(rangeStart), step === 3 ? 0 : 350);
+    const t = setTimeout(() => loadLayoutFrame(momentStart), step === 3 ? 0 : 350);
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [step, mode, isLive, file, windowStart, rangeStart]);
+  }, [step, mode, isLive, file, windowStart, rangeStart, autoStart]);
 
   // Autoplay the preview (muted, inline) as soon as it is ready.
   useEffect(() => {
@@ -4389,7 +4386,7 @@ function CreateTab({
   const togglePreviewPlay = () => {
     const v = previewVideoRef.current;
     if (preview.status !== "ready" || !v) {
-      loadPreview(rangeStart, rangeEnd, preview.status === "error");
+      loadPreview(momentStart, momentStart + 15, preview.status === "error");
       return;
     }
     if (v.paused) void v.play().catch(() => setPlaying(false));
@@ -4816,13 +4813,13 @@ function CreateTab({
                   </button>
                 )}
               </div>
-              {(probe.thumbnailUrl || probe.frameUrl) && (
+              {(thumbnailUrl || probe.frameUrl) && (
                 <figure className="mt-4">
                   <div className="relative aspect-video w-full overflow-hidden rounded-3xl border border-[var(--border)] bg-black">
                     <img
-                      src={probe.thumbnailUrl ?? probe.frameUrl ?? undefined}
+                      src={thumbnailUrl ?? probe.frameUrl ?? undefined}
                       alt={
-                        probe.thumbnailUrl
+                        thumbnailUrl
                           ? `Full thumbnail of ${probe.title ?? "this video"}`
                           : `Frame from ${probe.title ?? "this video"}`
                       }
@@ -4853,7 +4850,7 @@ function CreateTab({
                   )}
                 </figure>
               )}
-              {!probe.thumbnailUrl && !probe.frameUrl && probe.title && (
+              {!thumbnailUrl && !probe.frameUrl && probe.title && (
                 <p className="mt-3 flex flex-wrap items-center gap-2 text-sm">
                   <span className="rounded-md border border-[var(--border)] px-2 py-0.5 font-mono text-[11px] font-bold">
                     {probe.isLive ? "LIVE" : "VIDEO"}
@@ -5131,6 +5128,42 @@ function CreateTab({
                       Auto uses most-replayed data, chapters and caption density to
                       find the strongest moments fast.
                     </p>
+                    <div className="relative mt-4 aspect-video w-full overflow-hidden rounded-2xl bg-black">
+                      {preview.url && preview.status === "ready" ? (
+                        <video
+                          key={preview.key}
+                          ref={previewVideoRef}
+                          src={preview.url}
+                          playsInline
+                          muted={muted}
+                          loop
+                          autoPlay
+                          preload="auto"
+                          aria-label="Auto moment preview video"
+                          className="absolute inset-0 h-full w-full object-cover"
+                          onPlay={() => setPlaying(true)}
+                          onPause={() => setPlaying(false)}
+                          onClick={togglePreviewPlay}
+                        />
+                      ) : (
+                        <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 px-6 text-center">
+                          {preview.status === "error" ? (
+                            <>
+                              <p className="text-sm font-bold text-white">{preview.error}</p>
+                              <button type="button" onClick={() => loadPreview(autoStart, autoStart + 15, true)} className="rounded-full bg-[var(--accent)] px-4 py-2 text-sm font-extrabold text-white active:scale-95">Retry preview</button>
+                            </>
+                          ) : (
+                            <span className="inline-flex items-center gap-2 rounded-full bg-black/75 px-3 py-1.5 text-xs font-bold text-white">
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
+                              Loading video preview{preview.elapsed > 1 ? ` · ${preview.elapsed}s` : "..."}
+                            </span>
+                          )}
+                        </div>
+                      )}
+                      <span className="absolute bottom-3 left-3 rounded-full bg-black/70 px-3 py-1 text-xs font-bold text-white">
+                        Preview at {fmtTime(autoStart)} · auto-detect runs on this frame
+                      </span>
+                    </div>
                     <div className="mt-4 grid grid-cols-2 gap-4">
                       <div>
                         <p className="mb-2 font-[family-name:var(--font-display)] text-sm font-bold">Clip length</p>
@@ -5966,19 +5999,10 @@ function CreateTab({
               frameKind={frameKind}
               detection={detection}
               onResetAuto={resetToAuto}
-              frameLoading={
-                !file && !isLive && mode === "manual" &&
-                layoutFrame.status === "loading"
-              }
-              frameTargetSec={
-                !file && !isLive && mode === "manual"
-                  ? Math.round(rangeStart)
-                  : null
-              }
+              frameLoading={!file && !isLive && layoutFrame.status === "loading"}
+              frameTargetSec={!file && !isLive ? Math.round(momentStart) : null}
               onRetryFrame={
-                !file && !isLive && mode === "manual"
-                  ? () => loadLayoutFrame(rangeStart, true)
-                  : undefined
+                !file && !isLive ? () => loadLayoutFrame(momentStart, true) : undefined
               }
             />
 
@@ -6039,7 +6063,7 @@ function CreateTab({
                       ]}
                     />
                     <p className="mt-1.5 text-xs text-[var(--dim)]">
-                      Move it with “Fine-tune size and position” above.
+                      Drag the blue CAM box on the frame above to move it.
                     </p>
                   </div>
                 )}
@@ -6098,7 +6122,7 @@ function CreateTab({
                 <span className="text-sm font-extrabold">
                   Saved layouts
                   <span className="block text-xs font-semibold text-[var(--dim)]">
-                    Reuse a layout you saved before
+                    Frame layout + caption style together. Saved on this phone and server — survives restart.
                   </span>
                 </span>
                 <ChevronDown className={`h-5 w-5 shrink-0 text-[var(--dim)] transition ${templatesOpen ? "rotate-180" : ""}`} aria-hidden />
@@ -6108,13 +6132,26 @@ function CreateTab({
                   <button
                     type="button"
                     onClick={() => {
-                      const name = `${layoutLabel(layout)} layout`;
+                      const name = `${layoutLabel(layout)} + ${captionTemplateLabel(captionTemplate)}`;
+                      const combined = JSON.stringify({
+                        v: 2,
+                        layoutSettings,
+                        captionTemplate,
+                        captionSettings,
+                        hookTemplate,
+                        hookSettings,
+                      });
+                      try {
+                        const raw = JSON.parse(localStorage.getItem("clipkaro-templates") ?? "[]") as Template[];
+                        raw.unshift({ id: -Date.now(), name, kind: "layout", layout, settings: combined, createdAt: new Date().toISOString() } as Template);
+                        localStorage.setItem("clipkaro-templates", JSON.stringify(raw.slice(0, 60)));
+                      } catch { /* server save below */ }
                       void api
                         .saveTemplate({
                           name,
                           kind: "layout",
                           layout,
-                          settings: JSON.stringify(layoutSettings),
+                          settings: combined,
                         })
                         .then(() => {
                           queryClient.invalidateQueries({ queryKey: ["templates"] });
@@ -6129,13 +6166,40 @@ function CreateTab({
                   <TemplatesBar
                     kind="layout"
                     currentLayout={layout}
-                    currentSettings={JSON.stringify(layoutSettings)}
+                    currentSettings={JSON.stringify({
+                      v: 2,
+                      layoutSettings,
+                      captionTemplate,
+                      captionSettings,
+                      hookTemplate,
+                      hookSettings,
+                    })}
                     showNotice={showNotice}
                     onApply={(t) => {
                       if (t.layout) pickLayout(t.layout);
                       boxesTouchedRef.current = true;
-                      setLayoutSettings(parseLayoutSettings(t.settings));
-                      showNotice(`Applied template "${t.name}".`);
+                      try {
+                        const data = JSON.parse(t.settings) as {
+                          v?: number;
+                          layoutSettings?: LayoutSettings;
+                          captionTemplate?: CaptionTemplate;
+                          captionSettings?: CaptionSettings;
+                          hookTemplate?: CaptionTemplate;
+                          hookSettings?: CaptionSettings;
+                        };
+                        if (data.v === 2 && data.layoutSettings) {
+                          setLayoutSettings(parseLayoutSettings(JSON.stringify(data.layoutSettings)));
+                          if (data.captionTemplate) setCaptionTemplate(data.captionTemplate);
+                          if (data.captionSettings) setCaptionSettings(data.captionSettings);
+                          if (data.hookTemplate) setHookTemplate(data.hookTemplate);
+                          if (data.hookSettings) setHookSettings(data.hookSettings);
+                        } else {
+                          setLayoutSettings(parseLayoutSettings(t.settings));
+                        }
+                      } catch {
+                        setLayoutSettings(parseLayoutSettings(t.settings));
+                      }
+                      showNotice(`Applied "${t.name}" — layout and captions set.`);
                     }}
                   />
                 </div>
@@ -6901,9 +6965,11 @@ function FixCaptionsEditor({
                   fontSize: Math.max(11, Math.min(19, captionSettings.fontSize / 3.8)),
                   color: captionSettings.color,
                   backgroundColor: captionSettings.bg ? "rgba(0,0,0,0.72)" : undefined,
-                  textShadow: captionSettings.bg
-                    ? "none"
-                    : `2px 2px 0 ${captionSettings.stroke}`,
+                  WebkitTextStroke: captionSettings.bg
+                    ? undefined
+                    : `${Math.max(0.5, captionSettings.strokePct / 12)}px ${captionSettings.stroke}`,
+                  paintOrder: "stroke fill",
+                  textShadow: "none",
                 }}
               >
                 {upper ? currentCue.text.toUpperCase() : currentCue.text}

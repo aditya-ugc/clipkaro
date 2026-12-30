@@ -418,21 +418,29 @@ async function ensureJobSegments(
         c.endSec > c.startSec &&
         youtubeId(c.sourceUrl),
     );
-    // Focus clip first, then the rest in background order.
+    // Only the clip this step will render is awaited. Awaiting ALL
+    // auto clips (3 x 45s at 720p) before the first render step
+    // starved the step machine and the server then hit the YouTube
+    // block error. The rest extract in the background (deduped).
     clips.sort((a, b) =>
       a.id === clipId ? -1 : b.id === clipId ? 1 : a.id - b.id,
     );
-    for (const clip of clips) {
-      const ok = await extractOnPhone(
+    const focus = clips[0];
+    if (!focus) return;
+    for (const clip of clips.slice(1)) {
+      void extractOnPhone(
         clip.sourceUrl,
         clip.startSec!,
         clip.endSec!,
         heightForQuality(clip.quality),
-      );
-      // Focus clip failed: let the server step run anyway (it returns
-      // the honest error / retry state). Others keep extracting.
-      if (!ok && clip.id === clipId) return;
+      ).catch(() => undefined);
     }
+    await extractOnPhone(
+      focus.sourceUrl,
+      focus.startSec!,
+      focus.endSec!,
+      heightForQuality(focus.quality),
+    );
   } catch {
     // Glue must never break the step machine.
   }
@@ -892,7 +900,8 @@ export const api = new Proxy(rawApi, {
                 heightForQuality(args.quality),
               );
             }
-          } else if (action === "processStep") {
+          } else if (action === "processStep" || action === "retryJob") {
+            if (action === "retryJob") extractFailedAt.clear();
             await ensureJobSegments(callRaw, args.jobId, args.clipId);
           }
         }

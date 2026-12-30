@@ -354,6 +354,65 @@ function hookAndCaptionHeuristic(prompt: string): { hook: string; caption: strin
   return { hook, caption };
 }
 
+// Facecam auto-detect heuristic (no vision model on this server):
+// decode the frame to 160x90 raw pixels with ffmpeg, find the densest
+// skin-tone cluster in a corner/side region, and box it as CAM.
+// Falls back (throw) when no clear cluster exists.
+async function detectFacecamHeuristic(images: unknown[]): Promise<unknown> {
+  const img = images[0] as { dataBase64?: string } | undefined;
+  if (!img?.dataBase64) throw new Error("No frame image.");
+  const bytes = Buffer.from(img.dataBase64, "base64");
+  const W = 160, H = 90;
+  const proc = Bun.spawn(
+    ["ffmpeg", "-v", "error", "-i", "pipe:0", "-vf", `scale=${W}:${H}`, "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"],
+    { stdin: "pipe", stdout: "pipe", stderr: "ignore" },
+  );
+  proc.stdin.write(bytes);
+  await proc.stdin.end();
+  const raw = new Uint8Array(await new Response(proc.stdout).arrayBuffer());
+  if (raw.length < W * H * 3) throw new Error("Frame decode failed.");
+  const skin = new Uint8Array(W * H);
+  for (let i = 0; i < W * H; i++) {
+    const r = raw[i * 3]!, g = raw[i * 3 + 1]!, b = raw[i * 3 + 2]!;
+    // Classic skin rule (works across Indian skin tones in webcam light)
+    skin[i] = r > 60 && g > 30 && b > 15 && r > g && r > b && r - b > 18 && Math.abs(r - g) > 8 ? 1 : 0;
+  }
+  // Score candidate corner/side windows by skin density.
+  const candidates = [
+    { x: 0.72, y: 0.02, w: 0.26, h: 0.42 }, { x: 0.02, y: 0.02, w: 0.26, h: 0.42 },
+    { x: 0.72, y: 0.54, w: 0.26, h: 0.42 }, { x: 0.02, y: 0.54, w: 0.26, h: 0.42 },
+    { x: 0.78, y: 0.02, w: 0.2, h: 0.32 }, { x: 0.02, y: 0.02, w: 0.2, h: 0.32 },
+    { x: 0.68, y: 0.0, w: 0.32, h: 0.55 }, { x: 0.0, y: 0.0, w: 0.32, h: 0.55 },
+  ];
+  let best: { box: typeof candidates[0]; density: number } | null = null;
+  for (const c of candidates) {
+    let hit = 0, total = 0;
+    for (let y = Math.floor(c.y * H); y < (c.y + c.h) * H; y++)
+      for (let x = Math.floor(c.x * W); x < (c.x + c.w) * W; x++) {
+        total++; hit += skin[y * W + x]!;
+      }
+    const density = total ? hit / total : 0;
+    if (!best || density > best.density) best = { box: c, density };
+  }
+  if (!best || best.density < 0.045)
+    return {
+      faceFound: false, camBox: null,
+      gameBox: { x: 0, y: 0, w: 1, h: 1 },
+      suggestedLayout: "split", confidence: 0.3,
+      note: "No clear facecam found in this frame. CAM box placed in the corner — drag it to adjust.",
+    };
+  const cam = best.box;
+  const game = cam.x > 0.5
+    ? { x: 0, y: 0, w: Math.max(0.5, cam.x - 0.01), h: 1 }
+    : { x: cam.x + cam.w + 0.01, y: 0, w: Math.max(0.5, 1 - cam.x - cam.w - 0.01), h: 1 };
+  return {
+    faceFound: true, camBox: cam, gameBox: game,
+    suggestedLayout: "split",
+    confidence: Math.min(0.9, 0.45 + best.density * 2),
+    note: `Facecam auto-detected in the ${cam.x > 0.5 ? "right" : "left"} ${cam.y > 0.4 ? "bottom" : "top"} of the frame. Drag boxes to fine-tune.`,
+  };
+}
+
 async function inferenceComplete(
   promptInput: unknown,
   opts?: { images?: unknown[]; schema?: unknown; timeout_secs?: number },
@@ -364,7 +423,7 @@ async function inferenceComplete(
   // Vision (detectLayout): no model on this server. Throwing makes the
   // caller return its own fallback boxes + "drag them to adjust" note.
   if (opts?.images && opts.images.length > 0)
-    throw new Error("Vision auto-detect is not available on this server.");
+    return detectFacecamHeuristic(opts.images);
   if (/Translate each numbered spoken line/i.test(prompt))
     return translateLinesHeuristic(prompt);
   if (/punchy hook title/i.test(prompt) || /SEO caption/i.test(prompt))
@@ -1368,7 +1427,7 @@ const server = Bun.serve({
         return json({
           ok: true,
           service: "clipkaro",
-          version: "phone-segment-v6",
+          version: "phone-segment-v7",
           phoneCaptions: true,
           phoneDebugPersist: true,
           clipRetention: "no-ttl",
