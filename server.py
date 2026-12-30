@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """clipkaro standalone server — FastAPI + yt-dlp + ffmpeg. One container."""
-import asyncio, hashlib, json, os, re, shutil, subprocess, time, uuid
+import asyncio, hashlib, json, logging, os, re, shutil, subprocess, time, uuid
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("clipkaro")
 from pathlib import Path
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
@@ -17,10 +19,85 @@ app = FastAPI(title="clipkaro")
 JOBS = {}
 SEM = asyncio.Semaphore(2)
 
-def ytdlp_args():
-    a = ["yt-dlp", "--no-warnings", "--no-playlist"]
+# YouTube often bot-blocks datacenter IPs (e.g. Render) for some player
+# clients but not others, so every yt-dlp call retries across clients.
+# None = yt-dlp default client mix (best formats when it works).
+YT_CLIENTS = [None, "android_vr", "tv", "mweb", "ios", "web_safari"]
+YT_BLOCKED_MSG = ("YouTube is blocking this server right now. "
+                  "Try again in a minute, or upload the video from your phone.")
+
+def is_youtube(url):
+    return bool(re.search(r"(youtube\.com|youtu\.be|youtube-nocookie\.com)", url or "", re.I))
+
+def yt_video_id(url):
+    m = re.search(r"(?:youtu\.be/|youtube\.com/(?:watch\?v=|shorts/|live/|embed/|v/))([A-Za-z0-9_-]{11})", url or "")
+    return m.group(1) if m else None
+
+def ytdlp_args(client=None):
+    # deno ships in the Docker image (node also accepted) so yt-dlp-ejs can
+    # solve YouTube n/signature JS challenges.
+    a = ["yt-dlp", "--no-warnings", "--no-playlist",
+         "--js-runtimes", "deno", "--js-runtimes", "node",
+         "--retries", "3", "--fragment-retries", "3", "--extractor-retries", "2",
+         "--socket-timeout", "30"]
     if INSECURE: a.append("--no-check-certificates")
+    cookies = os.environ.get("YTDLP_COOKIES_FILE", "")
+    if cookies and os.path.exists(cookies): a += ["--cookies", cookies]
+    ea = []
+    if client: ea.append(f"player_client={client}")
+    po = os.environ.get("YTDLP_PO_TOKEN", "")
+    if po: ea.append(f"po_token={po}")
+    if ea: a += ["--extractor-args", "youtube:" + ";".join(ea)]
     return a
+
+async def ytdlp_run(url, extra, timeout=120, check=None):
+    """Run yt-dlp, retrying across YouTube player clients on failure.
+    extra = args before the URL. check(rc, out, err) -> bool success override.
+    Returns last (rc, out, err). Raw errors are logged, never shown to users."""
+    clients = YT_CLIENTS if is_youtube(url) else [None]
+    rc, out, err = 1, "", ""
+    for client in clients:
+        try:
+            rc, out, err = await run(ytdlp_args(client) + extra + [url], timeout)
+        except HTTPException:
+            log.warning("yt-dlp timeout client=%s url=%s", client or "default", url)
+            rc, out, err = 1, "", "timeout"
+            continue
+        ok = check(rc, out, err) if check else rc == 0
+        if ok:
+            if client: log.info("yt-dlp ok via client=%s url=%s", client, url)
+            return rc, out, err
+        log.warning("yt-dlp fail client=%s rc=%s url=%s err=%s",
+                    client or "default", rc, url, (err or "").strip()[-300:])
+    return rc, out, err
+
+async def yt_oembed_fallback(url):
+    """Last-resort probe: oEmbed title/channel/thumbnail (+ duration scrape)
+    so the user can still pick a moment when extraction is blocked."""
+    vid = yt_video_id(url)
+    if not vid: return None
+    import urllib.request, urllib.parse
+    def fetch(u):
+        req = urllib.request.Request(u, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=15) as r: return r.read().decode(errors="ignore")
+    try:
+        oe = json.loads(await asyncio.to_thread(
+            fetch, "https://www.youtube.com/oembed?format=json&url=" +
+            urllib.parse.quote(f"https://www.youtube.com/watch?v={vid}", safe="")))
+    except Exception as e:
+        log.warning("oEmbed fallback failed for %s: %s", vid, e)
+        return None
+    duration = None
+    try:
+        html = await asyncio.to_thread(fetch, f"https://www.youtube.com/watch?v={vid}")
+        m = re.search(r'"lengthSeconds":"(\d+)"', html)
+        if m: duration = int(m.group(1))
+    except Exception:
+        pass
+    return {"url": url, "title": oe.get("title"), "channel": oe.get("author_name"),
+            "duration": duration, "duration_text": fmt_dur(duration) if duration else "",
+            "thumbnail": oe.get("thumbnail_url") or f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
+            "is_live": False, "width": None, "height": None, "limited": True}
 
 async def run(cmd, timeout=600):
     p = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
@@ -47,8 +124,13 @@ def fmt_dur(s):
 @app.post("/api/probe")
 async def probe(req: Request):
     url = clean_url((await req.json()).get("url", ""))
-    rc, out, err = await run(ytdlp_args() + ["-j", url], 120)
-    if rc != 0: raise HTTPException(400, "Could not read this link. " + err.strip().splitlines()[-1][:200] if err.strip() else "Could not read this link.")
+    rc, out, err = await ytdlp_run(url, ["-j", "--ignore-no-formats-error"], 60,
+                                   check=lambda rc, out, err: rc == 0 and bool(out.strip()))
+    if rc != 0 or not out.strip():
+        fb = await yt_oembed_fallback(url)
+        if fb: return fb
+        raise HTTPException(400, YT_BLOCKED_MSG if is_youtube(url) else
+                            "Could not read this link. Check the link and try again, or upload the video from your phone.")
     d = json.loads(out)
     return {"url": url, "title": d.get("title"), "channel": d.get("channel") or d.get("uploader"),
             "duration": d.get("duration"), "duration_text": fmt_dur(d.get("duration")),
@@ -91,15 +173,18 @@ async def download_segment(url, start, end, height, dest):
         if rc != 0: raise HTTPException(500, "Could not cut this part.")
         return dest
     sec = f"*{int(start//60)}:{int(start%60):02d}-{int(end//60)}:{int(end%60):02d}"
-    rc, err = 1, ""
-    for h in dict.fromkeys([height, 480, 360]):
+    # Format selector already falls back to smaller/muxed formats, so try
+    # each player client at the wanted height, then once more capped at 360.
+    for h in dict.fromkeys([height, 360]):
         fmt = f"bv*[height<={h}]+ba/b[height<={h}]/b"
-        rc, _, err = await run(ytdlp_args() + ["--download-sections", sec, "-f", fmt,
-                                               "--merge-output-format", "mp4", "-o", str(dest), url], 900)
+        rc, _, err = await ytdlp_run(url, ["--download-sections", sec, "-f", fmt,
+                                           "--merge-output-format", "mp4", "-o", str(dest)], 600,
+                                     check=lambda rc, out, err: rc == 0 and dest.exists())
         if rc == 0 and dest.exists(): break
         dest.unlink(missing_ok=True)
-    if rc != 0 or not dest.exists():
-        raise HTTPException(502, "Download failed (source may be throttling). Try again in a minute.")
+    if not dest.exists():
+        raise HTTPException(502, YT_BLOCKED_MSG if is_youtube(url) else
+                            "Download failed. Try again in a minute, or upload the video from your phone.")
     return dest
 
 def cache_key(*parts):
@@ -196,8 +281,9 @@ async def captions(req: Request):
     vtt = DATA / "cache" / f"{key}.vtt"
     if not vtt.exists():
         tmp = DATA / "cache" / key
-        rc, _, err = await run(ytdlp_args() + ["--skip-download", "--write-auto-subs", "--write-subs",
-                                               "--sub-langs", langs, "--sub-format", "vtt", "-o", str(tmp), url], 180)
+        await ytdlp_run(url, ["--skip-download", "--ignore-no-formats-error", "--write-auto-subs", "--write-subs",
+                              "--sub-langs", langs, "--sub-format", "vtt", "-o", str(tmp)], 90,
+                        check=lambda rc, out, err: bool(sorted(DATA.glob(f"cache/{key}*.vtt"))))
         found = sorted(DATA.glob(f"cache/{key}*.vtt"))
         if found: found[0].rename(vtt)
     if not vtt.exists():
@@ -607,7 +693,8 @@ async def render_job(job_id, spec):
                     "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(out)]
             rc, _, err = await run(cmd, 900)
             if rc != 0 or not out.exists():
-                raise HTTPException(500, "Render failed. " + err.strip().splitlines()[-1][:200] if err.strip() else "Render failed.")
+                log.warning("render failed: %s", (err or "").strip()[-500:])
+                raise HTTPException(500, "Render failed. Try again, or pick a shorter moment.")
             meta = clips_meta()
             entry = {"id": job_id, "device": device, "title": spec.get("title") or "clipkaro clip",
                      "file": f"/media/clips/{device}/{out_name}", "duration": round(dur, 1),
@@ -619,7 +706,8 @@ async def render_job(job_id, spec):
         except HTTPException as e:
             job.update(status="error", error=e.detail)
         except Exception as e:
-            job.update(status="error", error=str(e)[:300])
+            log.exception("render job failed")
+            job.update(status="error", error="Something went wrong making this clip. Try again in a minute.")
 
 @app.post("/api/render")
 async def render(req: Request):
@@ -767,10 +855,17 @@ async def probe_cached(url):
     hit = PROBE_CACHE.get(url)
     if hit and time.time() - hit[0] < 3600: return hit[1]
     try:
-        rc, out, err = await run(ytdlp_args() + ["-j", url], 120)
+        rc, out, err = await ytdlp_run(url, ["-j", "--ignore-no-formats-error"], 60,
+                                       check=lambda rc, out, err: rc == 0 and bool(out.strip()))
     except FileNotFoundError:
         raise HTTPException(502, "Video reader unavailable on server.")
-    if rc != 0: raise HTTPException(400, "Could not read this link.")
+    if rc != 0 or not out.strip():
+        fb = await yt_oembed_fallback(url)
+        if fb:
+            d = {"title": fb["title"], "duration": fb["duration"], "chapters": []}
+            PROBE_CACHE[url] = (time.time(), d)
+            return d
+        raise HTTPException(400, YT_BLOCKED_MSG if is_youtube(url) else "Could not read this link.")
     d = json.loads(out)
     PROBE_CACHE[url] = (time.time(), d)
     if len(PROBE_CACHE) > 50: PROBE_CACHE.pop(next(iter(PROBE_CACHE)))
@@ -781,9 +876,10 @@ async def fetch_caption_lines(url):
     vtt = DATA / "cache" / f"{key}.vtt"
     if not vtt.exists():
         tmp = DATA / "cache" / key
-        await run(ytdlp_args() + ["--skip-download", "--write-auto-subs", "--write-subs",
-                                  "--sub-langs", "en-orig,hi-orig,en,hi",
-                                  "--sub-format", "vtt", "-o", str(tmp), url], 180)
+        await ytdlp_run(url, ["--skip-download", "--ignore-no-formats-error", "--write-auto-subs", "--write-subs",
+                              "--sub-langs", "en-orig,hi-orig,en,hi",
+                              "--sub-format", "vtt", "-o", str(tmp)], 90,
+                        check=lambda rc, out, err: bool(sorted(DATA.glob(f"cache/{key}*.vtt"))))
         found = sorted(DATA.glob(f"cache/{key}*.vtt"))
         if found: found[0].rename(vtt)
     if not vtt.exists(): return []
