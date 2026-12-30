@@ -1875,8 +1875,7 @@ async function analyzeStep(
     analyzeError &&
     streamUrls.length === 0 &&
     job.platform === "youtube" &&
-    !job.isLive &&
-    (durationSec || job.mode === "manual")
+    !job.isLive
   ) {
     const vid = job.sourceUrl.match(
       /(?:youtu\.be\/|youtube\.com\/(?:watch\?[^#]*v=|shorts\/|live\/|embed\/|v\/))([A-Za-z0-9_-]{11})/,
@@ -1930,6 +1929,11 @@ async function analyzeStep(
     let spawned = 0;
     for (const clip of jobClips) {
       if (clip.status === "ready") continue;
+      if (hardBlocked && job.platform === "youtube" && !job.isLive) {
+        await db.update(schema.clips).set({ status: "processing", stage: "Getting video from your phone", statusNote: "YouTube blocks this server, so your phone is sending this part. Keep the app open...", updatedAt: new Date() }).where(eq(schema.clips.id, clip.id));
+        spawned += 1;
+        continue;
+      }
       if (hardBlocked) {
         await failClip(ctx, clip.id, analyzeError);
         continue;
@@ -2091,6 +2095,12 @@ async function analyzeStep(
       },
     ];
   } else {
+    if (!durationSec && job.platform === "youtube" && !job.isLive) {
+      // Blocked analyze + unknown length: still pick provisional
+      // moments so the phone can extract them; never terminal-fail
+      // a YouTube VOD before phone extraction had its chance.
+      durationSec = Math.max(600, job.clipLengthSec * job.clipCount * 4);
+    }
     if (!durationSec) {
       const note =
         analyzeError ??
@@ -2705,7 +2715,7 @@ async function clipStep(
     // A clip must never die on the first 403, throttle or dropped segment.
     const audioErr = /sound track|came out silent/i.test(err);
     const blockedErr = /blocking|not arrived from your phone|bot/i.test(err) || audioErr;
-    if (job.platform !== "upload" && clip.attempts < (audioErr ? 5 : blockedErr ? 8 : 7)) {
+    if (job.platform !== "upload" && clip.attempts < (audioErr ? 20 : blockedErr ? 60 : 7)) {
       if (!hasPhoneMarker)
         await db
           .update(schema.jobs)
