@@ -15,7 +15,7 @@
 
 import { definePrivilegedContracts, definePrivilegedHandlers, z } from "@hatch/space-sdk";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -809,11 +809,112 @@ const FAST_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36";
 
 function youtubeVideoId(url: string): string | null {
+  if (url.startsWith("phone://")) {
+    const id = url.slice("phone://".length).split(/[/?#]/)[0] ?? "";
+    return /^[A-Za-z0-9_-]{11}$/.test(id) ? id : null;
+  }
   return (
     url.match(
       /(?:youtu\.be\/|youtube\.com\/(?:watch\?[^#]*v=|shorts\/|live\/|embed\/|v\/))([A-Za-z0-9_-]{11})/,
     )?.[1] ?? null
   );
+}
+
+// ---------- phone-uploaded segments ----------
+// YouTube bot-blocks video download from datacenter IPs (Render), but
+// the user's phone IP is not blocked. The APK extracts the needed
+// segment on-device (Innertube + ranged sidx download) and uploads the
+// video+audio tracks to POST /phone-segment (server-main.ts), which
+// stores them under <cacheDir>/phone-segments/ with a JSON sidecar:
+// { videoId, deviceId, startSec, endSec, segStartSec, segEndSec,
+//   audioSegStartSec, height, videoFile, audioFile, createdAt }.
+// segStartSec is the first DASH segment's start (<= startSec), so
+// offset = startSec - segStartSec trims to the exact moment, exactly
+// like downloadRangedTrack's offsetSec. Preview/fetch/render/layout
+// check here FIRST; server download stays as fallback (browser users).
+export interface PhoneSegment {
+  videoPath: string;
+  audioPath: string | null;
+  offsetSec: number;
+  audioOffsetSec: number;
+  height: number;
+  segStartSec: number;
+  segEndSec: number;
+}
+
+export function findPhoneSegment(
+  cacheDir: string,
+  videoId: string | null,
+  startSec: number,
+  endSec: number,
+): PhoneSegment | null {
+  if (!videoId) return null;
+  const dir = join(cacheDir, "phone-segments");
+  let names: string[];
+  try {
+    names = readdirSync(dir).filter((n) => n.endsWith(".json"));
+  } catch {
+    return null;
+  }
+  let best: (PhoneSegment & { createdAt: number }) | null = null;
+  for (const name of names) {
+    try {
+      const meta = JSON.parse(readFileSync(join(dir, name), "utf8")) as {
+        videoId?: string;
+        segStartSec?: number;
+        segEndSec?: number;
+        audioSegStartSec?: number;
+        height?: number;
+        videoFile?: string;
+        audioFile?: string | null;
+        createdAt?: number;
+      };
+      if (meta.videoId !== videoId) continue;
+      const segStart = Number(meta.segStartSec);
+      const segEnd = Number(meta.segEndSec);
+      if (!Number.isFinite(segStart) || !Number.isFinite(segEnd)) continue;
+      // Must cover the whole requested window (small tolerance: the
+      // last DASH segment may end a hair before endSec).
+      if (segStart > startSec + 0.6 || segEnd < endSec - 0.6) continue;
+      if (!meta.videoFile || meta.videoFile.includes("/") || meta.videoFile.includes(".."))
+        continue;
+      const videoPath = join(dir, meta.videoFile);
+      if (!existsSync(videoPath) || statSync(videoPath).size < 10000) continue;
+      let audioPath: string | null = null;
+      if (
+        meta.audioFile &&
+        !meta.audioFile.includes("/") &&
+        !meta.audioFile.includes("..")
+      ) {
+        const p = join(dir, meta.audioFile);
+        if (existsSync(p) && statSync(p).size > 1000) audioPath = p;
+      }
+      const cand = {
+        videoPath,
+        audioPath,
+        offsetSec: Math.max(0, startSec - segStart),
+        audioOffsetSec: Math.max(
+          0,
+          startSec - (Number.isFinite(Number(meta.audioSegStartSec))
+            ? Number(meta.audioSegStartSec)
+            : segStart),
+        ),
+        height: Number(meta.height) || 0,
+        segStartSec: segStart,
+        segEndSec: segEnd,
+        createdAt: Number(meta.createdAt) || 0,
+      };
+      if (
+        !best ||
+        cand.height > best.height ||
+        (cand.height === best.height && cand.createdAt > best.createdAt)
+      )
+        best = cand;
+    } catch {
+      // skip unreadable sidecar
+    }
+  }
+  return best;
 }
 
 async function fetchTextCapped(
@@ -3140,6 +3241,38 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
           };
         }
       }
+      // Phone-uploaded segment first (server IP is bot-blocked).
+      const phone = findPhoneSegment(
+        args.cacheDir, youtubeVideoId(args.url), args.startSec, args.endSec,
+      );
+      if (phone) {
+        const mux = await run(
+          "ffmpeg",
+          [
+            "-hide_banner", "-loglevel", "error",
+            "-ss", String(phone.offsetSec), "-t", String(wantDur),
+            "-i", phone.videoPath,
+            ...(phone.audioPath
+              ? ["-ss", String(phone.audioOffsetSec), "-t", String(wantDur), "-i", phone.audioPath]
+              : []),
+            "-map", "0:v:0",
+            "-map", phone.audioPath ? "1:a:0" : "0:a?",
+            "-c", "copy", "-avoid_negative_ts", "make_zero",
+            "-movflags", "+faststart", "-y", outPath,
+          ],
+          { timeoutMs: 30000 },
+        );
+        const probed = mux.code === 0 ? await probe(outPath) : null;
+        if (probed && probed.durationSec >= Math.min(3, wantDur - 2)) {
+          console.log(`[fetchSegment] phone ${Date.now() - started}ms`);
+          return {
+            ok: true, error: null, path: outPath,
+            sizeBytes: statSync(outPath).size,
+            width: probed.width, height: probed.height,
+            durationSec: probed.durationSec, fromCache: true,
+          };
+        }
+      }
       const ytdlp = await ensureYtDlp(args.cacheDir);
       // One quality attempt, parallel clients, hard budget: segment
       // download must fail honestly within ~60s, never hang.
@@ -3261,7 +3394,27 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
       let audioPath: string | null = null;
       let audioOffsetSec = 0;
       let liveOffsetSec: number | null = null;
-      if (args.isLive && args.urls.length > 0) {
+      // Phone-uploaded segment first: urls may carry a phone://<videoId>
+      // marker (actions prepends it for YouTube jobs). Server download
+      // is bot-blocked on datacenter IPs; the phone segment is not.
+      const phoneUrl = args.urls.find((u) => u.startsWith("phone://"));
+      const phone = !args.isLive
+        ? findPhoneSegment(
+            args.cacheDir,
+            phoneUrl ? youtubeVideoId(phoneUrl) : null,
+            args.chunkStartSec,
+            args.chunkEndSec,
+          )
+        : null;
+      if (phone) {
+        segmentPath = phone.videoPath;
+        audioPath = phone.audioPath;
+        audioOffsetSec = phone.audioOffsetSec;
+        liveOffsetSec = phone.offsetSec;
+        console.log(
+          `[renderClip] phone segment h=${phone.height} offset=${phone.offsetSec.toFixed(2)}`,
+        );
+      } else if (args.isLive && args.urls.length > 0) {
         const dl = await downloadLiveChunk(
           args.urls[0]!,
           args.liveEdgeSq,
@@ -3276,9 +3429,10 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
         if (!dl.ok || !dl.path) return fail(dl.error ?? "Live capture failed.");
         segmentPath = dl.path;
         liveOffsetSec = dl.offsetSec;
-      } else if (args.urls.length > 0) {
+      } else if (args.urls.some((u) => !u.startsWith("phone://"))) {
         const dl = await downloadChunkToFile(
-          args.urls, args.chunkStartSec, args.chunkEndSec,
+          args.urls.filter((u) => !u.startsWith("phone://")),
+          args.chunkStartSec, args.chunkEndSec,
           args.cacheDir, `chunk-${Date.now()}.mp4`,
         );
         if (!dl.ok || !dl.path) return fail(`${dl.error ?? "Segment download failed."} [${dl.debug ?? ""}]`);
@@ -3291,7 +3445,11 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
         writeFileSync(segmentPath, Buffer.from(args.segmentBase64, "base64"));
       }
       if (!existsSync(segmentPath))
-        return fail("The cached source segment is missing. Tap Retry to download it again.");
+        return fail(
+          phoneUrl
+            ? "The video segment has not arrived from your phone yet. Keep the app open and tap Retry."
+            : "The cached source segment is missing. Tap Retry to download it again.",
+        );
       const src = await probe(segmentPath);
       if (!src) return fail("The source segment could not be read. Tap Retry.");
       const W = args.quality === "hd" ? 1080 : 720;
@@ -4018,17 +4176,16 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
       const dur = Math.min(15, Math.max(2, args.endSec - args.startSec));
       mkdirSync(args.cacheDir, { recursive: true });
       const stamp = `${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
-      const build = async (urls: string[]): Promise<Buffer | null> => {
-        const dl = await downloadChunkToFile(
-          urls, args.startSec, args.startSec + dur, args.cacheDir,
-          `preview-chunk-${stamp}.mp4`,
-        );
-        if (!dl.ok || !dl.path) {
-          console.log(`[previewSegment] download fail: ${dl.error ?? ""} [${dl.debug ?? ""}]`);
-          return null;
-        }
+      const buildFrom = async (dl: {
+        path: string;
+        audioPath: string | null;
+        offsetSec: number;
+        audioOffsetSec: number;
+      }): Promise<Buffer | null> => {
         const outPath = join(args.cacheDir, `preview-${stamp}.mp4`);
-        const copy = await run("ffmpeg", [
+        // Stream-copy cannot trim to the exact moment; only use it when
+        // the segment already starts at the picked second.
+        const copy = dl.offsetSec > 0.4 ? { code: 1 } : await run("ffmpeg", [
           "-hide_banner", "-loglevel", "error",
           "-i", dl.path,
           ...(dl.audioPath ? ["-i", dl.audioPath] : []),
@@ -4065,11 +4222,41 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
         const bytes = readFileSync(outPath);
         return bytes.length >= 10000 ? bytes : null;
       };
+      const build = async (urls: string[]): Promise<Buffer | null> => {
+        const dl = await downloadChunkToFile(
+          urls, args.startSec, args.startSec + dur, args.cacheDir,
+          `preview-chunk-${stamp}.mp4`,
+        );
+        if (!dl.ok || !dl.path) {
+          console.log(`[previewSegment] download fail: ${dl.error ?? ""} [${dl.debug ?? ""}]`);
+          return null;
+        }
+        return buildFrom({
+          path: dl.path,
+          audioPath: dl.audioPath,
+          offsetSec: dl.offsetSec,
+          audioOffsetSec: dl.audioOffsetSec,
+        });
+      };
       // Hard budget ~25s total: preview must play or fail honestly,
-      // never spin. Cached URLs first, one fresh resolve retry.
-      let urls = args.streamUrls.filter(Boolean);
+      // never spin. Phone-uploaded segment first (server IP is
+      // bot-blocked), then cached URLs, one fresh resolve retry.
+      let urls = args.streamUrls.filter((u) => u && !u.startsWith("phone://"));
       let bytes: Buffer | null = null;
-      if (urls.length > 0)
+      const phone = findPhoneSegment(
+        args.cacheDir, youtubeVideoId(args.url), args.startSec, args.startSec + dur,
+      );
+      if (phone)
+        bytes = await withTimeout(
+          buildFrom({
+            path: phone.videoPath,
+            audioPath: phone.audioPath,
+            offsetSec: phone.offsetSec,
+            audioOffsetSec: phone.audioOffsetSec,
+          }),
+          15000, null,
+        );
+      if (!bytes && urls.length > 0)
         bytes = await withTimeout(build(urls), 12000, null);
       if (!bytes && Date.now() - started < 8000) {
         const ytdlp = await ensureYtDlp(args.cacheDir).catch(() => null);
@@ -4210,9 +4397,32 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
       };
       // Stream frame raced at 12s; storyboard/thumbnail fallback
       // guarantees a frame so boxes can always be placed.
-      let urls = args.streamUrls.filter(Boolean);
+      let urls = args.streamUrls.filter((u) => u && !u.startsWith("phone://"));
       let bytes: Buffer | null = null;
       let debug = "stream";
+      // Phone-uploaded segment: sharp real frame, no server download.
+      const phone = findPhoneSegment(
+        args.cacheDir, youtubeVideoId(args.url), args.atSec, args.atSec + 1,
+      );
+      if (phone) {
+        const framePath = join(args.cacheDir, `layout-frame-${stamp}.jpg`);
+        const fr = await run("ffmpeg", [
+          "-hide_banner", "-loglevel", "error",
+          "-ss", String(Math.max(0, phone.offsetSec + 0.4)),
+          "-i", phone.videoPath,
+          "-frames:v", "1",
+          "-vf", "scale='min(1280,iw)':-2:flags=bilinear",
+          "-q:v", "3",
+          "-y", framePath,
+        ], { timeoutMs: 10000 });
+        if (fr.code === 0 && existsSync(framePath)) {
+          const b = readFileSync(framePath);
+          if (b.length > 2000) {
+            bytes = b;
+            debug = "phone-segment";
+          }
+        }
+      }
       // Storyboard joins the race after 4s so a slow stream grab
       // never leaves the layout screen spinning. With no cached
       // stream URLs it is the primary path (no resolve wait).
@@ -4223,13 +4433,14 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
         if (sb && sb.length > 2000) debug = "storyboard-race";
         return sb;
       })();
-      bytes =
-        urls.length > 0
-          ? await Promise.race([
-              withTimeout(grab(urls), 12000, null),
-              storyboardDelayed,
-            ])
-          : await storyboardDelayed;
+      if (!bytes)
+        bytes =
+          urls.length > 0
+            ? await Promise.race([
+                withTimeout(grab(urls), 12000, null),
+                storyboardDelayed,
+              ])
+            : await storyboardDelayed;
       if ((!bytes || bytes.length < 5000) && Date.now() - started < 6000) {
         const ytdlp = await ensureYtDlp(args.cacheDir).catch(() => null);
         if (ytdlp) {

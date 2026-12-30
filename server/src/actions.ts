@@ -1807,13 +1807,40 @@ async function analyzeStep(ctx: Ctx, job: JobRow): Promise<StepResult> {
             sourceAuthor: info.uploader ?? job.sourceAuthor,
             sourceDurationSec: durationSec,
             thumbnailBlobKey,
+            isLive: info.isLive,
             updatedAt: new Date(),
           })
           .where(eq(schema.jobs.id, job.id));
+        job = { ...job, isLive: info.isLive };
       }
     } catch (e) {
       if (!(e instanceof Error && e.message === "__cached__"))
         analyzeError = friendlyError(e instanceof Error ? e.message : "Could not read this link.");
+    }
+  }
+
+  // Phone-segment path: server download is bot-blocked, but the APK
+  // extracts the segment on-device and uploads it. If we know the
+  // duration (or the user picked manual ranges), moments can be picked
+  // now and rendering uses the phone segment (phone:// marker).
+  if (
+    analyzeError &&
+    streamUrls.length === 0 &&
+    job.platform === "youtube" &&
+    !job.isLive &&
+    (durationSec || job.mode === "manual")
+  ) {
+    const vid = job.sourceUrl.match(
+      /(?:youtu\.be\/|youtube\.com\/(?:watch\?[^#]*v=|shorts\/|live\/|embed\/|v\/))([A-Za-z0-9_-]{11})/,
+    )?.[1];
+    if (vid) {
+      streamUrls = [`phone://${vid}`];
+      analyzeError = null;
+      await db
+        .update(schema.jobs)
+        .set({ sourceUrls: JSON.stringify(streamUrls), updatedAt: new Date() })
+        .where(eq(schema.jobs.id, job.id));
+      job = { ...job, sourceUrls: JSON.stringify(streamUrls) };
     }
   }
 
@@ -2114,6 +2141,15 @@ async function clipStep(
   const partDuration = partEnd - partStart;
 
   let urls = job.platform === "upload" ? [] : parseStringArray(job.sourceUrls);
+  // Phone-segment marker first for YouTube: renderClip uses the
+  // segment the APK uploaded from the phone, server URLs are fallback.
+  if (job.platform === "youtube" && !job.isLive) {
+    const vid = job.sourceUrl.match(
+      /(?:youtu\.be\/|youtube\.com\/(?:watch\?[^#]*v=|shorts\/|live\/|embed\/|v\/))([A-Za-z0-9_-]{11})/,
+    )?.[1];
+    if (vid && !urls.some((u) => u.startsWith("phone://")))
+      urls = [`phone://${vid}`, ...urls];
+  }
   // Adaptive finish: if the whole-clip render already failed once
   // (throttled stream), render parts from the 480p track instead of
   // 720p. Measured 2026-12-29: a 20s 720p part is ~8MB and blows the
@@ -2131,10 +2167,13 @@ async function clipStep(
       // Worst-audio track from the preview resolve downloads far fewer
       // bytes than best-audio and ranged-fetches more reliably.
       const previewAudio = cached.previewUrls?.[1];
-      urls =
-        previewAudio && cached.dataUrls[0]
+      const phoneMarker = urls.filter((u) => u.startsWith("phone://"));
+      urls = [
+        ...phoneMarker,
+        ...(previewAudio && cached.dataUrls[0]
           ? [cached.dataUrls[0], previewAudio]
-          : cached.dataUrls;
+          : cached.dataUrls),
+      ];
       effectiveQuality = "data";
     }
   }
