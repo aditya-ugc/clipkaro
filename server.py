@@ -22,7 +22,15 @@ SEM = asyncio.Semaphore(2)
 # YouTube often bot-blocks datacenter IPs (e.g. Render) for some player
 # clients but not others, so every yt-dlp call retries across clients.
 # None = yt-dlp default client mix (best formats when it works).
-YT_CLIENTS = [None, "android_vr", "tv", "mweb", "ios", "web_safari"]
+# PO-token-friendly clients first (mweb/tv/web_safari trigger bgutil POT),
+# then android_vr / default / ios as fallbacks.
+YT_CLIENTS = ["mweb", "tv", "web_safari", "android_vr", None, "ios"]
+POT_BASE = os.environ.get("POT_PROVIDER_URL", "http://127.0.0.1:4416")
+# POT_MODE=server (default): bgutil HTTP server on localhost (entrypoint.sh).
+# POT_MODE=script: on-demand generation script — no always-on node process,
+# lower peak memory on Render free 512MB if the server mode OOMs.
+POT_MODE = os.environ.get("POT_MODE", "server")
+POT_HOME = os.environ.get("POT_SERVER_HOME", "/app/bgutil")
 YT_BLOCKED_MSG = ("YouTube is blocking this server right now. "
                   "Try again in a minute, or upload the video from your phone.")
 
@@ -33,13 +41,20 @@ def yt_video_id(url):
     m = re.search(r"(?:youtu\.be/|youtube\.com/(?:watch\?v=|shorts/|live/|embed/|v/))([A-Za-z0-9_-]{11})", url or "")
     return m.group(1) if m else None
 
-def ytdlp_args(client=None):
+def ytdlp_args(client=None, fast=False):
     # deno ships in the Docker image (node also accepted) so yt-dlp-ejs can
-    # solve YouTube n/signature JS challenges.
+    # solve YouTube n/signature JS challenges. The bgutil PO-token provider
+    # runs on localhost in the same container (see entrypoint.sh); the
+    # pip plugin bgutil-ytdlp-pot-provider talks to it.
     a = ["yt-dlp", "--no-warnings", "--no-playlist",
          "--js-runtimes", "deno", "--js-runtimes", "node",
-         "--retries", "3", "--fragment-retries", "3", "--extractor-retries", "2",
-         "--socket-timeout", "30"]
+         "--retries", "1" if fast else "3",
+         "--fragment-retries", "3",
+         "--extractor-retries", "1" if fast else "2",
+         "--socket-timeout", "15" if fast else "30",
+         "--extractor-args",
+         f"youtubepot-bgutilscript:server_home={POT_HOME}" if POT_MODE == "script"
+         else f"youtubepot-bgutilhttp:base_url={POT_BASE}"]
     if INSECURE: a.append("--no-check-certificates")
     cookies = os.environ.get("YTDLP_COOKIES_FILE", "")
     if cookies and os.path.exists(cookies): a += ["--cookies", cookies]
@@ -50,15 +65,21 @@ def ytdlp_args(client=None):
     if ea: a += ["--extractor-args", "youtube:" + ";".join(ea)]
     return a
 
-async def ytdlp_run(url, extra, timeout=120, check=None):
+async def ytdlp_run(url, extra, timeout=120, check=None, budget=None, fast=False):
     """Run yt-dlp, retrying across YouTube player clients on failure.
     extra = args before the URL. check(rc, out, err) -> bool success override.
     Returns last (rc, out, err). Raw errors are logged, never shown to users."""
     clients = YT_CLIENTS if is_youtube(url) else [None]
     rc, out, err = 1, "", ""
+    deadline = time.time() + budget if budget else None
     for client in clients:
+        attempt = timeout
+        if deadline:
+            attempt = min(timeout, deadline - time.time())
+            if attempt < 3:
+                log.warning("yt-dlp budget exhausted url=%s", url); break
         try:
-            rc, out, err = await run(ytdlp_args(client) + extra + [url], timeout)
+            rc, out, err = await run(ytdlp_args(client, fast=fast) + extra + [url], attempt)
         except HTTPException:
             log.warning("yt-dlp timeout client=%s url=%s", client or "default", url)
             rc, out, err = 1, "", "timeout"
@@ -104,7 +125,13 @@ async def run(cmd, timeout=600):
     try:
         out, err = await asyncio.wait_for(p.communicate(), timeout)
     except asyncio.TimeoutError:
-        p.kill(); raise HTTPException(504, "Timed out. Try again.")
+        try: p.kill()
+        except Exception: pass
+        raise HTTPException(504, "Timed out. Try again.")
+    except asyncio.CancelledError:
+        try: p.kill()
+        except Exception: pass
+        raise
     return p.returncode, out.decode(errors="ignore"), err.decode(errors="ignore")
 
 def clean_url(u):
@@ -124,13 +151,29 @@ def fmt_dur(s):
 @app.post("/api/probe")
 async def probe(req: Request):
     url = clean_url((await req.json()).get("url", ""))
-    rc, out, err = await ytdlp_run(url, ["-j", "--ignore-no-formats-error"], 60,
-                                   check=lambda rc, out, err: rc == 0 and bool(out.strip()))
+    # oEmbed runs in parallel from the start so title/thumbnail are ready
+    # even when YouTube blocks extraction from this server's IP.
+    fb_task = asyncio.create_task(yt_oembed_fallback(url)) if is_youtube(url) else None
+    yt_task = asyncio.create_task(ytdlp_run(
+        url, ["-j", "--ignore-no-formats-error"], 25, budget=25, fast=True,
+        check=lambda rc, out, err: rc == 0 and bool(out.strip())))
+    try:
+        rc, out, err = await asyncio.wait_for(asyncio.shield(yt_task), 20)
+    except asyncio.TimeoutError:
+        rc, out = 1, ""
+        if fb_task:
+            fb = await fb_task
+            if fb:
+                log.warning("probe limited (oEmbed) after 20s url=%s", url)
+                return fb  # yt_task keeps running briefly, budget-capped
+        rc, out, err = await yt_task
     if rc != 0 or not out.strip():
-        fb = await yt_oembed_fallback(url)
-        if fb: return fb
+        if fb_task:
+            fb = await fb_task
+            if fb: return fb
         raise HTTPException(400, YT_BLOCKED_MSG if is_youtube(url) else
                             "Could not read this link. Check the link and try again, or upload the video from your phone.")
+    if fb_task: fb_task.cancel()
     d = json.loads(out)
     return {"url": url, "title": d.get("title"), "channel": d.get("channel") or d.get("uploader"),
             "duration": d.get("duration"), "duration_text": fmt_dur(d.get("duration")),
@@ -855,7 +898,8 @@ async def probe_cached(url):
     hit = PROBE_CACHE.get(url)
     if hit and time.time() - hit[0] < 3600: return hit[1]
     try:
-        rc, out, err = await ytdlp_run(url, ["-j", "--ignore-no-formats-error"], 60,
+        rc, out, err = await ytdlp_run(url, ["-j", "--ignore-no-formats-error"], 25,
+                                       budget=25, fast=True,
                                        check=lambda rc, out, err: rc == 0 and bool(out.strip()))
     except FileNotFoundError:
         raise HTTPException(502, "Video reader unavailable on server.")
@@ -988,7 +1032,17 @@ async def trending(game: str = "live gaming", platform: str = "youtube"):
         return {"items": [], "note": "Trending is unavailable right now."}
 
 @app.get("/health")
-async def health(): return {"ok": True, "app": "clipkaro", "layouts": LAYOUTS, "styles": list(STYLES)}
+async def health():
+    pot = False
+    try:
+        import urllib.request
+        def ping():
+            with urllib.request.urlopen(POT_BASE + "/ping", timeout=3) as r: return r.status == 200
+        pot = await asyncio.to_thread(ping)
+    except Exception:
+        pot = False
+    return {"ok": True, "app": "clipkaro", "layouts": LAYOUTS,
+            "styles": list(STYLES), "pot_provider": pot}
 
 app.mount("/media", StaticFiles(directory=DATA), name="media")
 app.mount("/", StaticFiles(directory=ROOT / "static", html=True), name="static")
