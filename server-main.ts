@@ -699,8 +699,9 @@ async function serveStatic(pathname: string): Promise<Response> {
       return new Response(file, {
         headers: {
           "content-type": STATIC_MIME[ext] ?? file.type ?? "application/octet-stream",
-          "cache-control":
-            ext === "html" ? "no-cache" : "public, max-age=31536000, immutable",
+          // app.js/app.css have unhashed names: immutable caching made
+          // phones run a stale client (no phone-bridge glue) forever.
+          "cache-control": "no-cache",
         },
       });
     }
@@ -759,6 +760,7 @@ interface PhoneSegMeta {
   height: number;
   videoFile: string | null;
   audioFile: string | null;
+  muxed?: boolean;
   createdAt: number;
 }
 
@@ -858,19 +860,35 @@ async function handlePhoneSegment(req: Request, url: URL): Promise<Response> {
       ? audioSegStartSec
       : segStartSec,
     height: Number.isFinite(height) ? height : 0,
+    muxed: q.get("muxed") === "1" || meta?.muxed === true,
     videoFile: kind === "video" ? fileName : (meta?.videoFile ?? null),
     audioFile: kind === "audio" ? fileName : (meta?.audioFile ?? null),
     createdAt: Date.now(),
   };
   writeFileSync(metaPath, JSON.stringify(meta));
   console.log(
-    `[phone-segment] ${kind} ${videoId} ${startSec}-${endSec}s h=${meta.height} ${bytes.length}B complete=${!!(meta.videoFile && meta.audioFile)}`,
+    `[phone-segment] ${kind} ${videoId} ${startSec}-${endSec}s h=${meta.height} ${bytes.length}B complete=${!!(meta.videoFile && (meta.audioFile || meta.muxed))}`,
   );
   return json({
     ok: true,
-    complete: !!(meta.videoFile && meta.audioFile),
+    complete: !!(meta.videoFile && (meta.audioFile || meta.muxed)),
     sizeBytes: bytes.length,
   });
+}
+
+// Phone extraction diagnostics (no personal data): APK + api.ts glue
+// POST attempt results; parent reads GET to see the real phone test.
+const phoneDebugLog: Record<string, unknown>[] = [];
+async function handlePhoneDebug(req: Request): Promise<Response> {
+  if (req.method === "GET") return json({ ok: true, entries: phoneDebugLog.slice(-50) });
+  if (req.method !== "POST") return json({ error: "Not found." }, 404);
+  const body = (await req.json().catch(() => null)) as Record<string, unknown> | null;
+  if (!body) return json({ error: "Bad request." }, 400);
+  const entry = { at: new Date().toISOString(), ...body };
+  phoneDebugLog.push(entry);
+  if (phoneDebugLog.length > 50) phoneDebugLog.splice(0, phoneDebugLog.length - 50);
+  console.log("[phone-debug]", JSON.stringify(entry).slice(0, 600));
+  return json({ ok: true });
 }
 
 const server = Bun.serve({
@@ -888,7 +906,7 @@ const server = Bun.serve({
         return json({
           ok: true,
           service: "clipkaro",
-          version: "phone-segment-v1",
+          version: "phone-segment-v2",
           actions: Object.keys(actionMap).length,
           migrationsApplied,
           uptimeSec: Math.round(process.uptime()),
@@ -921,6 +939,7 @@ const server = Bun.serve({
       }
       if (pathname === "/phone-segment")
         return handlePhoneSegment(req, url);
+      if (pathname === "/phone-debug") return handlePhoneDebug(req);
       if (pathname.startsWith("/blobs/") && (req.method === "GET" || req.method === "HEAD")) {
         const key = pathname
           .slice("/blobs/".length)
