@@ -196,7 +196,7 @@ const DEFAULT_LAYOUT_SETTINGS: LayoutSettings = {
   hookPos: "top",
   captionPos: "bottom",
   camShape: "box",
-  borderPx: 0,
+  borderPx: 6,
   borderColor: "#2dd4bf",
   textBar: "",
 };
@@ -1062,6 +1062,7 @@ function AudioSection({
   dubDisabled,
   dubDisabledNote,
   showNotice,
+  collapseSettings = false,
 }: {
   mode: AudioMode;
   onMode: (m: AudioMode) => void;
@@ -1072,7 +1073,10 @@ function AudioSection({
   dubDisabled?: boolean;
   dubDisabledNote?: string | null;
   showNotice: (msg: string) => void;
+  // Step 3: keep the 3 sound choices visible, sliders behind one toggle.
+  collapseSettings?: boolean;
 }) {
+  const [settingsOpen, setSettingsOpen] = useState(!collapseSettings);
   const set = (patch: Partial<AudioSettingsUI>) =>
     onSettings({ ...settings, ...patch });
   const modes: {
@@ -1137,7 +1141,27 @@ function AudioSection({
         </p>
       )}
 
-      {mode === "original" ? (
+      {collapseSettings && (
+        <button
+          type="button"
+          aria-expanded={settingsOpen}
+          onClick={() => setSettingsOpen((o) => !o)}
+          className="mt-3 flex w-full items-center justify-between rounded-2xl bg-[var(--surface)] px-4 py-3 text-left text-sm font-extrabold active:scale-[0.99]"
+        >
+          <span>
+            Volume and voice settings
+            <span className="block text-xs font-semibold text-[var(--dim)]">
+              {mode === "original"
+                ? settings.mute
+                  ? "Original sound muted"
+                  : `Original sound at ${settings.originalVol}%`
+                : `${mode === "hindi" ? "Hindi" : "English"} ${settings.gender} voice · background ${settings.muteOriginal ? "muted" : `${settings.bgVol}%`}`}
+            </span>
+          </span>
+          <ChevronDown className={`h-5 w-5 shrink-0 text-[var(--dim)] transition ${settingsOpen ? "rotate-180" : ""}`} aria-hidden />
+        </button>
+      )}
+      {settingsOpen && (mode === "original" ? (
         <div className="mt-4 space-y-4">
           <SliderRow
             label="Original volume"
@@ -1251,7 +1275,7 @@ function AudioSection({
             voice when caption language is Auto.
           </p>
         </div>
-      )}
+      ))}
     </div>
   );
 }
@@ -1790,15 +1814,19 @@ function CaptionSample({
   template,
   settings,
   compact = false,
+  text,
 }: {
   template: CaptionTemplate;
   settings: CaptionSettings;
   compact?: boolean;
+  // Real hook text when given; otherwise a caption sample line.
+  text?: string;
 }) {
   const meta = CAPTION_TEMPLATES.find((t) => t.value === template);
   const sample =
-    template === "hindi" ? "ये पल देखो फिर" : "Watch this moment";
-  const words = sample.split(" ");
+    text?.trim() ||
+    (template === "hindi" ? "ये पल देखो फिर" : "Watch this moment");
+  const words = sample.split(/\s+/).filter(Boolean);
   const longest = words.reduce((a, b) => (b.length > a.length ? b : a), "");
   const upper = resolveCapitals(template, settings) === "all";
   const boxBg = !settings.bg
@@ -1808,13 +1836,22 @@ function CaptionSample({
       : template === "bubble"
         ? "#2f7cff"
         : "rgba(0,0,0,0.72)";
+  const fontClass =
+    CAPTION_FONTS.find((f) => f.value === settings.font)?.className ?? "";
+  const strokePx = Math.max(0, settings.strokePct / 14);
   return (
     <span
-      className={`inline-block max-w-full rounded-md px-1 py-1 text-center leading-snug ${meta?.sampleClass ?? ""}`}
+      className={`inline-block max-w-full rounded-md px-1 py-1 text-center leading-snug ${meta?.sampleClass ?? ""} ${fontClass}`}
       style={{
-        fontSize: compact ? 9 : Math.max(10, Math.min(17, settings.fontSize / 4.4)),
+        // Size slider must be visible even in the small pinned preview.
+        fontSize: compact
+          ? Math.max(7, Math.min(16, settings.fontSize / 5.8))
+          : Math.max(10, Math.min(17, settings.fontSize / 4.4)),
         color: settings.color,
         backgroundColor: boxBg,
+        textShadow: settings.bg
+          ? "none"
+          : `${strokePx}px ${strokePx}px 0 ${settings.stroke}, ${-strokePx / 2}px 0 0 ${settings.stroke}`,
       }}
     >
       {words.map((w, i) => (
@@ -2089,6 +2126,14 @@ function ResultPreview({
   const splitPct = Math.round(settings.split * 100);
   const game = settings.gameBox;
   const cam = settings.camBox;
+  // Border slider/colour must show here exactly as the render draws it
+  // (0 = no border). Preview is ~1/8 of 1080 wide, hence the scale.
+  const borderStyle: React.CSSProperties =
+    settings.borderPx > 0
+      ? {
+          border: `${Math.max(1, settings.borderPx / 5)}px solid ${settings.borderColor}`,
+        }
+      : {};
   const stackH = (topBox: Box, topLabel: string, botBox: Box, botLabel: string, pct = splitPct) => (
     <div className="absolute inset-0 flex flex-col">
       <div style={{ height: `${pct}%` }} className="w-full shrink-0">
@@ -2099,6 +2144,19 @@ function ResultPreview({
       </div>
     </div>
   );
+  const fullFrame = (topPct: number) =>
+    frameUrl ? (
+      <img
+        src={frameUrl}
+        alt=""
+        className="absolute inset-x-0 aspect-video w-full object-cover"
+        style={{ top: `${topPct}%` }}
+      />
+    ) : (
+      <div className="absolute inset-x-0 aspect-video" style={{ top: `${topPct}%` }}>
+        <CropView frameUrl={null} box={game} label="GAME" className="h-full w-full" />
+      </div>
+    );
   let body: React.ReactNode;
   switch (layout) {
     case "cam_top":
@@ -2106,16 +2164,23 @@ function ResultPreview({
       body = settings.swap ? stackH(game, "GAME", cam, "CAM") : stackH(cam, "CAM", game, "GAME");
       break;
     case "big_cam":
-      body = stackH(cam, "CAM", game, "GAME", 65);
+      body = settings.swap
+        ? stackH(game, "GAME", cam, "CAM", 65)
+        : stackH(cam, "CAM", game, "GAME", 65);
       break;
     case "game_only":
+    case "full_zoom":
+    case "face":
       body = <CropView frameUrl={frameUrl} box={game} label="GAME" className="absolute inset-0" />;
       break;
     case "full_cam":
       body = (
         <div className="absolute inset-0">
           <CropView frameUrl={frameUrl} box={cam} label="CAM" className="absolute inset-0" />
-          <div className="absolute bottom-[14%] left-2 aspect-[16/10] w-[38%] overflow-hidden rounded-lg border-2 border-[#2dd4bf]">
+          <div
+            className="absolute bottom-[14%] left-[3.5%] aspect-[16/10] overflow-hidden rounded-lg"
+            style={{ width: `${Math.round(settings.pipSize * 100)}%`, ...borderStyle }}
+          >
             <CropView frameUrl={frameUrl} box={game} label="GAME" className="h-full w-full" />
           </div>
         </div>
@@ -2124,16 +2189,25 @@ function ResultPreview({
     case "circle_cam":
     case "cam_box":
     case "free_cam":
-    case "gaming_pip":
+    case "gaming_pip": {
+      const shape =
+        layout === "circle_cam" ? "circle" : settings.camShape;
       body = (
         <div className="absolute inset-0">
           <CropView frameUrl={frameUrl} box={game} label="GAME" className="absolute inset-0" />
           <div
-            className={`absolute overflow-hidden border-2 border-[var(--accent)] ${layout === "circle_cam" ? "aspect-square rounded-full" : "aspect-[4/3] rounded-xl"}`}
+            className={`absolute overflow-hidden ${
+              shape === "circle"
+                ? "aspect-square rounded-full"
+                : shape === "round"
+                  ? "aspect-[4/3] rounded-[22%]"
+                  : "aspect-[4/3] rounded-md"
+            }`}
             style={{
               width: `${Math.round(settings.pipSize * 100)}%`,
               left: `${Math.round(settings.pipX * (100 - settings.pipSize * 100))}%`,
               top: `${Math.round(settings.pipY * 72)}%`,
+              ...borderStyle,
             }}
           >
             <CropView frameUrl={frameUrl} box={cam} label="CAM" className="h-full w-full" />
@@ -2141,14 +2215,15 @@ function ResultPreview({
         </div>
       );
       break;
+    }
     case "side_cam":
       body = (
         <div className="absolute inset-0 flex">
-          <div className="h-full w-[68%]">
-            <CropView frameUrl={frameUrl} box={settings.swap ? cam : game} label="GAME" className="h-full w-full" />
+          <div className="h-full" style={{ width: settings.swap ? "32%" : "68%" }}>
+            <CropView frameUrl={frameUrl} box={settings.swap ? cam : game} label={settings.swap ? "CAM" : "GAME"} className="h-full w-full" />
           </div>
           <div className="h-full flex-1">
-            <CropView frameUrl={frameUrl} box={settings.swap ? game : cam} label="CAM" className="h-full w-full" />
+            <CropView frameUrl={frameUrl} box={settings.swap ? game : cam} label={settings.swap ? "GAME" : "CAM"} className="h-full w-full" />
           </div>
         </div>
       );
@@ -2176,32 +2251,113 @@ function ResultPreview({
       );
       break;
     case "whole":
-    case "cam_game":
-    case "blur_cam":
-    case "polaroid":
+    case "minimal_fit":
+      // Whole frame, nothing cropped, dark bars top/bottom. No cam band.
       body = (
         <div className="absolute inset-0 bg-[#071426]">
-          {layout === "polaroid" ? (
-            <div className="absolute inset-x-[7%] top-[8%] h-[62%] rounded-md bg-white p-1.5">
-              <CropView frameUrl={frameUrl} box={game} label="GAME" className="h-[82%] w-full" />
-            </div>
-          ) : (
+          {fullFrame(34)}
+          {layout === "minimal_fit" && (
             <>
-              <div className="absolute inset-x-0 top-[6%] h-[30%]">
-                <CropView frameUrl={frameUrl} box={cam} label="CAM" className="h-full w-full" />
-              </div>
-              <div className="absolute inset-x-0 top-[42%] aspect-video">
-                {frameUrl ? (
-                  <img src={frameUrl} alt="" className="h-full w-full object-cover" />
-                ) : (
-                  <CropView frameUrl={null} box={game} label="GAME" className="h-full w-full" />
-                )}
-              </div>
+              <div className="absolute inset-x-0 top-[33%] h-[3px] bg-[var(--accent)]" />
+              <div className="absolute inset-x-0 top-[66%] h-[3px] bg-[var(--accent)]" />
             </>
           )}
         </div>
       );
       break;
+    case "blur":
+    case "hook_banner":
+      body = (
+        <div className="absolute inset-0 overflow-hidden bg-[#0d2138]">
+          {frameUrl && (
+            <img src={frameUrl} alt="" className="absolute inset-0 h-full w-full scale-150 object-cover opacity-60 blur-md" />
+          )}
+          {layout === "hook_banner" && (
+            <div className="absolute inset-x-0 top-0 h-[20%] bg-[var(--accent)]" />
+          )}
+          {fullFrame(layout === "hook_banner" ? 42 : 34)}
+        </div>
+      );
+      break;
+    case "cam_game":
+      body = (
+        <div className="absolute inset-0 bg-[#071426]">
+          <div className="absolute inset-x-0 top-0 h-[34%]">
+            <CropView frameUrl={frameUrl} box={cam} label="CAM" className="h-full w-full" />
+          </div>
+          {fullFrame(46)}
+        </div>
+      );
+      break;
+    case "blur_cam":
+      body = (
+        <div className="absolute inset-0 overflow-hidden bg-[#0d2138]">
+          {frameUrl && (
+            <img src={frameUrl} alt="" className="absolute inset-0 h-full w-full scale-150 object-cover opacity-60 blur-md" />
+          )}
+          <div className="absolute inset-x-0 top-[6%] h-[30%]">
+            <CropView frameUrl={frameUrl} box={cam} label="CAM" className="h-full w-full" />
+          </div>
+          {fullFrame(42)}
+        </div>
+      );
+      break;
+    case "polaroid":
+      body = (
+        <div className="absolute inset-0 bg-[#0a1c33]">
+          <div className="absolute inset-x-[7%] top-[8%] h-[62%] rounded-md bg-white p-1.5">
+            <CropView frameUrl={frameUrl} box={game} label="GAME" className="h-[82%] w-full" />
+          </div>
+          <div className="absolute bottom-[10%] right-[6%] aspect-[4/3] w-[30%] overflow-hidden rounded-md border-2 border-[#60a5fa]">
+            <CropView frameUrl={frameUrl} box={cam} label="CAM" className="h-full w-full" />
+          </div>
+        </div>
+      );
+      break;
+    case "square": {
+      const topPct = Math.min(56, splitPct);
+      const hasBar = settings.textBar.trim().length > 0;
+      body = (
+        <div className="absolute inset-0 flex flex-col bg-[#071426]">
+          <div style={{ height: `${topPct}%` }} className="shrink-0">
+            <CropView frameUrl={frameUrl} box={game} label="GAME" className="h-full w-full" />
+          </div>
+          <div
+            className={`flex shrink-0 items-center justify-center px-1 text-center text-[8px] font-extrabold text-white ${
+              hasBar ? "h-[7%] bg-[#071426]" : "h-[3px] bg-white"
+            }`}
+          >
+            {hasBar ? settings.textBar.trim() : null}
+          </div>
+          <div className="min-h-0 flex-1">
+            <CropView frameUrl={frameUrl} box={cam} label="CAM" className="h-full w-full" />
+          </div>
+        </div>
+      );
+      break;
+    }
+    case "caption_focus":
+      body = (
+        <div className="absolute inset-0 flex flex-col">
+          <div className="h-[60%]"><CropView frameUrl={frameUrl} box={game} label="GAME" className="h-full w-full" /></div>
+          <div className="flex-1 bg-[#071426]" />
+        </div>
+      );
+      break;
+    case "podcast_solo":
+      body = (
+        <div className="absolute inset-0 flex flex-col">
+          <div className="h-[55%]"><CropView frameUrl={frameUrl} box={cam} label="CAM" className="h-full w-full" /></div>
+          <div className="flex-1 bg-[#0a1c33]" />
+        </div>
+      );
+      break;
+    case "podcast_split":
+      body = stackH(cam, "CAM", game, "GAME", 50);
+      break;
+    case "reaction_split":
+    case "split":
+    case "gaming_pro":
     default:
       body = settings.swap ? stackH(cam, "CAM", game, "GAME") : stackH(game, "GAME", cam, "CAM");
   }
@@ -2210,6 +2366,73 @@ function ResultPreview({
       {body}
     </div>
   );
+}
+
+
+// ---------- clean Step 3 sections + one pinned live result ----------
+
+function SectionHeading({
+  number,
+  title,
+  helper,
+  status,
+}: {
+  number: number;
+  title: string;
+  helper: string;
+  status?: string;
+}) {
+  return (
+    <div className="flex items-start gap-3">
+      <span
+        className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--accent)] font-[family-name:var(--font-display)] text-sm font-extrabold text-white"
+        aria-hidden
+      >
+        {number}
+      </span>
+      <span className="min-w-0 flex-1">
+        <span className="flex flex-wrap items-center gap-2">
+          <span className="font-[family-name:var(--font-display)] text-lg font-extrabold leading-tight">
+            {title}
+          </span>
+          {status && (
+            <span className="rounded-full bg-[var(--teal)]/15 px-2.5 py-1 text-[11px] font-extrabold text-[#5eead4]">
+              {status}
+            </span>
+          )}
+        </span>
+        <span className="mt-0.5 block text-sm leading-relaxed text-[var(--dim)]">
+          {helper}
+        </span>
+      </span>
+    </div>
+  );
+}
+
+// Where a caption/hook block sits in the pinned preview. Mirrors the
+// render: custom drag wins, then top/middle/bottom, auto = bottom.
+function overlayPosStyle(
+  settings: CaptionSettings,
+  fallback: string,
+): React.CSSProperties {
+  const pos =
+    settings.position === "custom" ||
+    settings.position === "top" ||
+    settings.position === "middle" ||
+    settings.position === "bottom"
+      ? settings.position
+      : fallback;
+  if (pos === "custom")
+    return {
+      top: `${Math.round((settings.customY || 0.78) * 100)}%`,
+      left: `${Math.round((settings.customX || 0.5) * 100)}%`,
+      transform: "translate(-50%, -50%)",
+      width: "94%",
+    };
+  if (pos === "top") return { top: "9%", left: "3%", width: "94%" };
+  if (pos === "middle")
+    return { top: "50%", left: "3%", width: "94%", transform: "translateY(-50%)" };
+  return { bottom: "11%", left: "3%", width: "94%" };
 }
 
 type BoxCorner = "nw" | "ne" | "sw" | "se";
@@ -2437,9 +2660,21 @@ function BoxEditor({
       onChange({ ...settings, ...patch });
     }
   };
-  const isSplit = ["split", "cam_top", "gaming_pro", "gaming", "reaction_split", "two_cams", "square"].includes(layout);
-  const isPip = ["circle_cam", "cam_box", "free_cam", "gaming_pip", "full_cam"].includes(layout);
-  const gamePct = Math.round(settings.split * 100);
+  // Only show a control where the render actually uses it. (Order was
+  // dead for Square/Two cams and missing for Big cam/Side cam; the
+  // facecam position sliders were dead for Full cam.)
+  const showSplit = ["split", "cam_top", "gaming_pro", "gaming", "reaction_split", "two_cams", "square"].includes(layout);
+  const showOrder = ["split", "cam_top", "gaming_pro", "gaming", "reaction_split", "big_cam", "side_cam"].includes(layout);
+  const isPip = ["circle_cam", "cam_box", "free_cam", "gaming_pip"].includes(layout);
+  const [fineOpen, setFineOpen] = useState(false);
+  const orderLabels: [string, string] =
+    layout === "side_cam"
+      ? ["Game left", "Cam left"]
+      : layout === "big_cam"
+        ? ["Big cam top", "Big game top"]
+        : layout === "cam_top" || layout === "gaming"
+          ? ["Cam on top", "Game on top"]
+          : ["Game on top", "Cam on top"];
   return (
     <div className="mt-5">
       <div
@@ -2575,32 +2810,29 @@ function BoxEditor({
         </div>
         <div className="min-w-0 flex-1">
           <p className="font-[family-name:var(--font-display)] text-base font-bold leading-snug">
-            {layout === "cam_top" || layout === "gaming"
-              ? "You on top, game below."
-              : layout === "game_only"
-                ? "Just the game, full screen."
-                : layout === "full_cam"
-                  ? "You fill the clip, game inset."
-                  : "Game on top, you below."}{" "}
-            <span className="text-[var(--dim)]">Pick how big the game is.</span>
+            {layoutLabel(layout)} — {LAYOUTS.find((l) => l.value === layout)?.desc ?? ""}
           </p>
-          {isSplit && (
+          <p className="mt-1 text-sm text-[var(--dim)]">
+            This small preview is the real result. It also stays pinned at
+            the top while you scroll.
+          </p>
+          {showSplit && (
             <>
-              <p className="mb-2 mt-4 font-mono text-[11px] uppercase tracking-[0.22em] text-[var(--dim)]">
-                Game size
+              <p className="mb-2 mt-4 text-sm font-bold">
+                Top part height
               </p>
-              <div className="flex flex-wrap gap-2" role="group" aria-label="Game size presets">
+              <div className="flex flex-wrap gap-2" role="group" aria-label="Top part height presets">
                 {[
-                  { label: "50/50", value: 0.5 },
-                  { label: "60/40", value: 0.6 },
-                  { label: "70/30", value: 0.7 },
+                  { label: "Half · 50%", value: 0.5 },
+                  { label: "Bigger · 60%", value: 0.6 },
+                  { label: "Biggest · 70%", value: 0.7 },
                 ].map((preset) => (
                   <button
                     key={preset.label}
                     type="button"
                     aria-pressed={Math.abs(settings.split - preset.value) < 0.005}
                     onClick={() => set({ split: preset.value })}
-                    className={`rounded-2xl px-4 py-2.5 font-[family-name:var(--font-display)] text-sm font-extrabold active:scale-95 ${
+                    className={`rounded-2xl px-3.5 py-2.5 text-sm font-extrabold active:scale-95 ${
                       Math.abs(settings.split - preset.value) < 0.005
                         ? "bg-[var(--accent)] text-white"
                         : "bg-[var(--surface-2)] text-[var(--dim)]"
@@ -2610,60 +2842,90 @@ function BoxEditor({
                   </button>
                 ))}
               </div>
-              <div className="mt-4">
-                <SliderRow
-                  label={`Game height ${gamePct}%`}
-                  value={settings.split}
-                  min={0.3}
-                  max={0.8}
-                  step={0.01}
-                  format={(v) => `${Math.round(v * 100)}%`}
-                  onChange={(split) => set({ split })}
-                />
-              </div>
-              <p className="mb-2 mt-4 font-mono text-[11px] uppercase tracking-[0.22em] text-[var(--dim)]">
-                Order
-              </p>
+            </>
+          )}
+          {showOrder && (
+            <>
+              <p className="mb-2 mt-4 text-sm font-bold">Which part goes first?</p>
               <Segmented
                 ariaLabel="Layout order"
                 value={settings.swap ? "swapped" : "normal"}
                 onChange={(v) => set({ swap: v === "swapped" })}
                 options={[
-                  { value: "normal", label: "Normal" },
-                  { value: "swapped", label: "Swapped" },
+                  { value: "normal", label: orderLabels[0] },
+                  { value: "swapped", label: orderLabels[1] },
                 ]}
               />
             </>
           )}
-          {isPip && (
-            <div className="mt-4 space-y-3">
-              <SliderRow
-                label="Facecam size"
-                value={settings.pipSize}
-                min={0.2}
-                max={0.55}
-                step={0.01}
-                format={(v) => `${Math.round(v * 100)}%`}
-                onChange={(pipSize) => set({ pipSize })}
-              />
-              <SliderRow
-                label="Facecam across"
-                value={settings.pipX}
-                min={0}
-                max={1}
-                step={0.01}
-                format={(v) => `${Math.round(v * 100)}%`}
-                onChange={(pipX) => set({ pipX })}
-              />
-              <SliderRow
-                label="Facecam down"
-                value={settings.pipY}
-                min={0}
-                max={1}
-                step={0.01}
-                format={(v) => `${Math.round(v * 100)}%`}
-                onChange={(pipY) => set({ pipY })}
-              />
+          {(showSplit || isPip || layout === "full_cam") && (
+            <div className="mt-4">
+              <button
+                type="button"
+                aria-expanded={fineOpen}
+                onClick={() => setFineOpen((o) => !o)}
+                className="flex w-full items-center justify-between rounded-2xl bg-[var(--bg)] px-4 py-3 text-left text-sm font-extrabold active:scale-[0.99]"
+              >
+                Fine-tune size and position
+                <ChevronDown className={`h-5 w-5 text-[var(--dim)] transition ${fineOpen ? "rotate-180" : ""}`} aria-hidden />
+              </button>
+              {fineOpen && (
+                <div className="mt-3 space-y-3">
+                  {showSplit && (
+                    <SliderRow
+                      label="Top part height"
+                      value={settings.split}
+                      min={0.3}
+                      max={0.8}
+                      step={0.01}
+                      format={(v) => `${Math.round(v * 100)}%`}
+                      onChange={(split) => set({ split })}
+                    />
+                  )}
+                  {isPip && (
+                    <>
+                      <SliderRow
+                        label="Facecam size"
+                        value={settings.pipSize}
+                        min={0.2}
+                        max={0.55}
+                        step={0.01}
+                        format={(v) => `${Math.round(v * 100)}%`}
+                        onChange={(pipSize) => set({ pipSize })}
+                      />
+                      <SliderRow
+                        label="Facecam left to right"
+                        value={settings.pipX}
+                        min={0}
+                        max={1}
+                        step={0.01}
+                        format={(v) => `${Math.round(v * 100)}%`}
+                        onChange={(pipX) => set({ pipX })}
+                      />
+                      <SliderRow
+                        label="Facecam top to bottom"
+                        value={settings.pipY}
+                        min={0}
+                        max={1}
+                        step={0.01}
+                        format={(v) => `${Math.round(v * 100)}%`}
+                        onChange={(pipY) => set({ pipY })}
+                      />
+                    </>
+                  )}
+                  {layout === "full_cam" && (
+                    <SliderRow
+                      label="Game inset size"
+                      value={settings.pipSize}
+                      min={0.2}
+                      max={0.55}
+                      step={0.01}
+                      format={(v) => `${Math.round(v * 100)}%`}
+                      onChange={(pipSize) => set({ pipSize })}
+                    />
+                  )}
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -2738,13 +3000,14 @@ function CaptionPicker({
   onSettings: (s: CaptionSettings) => void;
 }) {
   const set = (patch: Partial<CaptionSettings>) => onSettings({ ...settings, ...patch });
+  const [advancedOpen, setAdvancedOpen] = useState(true);
   return (
     <div>
       <p className="mb-2 text-[11px] font-bold uppercase tracking-[0.14em] text-[var(--dim)]">
-        Style
+        Pick a style ({CAPTION_TEMPLATES.length} styles)
       </p>
       <div className="grid grid-cols-4 gap-2" role="group" aria-label="Caption style">
-        {CAPTION_TEMPLATES.slice(0, 16).map((t) => (
+        {CAPTION_TEMPLATES.map((t) => (
           <button
             key={t.value}
             type="button"
@@ -2760,6 +3023,7 @@ function CaptionPicker({
                 position: settings.position,
                 customX: settings.customX,
                 customY: settings.customY,
+                seconds: settings.seconds,
               })
             }
             className={`rounded-2xl border-2 p-1.5 text-center transition active:scale-[0.97] ${
@@ -2794,10 +3058,31 @@ function CaptionPicker({
           />
           {settings.position === "custom" && (
             <p className="mt-2 text-xs text-[var(--dim)]">
-              Drag the captions in the preview above. They stay inside the safe area.
+              Drag the text in the preview above to place it exactly.
+            </p>
+          )}
+          {settings.position === "auto" && (
+            <p className="mt-2 text-xs text-[var(--dim)]">
+              Auto puts the text near the bottom, above the app buttons.
             </p>
           )}
         </div>
+        <button
+          type="button"
+          aria-expanded={advancedOpen}
+          onClick={() => setAdvancedOpen((o) => !o)}
+          className="flex w-full items-center justify-between rounded-2xl bg-[var(--surface)] px-4 py-3 text-left text-sm font-extrabold active:scale-[0.99]"
+        >
+          <span>
+            More style options
+            <span className="block text-xs font-semibold text-[var(--dim)]">
+              Font, colours, size, animation
+            </span>
+          </span>
+          <ChevronDown className={`h-5 w-5 shrink-0 text-[var(--dim)] transition ${advancedOpen ? "rotate-180" : ""}`} aria-hidden />
+        </button>
+        {advancedOpen && (
+        <>
         <div>
           <p className="mb-2 text-[11px] font-bold uppercase tracking-[0.14em] text-[var(--dim)]">
             Font
@@ -2822,12 +3107,12 @@ function CaptionPicker({
           </div>
         </div>
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-          <ColorDots label="Spoken word" value={settings.highlight} onChange={(highlight) => set({ highlight })} />
-          <ColorDots label="Other words" value={settings.color} onChange={(color) => set({ color })} />
-          <ColorDots label="Stroke" value={settings.stroke} onChange={(stroke) => set({ stroke })} />
+          <ColorDots label="Highlight word colour" value={settings.highlight} onChange={(highlight) => set({ highlight })} />
+          <ColorDots label="Other words colour" value={settings.color} onChange={(color) => set({ color })} />
+          <ColorDots label="Outline colour" value={settings.stroke} onChange={(stroke) => set({ stroke })} />
         </div>
         <SliderRow
-          label="Stroke"
+          label="Outline thickness"
           value={settings.strokePct}
           min={0}
           max={60}
@@ -2836,7 +3121,7 @@ function CaptionPicker({
           onChange={(strokePct) => set({ strokePct })}
         />
         <SliderRow
-          label="Size"
+          label="Text size"
           value={Math.round((settings.fontSize / 64) * 100)}
           min={55}
           max={150}
@@ -2846,7 +3131,7 @@ function CaptionPicker({
         />
         <div>
           <p className="mb-2 text-[11px] font-bold uppercase tracking-[0.14em] text-[var(--dim)]">
-            Entrance
+            How words appear
           </p>
           <Segmented
             ariaLabel="Caption entrance"
@@ -2865,7 +3150,7 @@ function CaptionPicker({
         <div className="grid grid-cols-1 gap-4 min-[480px]:grid-cols-2 min-[480px]:gap-3">
           <div>
             <p className="mb-2 text-[11px] font-bold uppercase tracking-[0.14em] text-[var(--dim)]">
-              Capitals
+              Letters
             </p>
             <Segmented
               ariaLabel="Caption capitals"
@@ -2879,27 +3164,27 @@ function CaptionPicker({
           </div>
           <div>
             <p className="mb-2 text-[11px] font-bold uppercase tracking-[0.14em] text-[var(--dim)]">
-              Words per line
+              Words shown at once
             </p>
             <Segmented
               ariaLabel="Words per line"
-              value={String(Math.min(4, Math.max(1, settings.wordsPerLine)))}
+              value={String(Math.min(7, Math.max(1, settings.wordsPerLine)))}
               onChange={(v) => set({ wordsPerLine: Number(v) })}
-              options={[
-                { value: "1", label: "1" },
-                { value: "2", label: "2" },
-                { value: "3", label: "3" },
-                { value: "4", label: "4" },
-              ]}
+              options={["1", "2", "3", "4", "5", "6", "7"].map((v) => ({
+                value: v,
+                label: v,
+              }))}
             />
           </div>
         </div>
         <Toggle
-          label="Caption background box"
-          desc="Box behind the text for readability"
+          label="Background box behind text"
+          desc="Makes words easy to read on busy video"
           value={settings.bg}
           onChange={(bg) => set({ bg })}
         />
+        </>
+        )}
         <button
           type="button"
           onClick={() => onSettings(captionDefaults(template))}
@@ -2934,7 +3219,7 @@ function StylePreview({
   const [wordIdx, setWordIdx] = useState(0);
   const boxRef = useRef<HTMLDivElement | null>(null);
   const words = text.split(/\s+/).filter(Boolean);
-  const perLine = Math.min(4, Math.max(1, settings.wordsPerLine || 4));
+  const perLine = Math.min(7, Math.max(1, settings.wordsPerLine || 4));
   const chunks: string[][] = [];
   for (let i = 0; i < words.length; i += perLine)
     chunks.push(words.slice(i, i + perLine));
@@ -2995,7 +3280,7 @@ function StylePreview({
     <div>
       <div
         ref={boxRef}
-        className={`relative mx-auto aspect-[9/16] overflow-hidden rounded-[1.4rem] border border-[var(--border)] bg-black ${compact ? "w-[104px]" : "w-[168px]"}`}
+        className={`relative mx-auto aspect-[9/16] overflow-hidden rounded-[1.4rem] border border-[var(--border)] bg-black ${compact ? "w-[132px]" : "w-[168px]"}`}
         aria-label={label}
       >
         {frameUrl ? (
@@ -3027,7 +3312,7 @@ function StylePreview({
                 Math.min(
                   20,
                   settings.fontSize / 3.6,
-                  148 / Math.max(6, chunk.join(" ").length * 0.62),
+                  182 / Math.max(6, chunk.join(" ").length * 0.62),
                 ),
               ),
               color: settings.color,
@@ -3116,13 +3401,29 @@ function CaptionSheet({
               label="Captions"
               compact
             />
-            <p className="min-w-0 flex-1 text-sm leading-relaxed text-[var(--dim)]">
-              Live preview on your real frame. Every change below shows here
-              instantly. Drag the captions to place them.
-            </p>
+            <div className="min-w-0 flex-1">
+              <p className="text-xs font-extrabold uppercase tracking-[0.14em] text-[#5eead4]">
+                Live preview
+              </p>
+              <p className="mt-1 text-base font-extrabold leading-snug">
+                {captionTemplateLabel(template)}
+              </p>
+              <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
+                On your real frame. Style, colour, size and position below
+                show here instantly — drag the captions to place them.
+              </p>
+            </div>
           </div>
         </div>
-        <div className="mt-3">
+        <div className="mt-4">
+          <CaptionPicker
+            template={template}
+            settings={settings}
+            onTemplate={onTemplate}
+            onSettings={onSettings}
+          />
+        </div>
+        <div className="mt-5">
           <p className="text-[11px] font-bold uppercase tracking-[0.14em] text-[var(--dim)]">
             My styles
           </p>
@@ -3144,14 +3445,6 @@ function CaptionSheet({
                 showNotice("That style could not be read.");
               }
             }}
-          />
-        </div>
-        <div className="mt-4">
-          <CaptionPicker
-            template={template}
-            settings={settings}
-            onTemplate={onTemplate}
-            onSettings={onSettings}
           />
         </div>
       </div>
@@ -3207,38 +3500,40 @@ function HookSheet({
               label="Hook"
               compact
             />
-            <p className="min-w-0 flex-1 text-sm leading-relaxed text-[var(--dim)]">
-              Live preview on your real frame. Every change below shows here
-              instantly. Drag the hook to place it.
-            </p>
+            <div className="min-w-0 flex-1">
+              <p className="text-xs font-extrabold uppercase tracking-[0.14em] text-[#5eead4]">
+                Live preview
+              </p>
+              <label className="mt-2 block">
+                <span className="mb-1.5 block text-[11px] font-bold uppercase tracking-[0.14em] text-[var(--dim)]">
+                  Hook text
+                </span>
+                <input
+                  aria-label="Hook text"
+                  value={hookText}
+                  maxLength={80}
+                  onChange={(e) => onHookText(e.target.value)}
+                  placeholder="e.g. Wait for it..."
+                  className="w-full rounded-2xl border border-[var(--border)] bg-[var(--bg)] px-3.5 py-3 text-base outline-none focus:border-[var(--accent)]"
+                />
+              </label>
+              <p className="mt-1.5 text-xs leading-relaxed text-[var(--dim)]">
+                Shows at the start of every clip. Empty = no hook. Drag it in
+                the preview to place it.
+              </p>
+              <div className="mt-3">
+                <SliderRow
+                  label="Show hook for"
+                  value={settings.seconds ?? 3}
+                  min={1}
+                  max={8}
+                  step={1}
+                  format={(v) => `${v}s`}
+                  onChange={(seconds) => onSettings({ ...settings, seconds })}
+                />
+              </div>
+            </div>
           </div>
-        </div>
-        <label className="mt-4 block">
-          <span className="mb-1.5 block text-[11px] font-bold uppercase tracking-[0.14em] text-[var(--dim)]">
-            Hook text
-          </span>
-          <input
-            aria-label="Hook text"
-            value={hookText}
-            maxLength={80}
-            onChange={(e) => onHookText(e.target.value)}
-            placeholder="Shown at the start of the clip. Empty = no hook."
-            className="w-full rounded-2xl border border-[var(--border)] bg-[var(--bg)] px-4 py-3 text-base outline-none focus:border-[var(--accent)]"
-          />
-        </label>
-        <p className="mt-2 text-xs text-[var(--dim)]">
-          The hook shows at the start of every clip.
-        </p>
-        <div className="mt-4">
-          <SliderRow
-            label="Seconds"
-            value={settings.seconds ?? 3}
-            min={1}
-            max={8}
-            step={1}
-            format={(v) => `${v}s`}
-            onChange={(seconds) => onSettings({ ...settings, seconds })}
-          />
         </div>
         <div className="mt-4">
           <CaptionPicker
@@ -3579,6 +3874,7 @@ function CreateTab({
   const dubPreviewVideoRef = useRef<HTMLVideoElement>(null);
   const [punchZoom, setPunchZoom] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
+  const [templatesOpen, setTemplatesOpen] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [pasteHint, setPasteHint] = useState(false);
   const uploadBase64Ref = useRef<string | null>(null);
@@ -4304,7 +4600,7 @@ function CreateTab({
     const t = setTimeout(() => {
       lastAutoMomentRef.current = key;
       void loadWindow(ts, windowMin);
-    }, 1200);
+    }, 450);
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [momentText, step, mode, isLive, file, parsed.ok ? parsed.normalizedUrl : "", windowMin, durationSec]);
@@ -4907,13 +5203,12 @@ function CreateTab({
                               key={preview.key}
                               ref={previewVideoRef}
                               src={preview.url}
-                              poster={frameUrl ?? undefined}
                               playsInline
                               muted={muted}
                               loop={!file}
                               preload="auto"
                               aria-label="Preview of the selected clip range"
-                              className="absolute inset-0 h-full w-full object-contain"
+                              className="absolute inset-0 h-full w-full object-cover"
                               onPlay={() => setPlaying(true)}
                               onPause={() => setPlaying(false)}
                               onTimeUpdate={(e) => {
@@ -4930,33 +5225,34 @@ function CreateTab({
                             />
                           )}
                           {preview.status === "loading" && (
-                            <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/55 px-4 text-center">
-                              <Loader2 className="h-9 w-9 animate-spin text-white" aria-hidden />
-                              <p className="text-sm font-bold text-white" aria-live="polite">
-                                Loading preview{preview.elapsed > 1 ? ` · ${preview.elapsed}s` : "..."}
-                              </p>
-                              <p className="text-xs text-white/80">
-                                {fmtTime(preview.startSec)} to {fmtTime(preview.endSec)} will play and loop here.
-                              </p>
+                            <div className="absolute bottom-3 left-3 z-10 flex max-w-[calc(100%-1.5rem)] flex-wrap items-center gap-2">
+                              <span
+                                className="inline-flex items-center gap-1.5 rounded-full bg-black/75 px-3 py-1.5 text-xs font-bold text-white"
+                                aria-live="polite"
+                              >
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
+                                Loading preview{preview.elapsed > 1 ? ` · ${preview.elapsed}s` : "..."} ·{" "}
+                                {fmtTime(preview.startSec)} to {fmtTime(preview.endSec)}
+                              </span>
                               {preview.elapsed >= 10 && (
                                 <button
                                   type="button"
                                   onClick={() => loadPreview(rangeStart, rangeEnd, true)}
-                                  className="mt-1 rounded-full bg-[var(--accent)] px-5 py-2.5 text-sm font-extrabold text-white active:scale-95"
+                                  className="rounded-full bg-[var(--accent)] px-4 py-2 text-xs font-extrabold text-white active:scale-95"
                                 >
-                                  Taking long? Retry preview
+                                  Taking long? Retry
                                 </button>
                               )}
                             </div>
                           )}
                           {preview.status === "error" && (
-                            <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/60 px-4 text-center">
-                              <AlertTriangle className="h-8 w-8 text-[var(--alert)]" aria-hidden />
-                              <p className="text-sm font-bold text-white">{preview.error}</p>
+                            <div className="absolute inset-x-3 bottom-3 z-10 flex items-center gap-2.5 rounded-2xl bg-black/80 px-3.5 py-2.5">
+                              <AlertTriangle className="h-5 w-5 shrink-0 text-[var(--alert)]" aria-hidden />
+                              <p className="min-w-0 flex-1 text-xs font-bold leading-snug text-white">{preview.error}</p>
                               <button
                                 type="button"
                                 onClick={() => loadPreview(rangeStart, rangeEnd, true)}
-                                className="mt-1 rounded-full bg-[var(--accent)] px-5 py-2.5 text-sm font-extrabold text-white active:scale-95"
+                                className="shrink-0 rounded-full bg-[var(--accent)] px-4 py-2 text-xs font-extrabold text-white active:scale-95"
                               >
                                 Retry preview
                               </button>
@@ -5023,15 +5319,7 @@ function CreateTab({
                           onPointerUp={() => { stripDrag.current = null; }}
                           onPointerCancel={() => { stripDrag.current = null; }}
                         >
-                          {framesLoading ? (
-                            <div className="absolute inset-0" aria-hidden>
-                              <div className="shimmer absolute inset-0" />
-                              <span className="absolute inset-0 flex items-center justify-center gap-2 text-xs font-bold text-white/90">
-                                <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
-                                Loading timeline frames...
-                              </span>
-                            </div>
-                          ) : frames.length > 0 ? (
+                          {frames.length > 0 ? (
                             <div className="absolute inset-0 flex" aria-hidden>
                               {frames.map((f) => (
                                 <img
@@ -5041,6 +5329,27 @@ function CreateTab({
                                   className="h-full min-w-0 flex-1 object-cover"
                                 />
                               ))}
+                            </div>
+                          ) : framesLoading ? (
+                            <div className="absolute inset-0" aria-hidden>
+                              {frameUrl ? (
+                                <div className="absolute inset-0 flex opacity-70">
+                                  {[0, 1, 2, 3, 4, 5].map((i) => (
+                                    <img
+                                      key={i}
+                                      src={frameUrl}
+                                      alt=""
+                                      className="h-full min-w-0 flex-1 object-cover"
+                                    />
+                                  ))}
+                                </div>
+                              ) : (
+                                <div className="shimmer absolute inset-0" />
+                              )}
+                              <span className="absolute bottom-1.5 left-1.5 inline-flex items-center gap-1.5 rounded-full bg-black/75 px-2.5 py-1 text-[11px] font-bold text-white">
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
+                                Loading timeline frames...
+                              </span>
                             </div>
                           ) : (
                             <div className="absolute inset-0 flex items-center justify-center gap-3 px-4 text-center text-xs font-semibold text-[var(--dim)]">
@@ -5058,6 +5367,15 @@ function CreateTab({
                                 </button>
                               )}
                             </div>
+                          )}
+                          {framesLoading && frames.length > 0 && (
+                            <span
+                              className="pointer-events-none absolute right-1.5 top-1.5 z-20 inline-flex items-center gap-1.5 rounded-full bg-black/75 px-2.5 py-1 text-[11px] font-bold text-white"
+                              aria-live="polite"
+                            >
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
+                              Updating frames...
+                            </span>
                           )}
                           {(() => {
                             const winSec = windowMin * 60;
@@ -5410,377 +5728,23 @@ function CreateTab({
             "Edit clips",
           )}
 
-          <section className="mt-3 rounded-[20px] bg-[var(--surface)] p-5">
-            <div>
-              <div className="flex items-center justify-between gap-3">
-                <MonoLabel>Layout</MonoLabel>
-                <button
-                  type="button"
-                  aria-expanded={layoutHelpOpen}
-                  aria-label="Layout help"
-                  onClick={() => setLayoutHelpOpen((o) => !o)}
-                  className="inline-flex items-center gap-1.5 font-mono text-[11px] uppercase tracking-[0.22em] text-[var(--dim)] active:scale-95"
-                >
-                  <Info className="h-4 w-4" aria-hidden /> Help
-                </button>
-              </div>
-              <h2 className="mt-2 font-[family-name:var(--font-display)] text-[24px] font-extrabold leading-tight">
-                Pick a style, then place the boxes
-              </h2>
-              <div className="mt-3 flex flex-wrap items-center gap-3">
-                <button
-                  type="button"
-                  onClick={() => {
-                    const name = `${layoutLabel(layout)} layout`;
-                    void api
-                      .saveTemplate({
-                        name,
-                        kind: "layout",
-                        layout,
-                        settings: JSON.stringify(layoutSettings),
-                      })
-                      .then(() => {
-                        queryClient.invalidateQueries({ queryKey: ["templates"] });
-                        showNotice(`Saved "${name}". Find it under Templates below.`);
-                      })
-                      .catch(() => showNotice("Layout could not be saved. Try again."));
-                  }}
-                  className="shrink-0 rounded-full bg-[var(--surface-2)] px-5 py-3 text-sm font-extrabold active:scale-95"
-                >
-                  + Save layout
-                </button>
-                <span className="ml-auto inline-flex items-center gap-3 text-xs font-extrabold" aria-label="Teal means game, blue means cam">
-                  <span className="inline-flex items-center gap-1.5">
-                    <span className="h-3.5 w-3.5 rounded bg-[#2dd4bf]" aria-hidden /> GAME
-                  </span>
-                  <span className="inline-flex items-center gap-1.5">
-                    <span className="h-3.5 w-3.5 rounded bg-[#60a5fa]" aria-hidden /> CAM
-                  </span>
-                </span>
-              </div>
-              {layoutHelpOpen && (
-                <div className="mt-3 rounded-2xl bg-[var(--bg)] p-4 text-sm leading-relaxed text-[var(--dim)]">
-                  <p>
-                    <strong className="text-[#2dd4bf]">Teal = GAME</strong> (gameplay or
-                    main video) and <strong className="text-[#60a5fa]">blue = CAM</strong>{" "}
-                    (your facecam). Each card shows where those two parts sit in the
-                    vertical clip.
-                  </p>
-                  <p className="mt-2">
-                    The boxes start auto-detected on a real frame from your video.
-                    Drag either box anywhere, and drag any of its 4 corners to resize
-                    it. Tap <strong className="text-[var(--text)]">Reset to auto</strong>{" "}
-                    to go back to the detected positions.
-                  </p>
-                </div>
-              )}
-              <div className="mt-5 grid grid-cols-4 gap-2.5" role="group" aria-label="Layout styles">
-                {LAYOUTS.filter((l) => l.group === "Styles").map((l) => (
-                  <button
-                    key={l.value}
-                    type="button"
-                    aria-pressed={layout === l.value}
-                    aria-label={`${l.label} layout. ${l.desc}`}
-                    onClick={() => pickLayout(l.value)}
-                    className={`rounded-[1.4rem] border-2 px-1 py-3.5 text-center transition active:scale-[0.97] ${
-                      layout === l.value
-                        ? "border-[#2dd4bf] bg-[#2dd4bf]/12 shadow-[0_0_0_1px_rgba(45,212,191,0.35)]"
-                        : "border-[var(--border)] bg-[#050f1f]"
-                    }`}
-                  >
-                    <LayoutDiagram layout={l.value} />
-                    <span className={`mt-2.5 block whitespace-nowrap text-[10px] font-extrabold leading-tight ${layout === l.value ? "text-[#2dd4bf]" : "text-[var(--dim)]"}`}>
-                      {l.label}
-                    </span>
-                  </button>
-                ))}
-              </div>
-              <BoxEditor
-                layout={layout}
-                settings={layoutSettings}
-                onChange={handleLayoutSettings}
-                frameUrl={frameUrl}
-                frameAtSec={layoutFrameAtSec}
-                isLive={isLive}
-                frameKind={frameKind}
-                detection={detection}
-                onResetAuto={resetToAuto}
-                frameLoading={
-                  !file && !isLive && mode === "manual" &&
-                  layoutFrame.status === "loading"
-                }
-                frameTargetSec={
-                  !file && !isLive && mode === "manual"
-                    ? Math.round(rangeStart)
-                    : null
-                }
-                onRetryFrame={
-                  !file && !isLive && mode === "manual"
-                    ? () => loadLayoutFrame(rangeStart, true)
-                    : undefined
-                }
-              />
-              {(["circle_cam", "cam_box", "free_cam", "gaming_pip", "blur_cam", "full_cam", "polaroid"].includes(layout) ||
-                layout === "square") && (
-                <div className="mt-4 space-y-4 rounded-3xl bg-[var(--bg)] p-4">
-                  {layout !== "square" && (
-                    <>
-                      <div>
-                        <p className="mb-2 text-sm font-bold">Cam shape</p>
-                        <Segmented
-                          ariaLabel="Cam shape"
-                          value={layoutSettings.camShape}
-                          onChange={(camShape) => setLayoutSettings({ ...layoutSettings, camShape })}
-                          options={[
-                            { value: "box", label: "Box" },
-                            { value: "round", label: "Round" },
-                            { value: "circle", label: "Circle" },
-                          ]}
-                        />
-                      </div>
-                      <div>
-                        <p className="mb-2 text-sm font-bold">Cam size</p>
-                        <Segmented
-                          ariaLabel="Cam size"
-                          value={layoutSettings.pipSize <= 0.28 ? "s" : layoutSettings.pipSize >= 0.42 ? "l" : "m"}
-                          onChange={(v) =>
-                            setLayoutSettings({
-                              ...layoutSettings,
-                              pipSize: v === "s" ? 0.24 : v === "l" ? 0.46 : 0.34,
-                            })
-                          }
-                          options={[
-                            { value: "s", label: "S" },
-                            { value: "m", label: "M" },
-                            { value: "l", label: "L" },
-                          ]}
-                        />
-                      </div>
-                      <SliderRow
-                        label="Border"
-                        value={layoutSettings.borderPx}
-                        min={0}
-                        max={24}
-                        step={2}
-                        format={(v) => `${v} px`}
-                        onChange={(borderPx) => setLayoutSettings({ ...layoutSettings, borderPx })}
-                      />
-                      <ColorDots
-                        label="Border colour"
-                        value={layoutSettings.borderColor}
-                        onChange={(borderColor) => setLayoutSettings({ ...layoutSettings, borderColor })}
-                      />
-                    </>
-                  )}
-                  {layout === "square" && (
-                    <div>
-                      <p className="mb-2 text-sm font-bold">Text bar</p>
-                      <input
-                        aria-label="Square layout text bar"
-                        value={layoutSettings.textBar}
-                        maxLength={60}
-                        onChange={(e) => setLayoutSettings({ ...layoutSettings, textBar: e.target.value })}
-                        placeholder="Text on the bar between game and cam"
-                        className="w-full rounded-2xl border border-[var(--border)] bg-[var(--surface)] px-4 py-3.5 text-base outline-none placeholder:text-[var(--dim)]/70 focus:border-[var(--accent)]"
-                      />
-                      <p className="mt-1.5 text-xs text-[var(--dim)]">
-                        Drawn on the divider bar in every clip. Empty = plain bar.
-                      </p>
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
+          <div className="mt-4 px-1">
+            <h2 className="font-[family-name:var(--font-display)] text-[24px] font-extrabold leading-tight">
+              Make it yours
+            </h2>
+            <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
+              Five simple parts, in order. Change anything — the result
+              preview below stays pinned and updates instantly.
+            </p>
+          </div>
 
-            <div className="mt-6 rounded-3xl bg-[var(--bg)] p-4">
-              <p className="font-mono text-[11px] uppercase tracking-[0.22em] text-[var(--dim)]">Templates</p>
-              <TemplatesBar
-                kind="layout"
-                currentLayout={layout}
-                currentSettings={JSON.stringify(layoutSettings)}
-                showNotice={showNotice}
-                onApply={(t) => {
-                  if (t.layout) pickLayout(t.layout);
-                  boxesTouchedRef.current = true;
-                  setLayoutSettings(parseLayoutSettings(t.settings));
-                  showNotice(`Applied template "${t.name}".`);
-                }}
-              />
-            </div>
-
-            <div className="mt-4 rounded-3xl bg-[var(--bg)] p-4">
-              <div className="flex items-center justify-between gap-3">
-                <p className="font-mono text-[11px] uppercase tracking-[0.22em] text-[var(--dim)]">Captions</p>
-                <span className="inline-flex items-center gap-1.5 font-mono text-[11px] uppercase tracking-[0.22em] text-[var(--dim)]">
-                  <Info className="h-4 w-4" aria-hidden /> Help
-                </span>
-              </div>
-              <div className="mt-2 flex items-center justify-between gap-3">
-                <p className="font-[family-name:var(--font-display)] text-lg font-extrabold">
-                  {captions
-                    ? `On · ${captionLang === "auto" ? "Auto" : captionLang[0]!.toUpperCase() + captionLang.slice(1)}`
-                    : "Off"}
-                </p>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={captions}
-                  aria-label="Burned-in captions"
-                  onClick={() => setCaptions((c) => !c)}
-                  className={`relative h-8 w-14 shrink-0 rounded-full transition ${captions ? "bg-[var(--accent)]" : "bg-[var(--surface-2)]"}`}
-                >
-                  <span className={`absolute top-1 h-6 w-6 rounded-full bg-white transition-all ${captions ? "left-7" : "left-1"}`} aria-hidden />
-                </button>
-              </div>
-              {captions && (
-                <>
-                  <p className="mb-2 mt-4 font-mono text-[11px] uppercase tracking-[0.22em] text-[var(--dim)]">Language</p>
-                  <div className="grid grid-cols-4 gap-2" role="group" aria-label="Caption language">
-                    {(
-                      [
-                        { value: "auto", label: "Auto" },
-                        { value: "english", label: "English" },
-                        { value: "hindi", label: "Hindi" },
-                        { value: "hinglish", label: "Hinglish" },
-                      ] as const
-                    ).map((opt) => (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        aria-pressed={captionLang === opt.value}
-                        onClick={() => setCaptionLang(opt.value)}
-                        className={`rounded-2xl py-3 text-sm font-extrabold active:scale-95 ${
-                          captionLang === opt.value
-                            ? "bg-[var(--accent)] text-white"
-                            : "bg-[var(--surface-2)] text-[var(--dim)]"
-                        }`}
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
-                  </div>
-                  <p className="mt-3 text-sm leading-relaxed text-[var(--dim)]">
-                    {captionLang === "english"
-                      ? "English: for English speech. Other languages may get no captions."
-                      : captionLang === "hindi"
-                        ? "Hindi: Devanagari captions for Hindi speech, from the video's own caption track."
-                        : captionLang === "hinglish"
-                          ? "Hinglish: prefers the English caption track for Hindi speech written in Roman script, when the video has one."
-                          : "Auto: uses the video's own captions, Hindi first, then English. Word by word, burned into the clip."}
-                  </p>
-                </>
-              )}
-            </div>
-
-            <div className="mt-6 rounded-3xl bg-[var(--bg)] p-4">
-              <p className="font-[family-name:var(--font-display)] text-base font-extrabold">
-                Captions &amp; Hook
-              </p>
-              {/* Sticky: preview travels with caption/hook/quality edits */}
-              <div className="sticky top-2 z-10 mt-3 flex items-start gap-4 rounded-3xl bg-[var(--bg)] py-2">
-                <div className="relative aspect-[9/16] w-[118px] shrink-0 overflow-hidden rounded-[1.2rem] border border-[var(--border)] bg-black">
-                  <ResultPreview layout={layout} settings={layoutSettings} frameUrl={frameUrl} />
-                  {hook.trim() && hookStyle !== "none" && (
-                    <span className="absolute inset-x-1 top-[7%] text-center">
-                      <CaptionSample template={hookTemplate} settings={hookSettings} compact />
-                    </span>
-                  )}
-                  {captions && (
-                    <span className="absolute inset-x-1 bottom-[9%] text-center">
-                      <CaptionSample template={captionTemplate} settings={captionSettings} compact />
-                    </span>
-                  )}
-                </div>
-                <div className="min-w-0 flex-1">
-                  <p className="text-xs font-bold uppercase tracking-[0.14em] text-[var(--dim)]">
-                    Preview · first 3 seconds
-                  </p>
-                  <p className="mt-1.5 text-sm leading-relaxed text-[var(--dim)]">
-                    Your layout with the hook and captions exactly as they will
-                    look at the start of the clip.
-                  </p>
-                </div>
-              </div>
-              {captions && (
-                <div className="mt-4">
-                  <StyleRow
-                    template={captionTemplate}
-                    settings={captionSettings}
-                    title={captionTemplateLabel(captionTemplate)}
-                    desc={`${CAPTION_TEMPLATES.find((t) => t.value === captionTemplate)?.desc ?? ""} · ${CAPTION_FONTS.find((f) => f.value === captionSettings.font)?.label ?? "Bold"}`}
-                    onChange={() => setCaptionSheetOpen(true)}
-                  />
-                </div>
-              )}
-              <div className="mt-4">
-                <div>
-                  <p className="mb-2 font-[family-name:var(--font-display)] text-sm font-bold">Quality</p>
-                  <Segmented
-                    ariaLabel="Render quality"
-                    value={quality}
-                    onChange={setQuality}
-                    options={[
-                      { value: "data", label: "Save data" },
-                      { value: "fast", label: "Standard" },
-                      { value: "hd", label: "Best" },
-                    ]}
-                  />
-                  <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">
-                    {quality === "hd"
-                      ? "Best: sharpest for zoomed layouts, always 1080x1920. Slower, bigger download."
-                      : quality === "data"
-                        ? "Save data: smallest download, 720x1280. Fastest on slow networks."
-                        : "Standard: balanced speed and sharpness, 720x1280. Recommended for most clips."}
-                  </p>
-                </div>              </div>
-              <div className="mt-4">
-                <p className="mb-2 font-[family-name:var(--font-display)] text-sm font-bold">Hook text</p>
-                <input
-                  {...FIELDS.createJob.hookTitle}
-                  aria-label="Hook text, optional"
-                  placeholder="Optional, e.g. Wait for it..."
-                  value={hook}
-                  onChange={(e) => setHook(e.target.value)}
-                  className="w-full rounded-2xl border border-[var(--border)] bg-[var(--surface)] px-4 py-3.5 text-base outline-none placeholder:text-[var(--dim)]/70 focus:border-[var(--accent)]"
-                />
-                <p className="mt-1.5 text-xs text-[var(--dim)]">
-                  Shown at the start of the clip. Empty = no hook.
-                </p>
-                <div className="mt-3">
-                  <StyleRow
-                    template={hookTemplate}
-                    settings={hookSettings}
-                    title={hookStyle === "none" ? "No hook" : captionTemplateLabel(hookTemplate)}
-                    desc="Hook style · first 3 seconds"
-                    onChange={() => setHookSheetOpen(true)}
-                  />
-                </div>
-                <div className="mt-2">
-                  <Segmented
-                    ariaLabel="Hook on or off"
-                    value={hookStyle === "none" ? "none" : "on"}
-                    onChange={(v) => setHookStyle(v === "none" ? "none" : "banner")}
-                    options={[
-                      { value: "on", label: "Hook on" },
-                      { value: "none", label: "No hook" },
-                    ]}
-                  />
-                </div>
-              </div>
-            </div>
-
-
-            <div className="mt-6 rounded-3xl bg-[var(--bg)] p-4">
-              <p className="font-[family-name:var(--font-display)] text-base font-extrabold">
-                Audio
-              </p>
-              <p className="mt-1 text-sm text-[var(--dim)]">
-                Keep the original sound, or let an AI Hindi / English voice
-                speak the clip.
-              </p>
-              {/* Sticky: preview travels with the audio controls */}
-              <div className="sticky top-2 z-10 mt-3 flex items-start gap-4 rounded-3xl bg-[var(--bg)] py-2">
-                <div className="relative aspect-[9/16] w-[118px] shrink-0 overflow-hidden rounded-[1.2rem] border border-[var(--border)] bg-black">
+          {/* One pinned live result for the whole step. Every control in
+              sections 1-5 shows here: layout, boxes, hook text/style/
+              position, captions, watermark, progress bar, punch zoom. */}
+          <div className="sticky top-[3.9rem] z-20 mt-3 rounded-[20px] border border-[var(--border)] bg-[var(--surface)] p-3 shadow-[0_16px_40px_rgba(0,0,0,0.45)]">
+            <div className="flex items-start gap-3.5">
+              <div className="relative aspect-[9/16] w-[118px] shrink-0 overflow-hidden rounded-[1.1rem] border border-[var(--border)] bg-black">
+                <div className={`absolute inset-0 ${punchZoom ? "scale-[1.07]" : ""}`}>
                   {audioMode !== "original" && preview.status === "ready" && preview.url ? (
                     <video
                       ref={dubPreviewVideoRef}
@@ -5795,25 +5759,507 @@ function CreateTab({
                   ) : (
                     <ResultPreview layout={layout} settings={layoutSettings} frameUrl={frameUrl} />
                   )}
-                  {captions && (
-                    <span className="absolute inset-x-1 bottom-[9%] text-center">
-                      <CaptionSample template={captionTemplate} settings={captionSettings} compact />
+                </div>
+                {hookStyle !== "none" && hook.trim() && (
+                  <span
+                    className="absolute text-center"
+                    style={overlayPosStyle(hookSettings, layoutSettings.hookPos)}
+                  >
+                    <CaptionSample
+                      template={hookTemplate}
+                      settings={hookSettings}
+                      compact
+                      text={hook.trim()}
+                    />
+                  </span>
+                )}
+                {captions && (
+                  <span
+                    className="absolute text-center"
+                    style={overlayPosStyle(captionSettings, "bottom")}
+                  >
+                    <CaptionSample template={captionTemplate} settings={captionSettings} compact />
+                  </span>
+                )}
+                {watermark.trim() && (
+                  <span className="absolute inset-x-0 bottom-[4%] text-center">
+                    <span className="rounded bg-black/40 px-1.5 py-0.5 text-[9px] font-bold text-white/90">
+                      {watermark.trim()}
                     </span>
-                  )}
-                </div>
-                <div className="min-w-0 flex-1">
-                  <p className="text-xs font-bold uppercase tracking-[0.14em] text-[var(--dim)]">
-                    {audioMode === "original"
-                      ? "Original sound"
-                      : `${audioMode === "hindi" ? "Hindi" : "English"} ${audioSettings.gender} voice`}
-                  </p>
-                  <p className="mt-1.5 text-sm leading-relaxed text-[var(--dim)]">
-                    {audioMode === "original"
-                      ? settingsMuteText(audioSettings)
-                      : `Voice over the original at ${audioSettings.muteOriginal ? "0" : audioSettings.bgVol}% background. Preview the real voice before you clip.`}
-                  </p>
-                </div>
+                  </span>
+                )}
+                {progressBar && (
+                  <span className="absolute inset-x-0 bottom-0 h-[5px] bg-white/20" aria-hidden>
+                    <span className="block h-full w-1/3 bg-[#2dd4bf]" />
+                  </span>
+                )}
               </div>
+              <div className="min-w-0 flex-1">
+                <p className="text-xs font-extrabold uppercase tracking-[0.14em] text-[#5eead4]">
+                  Live result
+                </p>
+                <ul className="mt-1.5 space-y-1 text-[13px] leading-snug text-[var(--dim)]">
+                  <li><strong className="text-[var(--text)]">Layout:</strong> {layoutLabel(layout)}</li>
+                  <li>
+                    <strong className="text-[var(--text)]">Captions:</strong>{" "}
+                    {captions ? `On · ${captionTemplateLabel(captionTemplate)}` : "Off"}
+                  </li>
+                  <li>
+                    <strong className="text-[var(--text)]">Hook:</strong>{" "}
+                    {hookStyle !== "none" && hook.trim()
+                      ? `“${hook.trim()}” · first ${hookSettings.seconds ?? 3}s`
+                      : "None"}
+                  </li>
+                  <li>
+                    <strong className="text-[var(--text)]">Sound:</strong>{" "}
+                    {audioMode === "original"
+                      ? audioSettings.mute
+                        ? "Original, muted"
+                        : "Original"
+                      : `${audioMode === "hindi" ? "Hindi" : "English"} ${audioSettings.gender} voice`}
+                  </li>
+                  <li>
+                    <strong className="text-[var(--text)]">Quality:</strong> {qualityLabel}
+                    {progressBar ? " · progress bar" : ""}
+                    {punchZoom ? " · slow zoom" : ""}
+                  </li>
+                </ul>
+              </div>
+            </div>
+          </div>
+
+          {/* 1 · Layout */}
+          <section className="mt-4 rounded-[20px] bg-[var(--surface)] p-5" aria-label="1. Layout">
+            <div className="flex items-start justify-between gap-3">
+              <SectionHeading
+                number={1}
+                title="Layout"
+                helper="How the game and your facecam sit in the vertical clip."
+                status={layoutLabel(layout)}
+              />
+              <button
+                type="button"
+                aria-expanded={layoutHelpOpen}
+                aria-label="Layout help"
+                onClick={() => setLayoutHelpOpen((o) => !o)}
+                className="inline-flex shrink-0 items-center gap-1.5 font-mono text-[11px] uppercase tracking-[0.22em] text-[var(--dim)] active:scale-95"
+              >
+                <Info className="h-4 w-4" aria-hidden /> Help
+              </button>
+            </div>
+            {layoutHelpOpen && (
+              <div className="mt-3 rounded-2xl bg-[var(--bg)] p-4 text-sm leading-relaxed text-[var(--dim)]">
+                <p>
+                  <strong className="text-[#2dd4bf]">Teal = GAME</strong> (gameplay or
+                  main video) and <strong className="text-[#60a5fa]">blue = CAM</strong>{" "}
+                  (your facecam).
+                </p>
+                <p className="mt-2">
+                  Drag either box on your real frame, and drag any corner to
+                  resize it. Tap <strong className="text-[var(--text)]">Reset to auto</strong>{" "}
+                  to go back to the detected positions.
+                </p>
+              </div>
+            )}
+            <p className="mb-2 mt-4 text-sm font-bold">Pick a layout style</p>
+            <div className="grid grid-cols-4 gap-2.5" role="group" aria-label="Layout styles">
+              {LAYOUTS.filter((l) => l.group === "Styles").map((l) => (
+                <button
+                  key={l.value}
+                  type="button"
+                  aria-pressed={layout === l.value}
+                  aria-label={`${l.label} layout. ${l.desc}`}
+                  onClick={() => pickLayout(l.value)}
+                  className={`rounded-[1.4rem] border-2 px-1 py-3.5 text-center transition active:scale-[0.97] ${
+                    layout === l.value
+                      ? "border-[#2dd4bf] bg-[#2dd4bf]/12 shadow-[0_0_0_1px_rgba(45,212,191,0.35)]"
+                      : "border-[var(--border)] bg-[#050f1f]"
+                  }`}
+                >
+                  <LayoutDiagram layout={l.value} />
+                  <span className={`mt-2.5 block whitespace-nowrap text-[10px] font-extrabold leading-tight ${layout === l.value ? "text-[#2dd4bf]" : "text-[var(--dim)]"}`}>
+                    {l.label}
+                  </span>
+                </button>
+              ))}
+            </div>
+            <p className="mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-[var(--dim)]">
+              <span>
+                <strong className="text-[var(--text)]">{layoutLabel(layout)}:</strong>{" "}
+                {LAYOUTS.find((l) => l.value === layout)?.desc}
+              </span>
+              <span className="inline-flex items-center gap-1.5 text-xs font-extrabold" aria-label="Teal means game, blue means cam">
+                <span className="h-3 w-3 rounded bg-[#2dd4bf]" aria-hidden /> GAME
+                <span className="ml-1 h-3 w-3 rounded bg-[#60a5fa]" aria-hidden /> CAM
+              </span>
+            </p>
+
+            <p className="mb-1 mt-5 text-sm font-bold">Place the boxes on your video</p>
+            <p className="text-sm text-[var(--dim)]">
+              Teal box = game. Blue box = facecam. Drag to move, drag a
+              corner to resize.
+            </p>
+            <BoxEditor
+              layout={layout}
+              settings={layoutSettings}
+              onChange={handleLayoutSettings}
+              frameUrl={frameUrl}
+              frameAtSec={layoutFrameAtSec}
+              isLive={isLive}
+              frameKind={frameKind}
+              detection={detection}
+              onResetAuto={resetToAuto}
+              frameLoading={
+                !file && !isLive && mode === "manual" &&
+                layoutFrame.status === "loading"
+              }
+              frameTargetSec={
+                !file && !isLive && mode === "manual"
+                  ? Math.round(rangeStart)
+                  : null
+              }
+              onRetryFrame={
+                !file && !isLive && mode === "manual"
+                  ? () => loadLayoutFrame(rangeStart, true)
+                  : undefined
+              }
+            />
+
+            {(layout === "whole" || layout === "game_only" || layout === "cam_game" || layout === "blur_cam") && (
+              <p className="mt-3 rounded-2xl bg-[var(--bg)] px-4 py-3 text-sm text-[var(--dim)]">
+                {layout === "whole"
+                  ? "Whole layout shows the full frame, so the boxes do not change this layout. They are saved for other layouts."
+                  : layout === "game_only"
+                    ? "Only the teal GAME box is used in this layout. The blue CAM box is saved for other layouts."
+                    : "Only the blue CAM box is used in this layout — the full frame is shown as it is."}
+              </p>
+            )}
+            {(["circle_cam", "cam_box", "free_cam", "gaming_pip", "full_cam", "blur_cam", "polaroid", "square"].includes(layout)) && (
+              <div className="mt-4 space-y-4 rounded-3xl bg-[var(--bg)] p-4">
+                <p className="text-sm font-extrabold">
+                  {layout === "square"
+                    ? "Text bar"
+                    : layout === "full_cam"
+                      ? "Game inset look"
+                      : "Facecam look"}
+                </p>
+                {["cam_box", "free_cam", "gaming_pip"].includes(layout) && (
+                  <div>
+                    <p className="mb-2 text-sm font-bold">Facecam shape</p>
+                    <Segmented
+                      ariaLabel="Cam shape"
+                      value={layoutSettings.camShape}
+                      onChange={(camShape) => setLayoutSettings({ ...layoutSettings, camShape })}
+                      options={[
+                        { value: "box", label: "Box" },
+                        { value: "round", label: "Rounded" },
+                        { value: "circle", label: "Circle" },
+                      ]}
+                    />
+                  </div>
+                )}
+                {layout === "circle_cam" && (
+                  <p className="text-sm text-[var(--dim)]">
+                    The facecam is always a circle in this layout.
+                  </p>
+                )}
+                {["circle_cam", "cam_box", "free_cam", "gaming_pip"].includes(layout) && (
+                  <div>
+                    <p className="mb-2 text-sm font-bold">Facecam size</p>
+                    <Segmented
+                      ariaLabel="Cam size"
+                      value={layoutSettings.pipSize <= 0.28 ? "s" : layoutSettings.pipSize >= 0.42 ? "l" : "m"}
+                      onChange={(v) =>
+                        setLayoutSettings({
+                          ...layoutSettings,
+                          pipSize: v === "s" ? 0.24 : v === "l" ? 0.46 : 0.34,
+                        })
+                      }
+                      options={[
+                        { value: "s", label: "Small" },
+                        { value: "m", label: "Medium" },
+                        { value: "l", label: "Large" },
+                      ]}
+                    />
+                    <p className="mt-1.5 text-xs text-[var(--dim)]">
+                      Move it with “Fine-tune size and position” above.
+                    </p>
+                  </div>
+                )}
+                {["circle_cam", "cam_box", "free_cam", "gaming_pip", "full_cam"].includes(layout) && (
+                  <>
+                    <SliderRow
+                      label={layout === "full_cam" ? "Game inset border" : "Facecam border"}
+                      value={layoutSettings.borderPx}
+                      min={0}
+                      max={24}
+                      step={2}
+                      format={(v) => (v === 0 ? "No border" : `${v} px`)}
+                      onChange={(borderPx) => setLayoutSettings({ ...layoutSettings, borderPx })}
+                    />
+                    {layoutSettings.borderPx > 0 && (
+                      <ColorDots
+                        label="Border colour"
+                        value={layoutSettings.borderColor}
+                        onChange={(borderColor) => setLayoutSettings({ ...layoutSettings, borderColor })}
+                      />
+                    )}
+                  </>
+                )}
+                {(layout === "blur_cam" || layout === "polaroid") && (
+                  <p className="text-sm leading-relaxed text-[var(--dim)]">
+                    Facecam size is fixed in this layout. Drag the blue CAM
+                    box above to choose what it shows.
+                  </p>
+                )}
+                {layout === "square" && (
+                  <div>
+                    <input
+                      aria-label="Square layout text bar"
+                      value={layoutSettings.textBar}
+                      maxLength={60}
+                      onChange={(e) => setLayoutSettings({ ...layoutSettings, textBar: e.target.value })}
+                      placeholder="Text on the bar between game and cam"
+                      className="w-full rounded-2xl border border-[var(--border)] bg-[var(--surface)] px-4 py-3.5 text-base outline-none placeholder:text-[var(--dim)]/70 focus:border-[var(--accent)]"
+                    />
+                    <p className="mt-1.5 text-xs text-[var(--dim)]">
+                      Shown on the bar between game and cam in every clip.
+                      Empty = plain bar.
+                    </p>
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="mt-4 rounded-3xl bg-[var(--bg)]">
+              <button
+                type="button"
+                aria-expanded={templatesOpen}
+                onClick={() => setTemplatesOpen((o) => !o)}
+                className="flex w-full items-center justify-between px-4 py-3.5 text-left active:scale-[0.99]"
+              >
+                <span className="text-sm font-extrabold">
+                  Saved layouts
+                  <span className="block text-xs font-semibold text-[var(--dim)]">
+                    Reuse a layout you saved before
+                  </span>
+                </span>
+                <ChevronDown className={`h-5 w-5 shrink-0 text-[var(--dim)] transition ${templatesOpen ? "rotate-180" : ""}`} aria-hidden />
+              </button>
+              {templatesOpen && (
+                <div className="px-4 pb-4">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const name = `${layoutLabel(layout)} layout`;
+                      void api
+                        .saveTemplate({
+                          name,
+                          kind: "layout",
+                          layout,
+                          settings: JSON.stringify(layoutSettings),
+                        })
+                        .then(() => {
+                          queryClient.invalidateQueries({ queryKey: ["templates"] });
+                          showNotice(`Saved "${name}". Find it under Saved layouts.`);
+                        })
+                        .catch(() => showNotice("Layout could not be saved. Try again."));
+                    }}
+                    className="rounded-full bg-[var(--surface-2)] px-5 py-3 text-sm font-extrabold active:scale-95"
+                  >
+                    + Save this layout
+                  </button>
+                  <TemplatesBar
+                    kind="layout"
+                    currentLayout={layout}
+                    currentSettings={JSON.stringify(layoutSettings)}
+                    showNotice={showNotice}
+                    onApply={(t) => {
+                      if (t.layout) pickLayout(t.layout);
+                      boxesTouchedRef.current = true;
+                      setLayoutSettings(parseLayoutSettings(t.settings));
+                      showNotice(`Applied template "${t.name}".`);
+                    }}
+                  />
+                </div>
+              )}
+            </div>
+          </section>
+
+          {/* 2 · Captions */}
+          <section className="mt-4 rounded-[20px] bg-[var(--surface)] p-5" aria-label="2. Captions">
+            <SectionHeading
+              number={2}
+              title="Captions"
+              helper="Words burned into the clip, word by word, as they are spoken."
+              status={captions ? `On · ${captionTemplateLabel(captionTemplate)}` : "Off"}
+            />
+            <div className="mt-4">
+              <Toggle
+                label="Show captions"
+                desc={captions ? "Captions will be burned into every clip" : "No captions in the clip"}
+                value={captions}
+                onChange={setCaptions}
+                icon={<Captions className="h-6 w-6 shrink-0 text-[var(--accent)]" aria-hidden />}
+              />
+            </div>
+            {captions && (
+              <>
+                <p className="mb-2 mt-4 text-sm font-bold">Caption language</p>
+                <div className="grid grid-cols-4 gap-2" role="group" aria-label="Caption language">
+                  {(
+                    [
+                      { value: "auto", label: "Auto" },
+                      { value: "english", label: "English" },
+                      { value: "hindi", label: "Hindi" },
+                      { value: "hinglish", label: "Hinglish" },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      aria-pressed={captionLang === opt.value}
+                      onClick={() => setCaptionLang(opt.value)}
+                      className={`rounded-2xl py-3 text-sm font-extrabold active:scale-95 ${
+                        captionLang === opt.value
+                          ? "bg-[var(--accent)] text-white"
+                          : "bg-[var(--surface-2)] text-[var(--dim)]"
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+                <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
+                  {captionLang === "english"
+                    ? "For English speech. Other languages may get no captions."
+                    : captionLang === "hindi"
+                      ? "Hindi words in Devanagari, from the video's own caption track."
+                      : captionLang === "hinglish"
+                        ? "Hindi speech written in Roman letters, when the video has that caption track."
+                        : "Recommended. Uses the video's own captions, Hindi first, then English."}
+                </p>
+                <p className="mb-2 mt-4 text-sm font-bold">Caption style</p>
+                <StyleRow
+                  template={captionTemplate}
+                  settings={captionSettings}
+                  title={captionTemplateLabel(captionTemplate)}
+                  desc={`${CAPTION_TEMPLATES.find((t) => t.value === captionTemplate)?.desc ?? ""} · ${CAPTION_FONTS.find((f) => f.value === captionSettings.font)?.label ?? "Bold"} font`}
+                  onChange={() => setCaptionSheetOpen(true)}
+                  surfaceClass="bg-[var(--bg)]"
+                />
+                <p className="mt-2 text-xs text-[var(--dim)]">
+                  Tap Change to pick a style and set position, colours, size
+                  and animation. The pinned preview updates as you choose.
+                </p>
+              </>
+            )}
+          </section>
+
+          {/* 3 · Hook */}
+          <section className="mt-4 rounded-[20px] bg-[var(--surface)] p-5" aria-label="3. Hook">
+            <SectionHeading
+              number={3}
+              title="Hook"
+              helper="Big text at the start of the clip that makes people stop scrolling."
+              status={hookStyle !== "none" && hook.trim() ? `On · first ${hookSettings.seconds ?? 3}s` : "Off"}
+            />
+            <div className="mt-4">
+              <Segmented
+                ariaLabel="Hook on or off"
+                value={hookStyle === "none" ? "none" : "on"}
+                onChange={(v) => setHookStyle(v === "none" ? "none" : "banner")}
+                options={[
+                  { value: "on", label: "Show hook" },
+                  { value: "none", label: "No hook" },
+                ]}
+              />
+            </div>
+            {hookStyle !== "none" ? (
+              <>
+                <p className="mb-2 mt-4 text-sm font-bold">Hook text</p>
+                <input
+                  {...FIELDS.createJob.hookTitle}
+                  aria-label="Hook text, optional"
+                  placeholder="For example: Wait for it..."
+                  value={hook}
+                  onChange={(e) => setHook(e.target.value)}
+                  className="w-full rounded-2xl border border-[var(--border)] bg-[var(--bg)] px-4 py-3.5 text-base outline-none placeholder:text-[var(--dim)]/70 focus:border-[var(--accent)]"
+                />
+                <p className="mt-1.5 text-xs text-[var(--dim)]">
+                  {hook.trim()
+                    ? "See it in the pinned preview at the top."
+                    : "Type your hook — it appears in the pinned preview. Empty = no hook."}
+                </p>
+                <p className="mb-2 mt-4 text-sm font-bold">Hook style</p>
+                <StyleRow
+                  template={hookTemplate}
+                  settings={hookSettings}
+                  title={captionTemplateLabel(hookTemplate)}
+                  desc="Tap Change for style, colours, size and animation"
+                  onChange={() => setHookSheetOpen(true)}
+                  surfaceClass="bg-[var(--bg)]"
+                />
+                <p className="mb-2 mt-4 text-sm font-bold">Hook position</p>
+                <Segmented
+                  ariaLabel="Hook position"
+                  value={
+                    hookSettings.position === "top" ||
+                    hookSettings.position === "middle" ||
+                    hookSettings.position === "bottom"
+                      ? hookSettings.position
+                      : hookSettings.position === "custom"
+                        ? "custom"
+                        : layoutSettings.hookPos
+                  }
+                  onChange={(hookPos) => {
+                    setLayoutSettings({ ...layoutSettings, hookPos });
+                    setHookSettings({ ...hookSettings, position: hookPos });
+                  }}
+                  options={[
+                    { value: "top", label: "Top" },
+                    { value: "middle", label: "Middle" },
+                    { value: "bottom", label: "Bottom" },
+                  ]}
+                />
+                {hookSettings.position === "custom" && (
+                  <p className="mt-1.5 text-xs text-[var(--dim)]">
+                    Custom position is set — drag it in Change style, or pick
+                    Top, Middle or Bottom here.
+                  </p>
+                )}
+                <div className="mt-4">
+                  <SliderRow
+                    label="Show hook for"
+                    value={hookSettings.seconds ?? 3}
+                    min={1}
+                    max={8}
+                    step={1}
+                    format={(v) => `${v} second${v === 1 ? "" : "s"}`}
+                    onChange={(seconds) => setHookSettings({ ...hookSettings, seconds })}
+                  />
+                </div>
+              </>
+            ) : (
+              <p className="mt-3 text-sm text-[var(--dim)]">
+                No hook text will be shown. Tap “Show hook” to add one.
+              </p>
+            )}
+          </section>
+
+          {/* 4 · Audio */}
+          <section className="mt-4 rounded-[20px] bg-[var(--surface)] p-5" aria-label="4. Audio">
+            <SectionHeading
+              number={4}
+              title="Audio"
+              helper="Keep the original sound, or let an AI Hindi / English voice speak the clip."
+              status={
+                audioMode === "original"
+                  ? "Original sound"
+                  : `${audioMode === "hindi" ? "Hindi" : "English"} voice`
+              }
+            />
+            <div className="mt-4">
               <AudioSection
                 mode={audioMode}
                 onMode={(m) => {
@@ -5829,169 +6275,158 @@ function CreateTab({
                 normalize={normalizeAudio}
                 onNormalize={setNormalizeAudio}
                 showNotice={showNotice}
+                collapseSettings
               />
-              {audioMode !== "original" && (
-                <DubScriptEditor
-                  lines={dubLines}
-                  onLines={setDubLines}
-                  audioUrl={dubAudioUrl}
-                  busy={dubBusy}
-                  note={dubNote}
-                  generateLabel={
-                    dubLines.length
-                      ? "Regenerate voice"
-                      : `Make ${audioMode === "hindi" ? "Hindi" : "English"} voice`
-                  }
-                  bgVol={audioSettings.bgVol}
-                  muteOriginal={audioSettings.muteOriginal}
-                  getVideo={() => dubPreviewVideoRef.current}
-                  showNotice={showNotice}
-                  onGenerate={() => {
-                    if (file) {
-                      setDubNote(
-                        "Uploaded videos have no caption track to dub from. Make the clip first, then add the spoken lines in Fix captions and export with the voice.",
-                      );
-                      return;
-                    }
-                    if (isLive || mode === "auto") {
-                      setDubNote(
-                        isLive
-                          ? "Live clips get their voice from the live captions while capturing. Preview and edit it in Fix captions after the clip is ready."
-                          : "Auto moments are picked while making the clips, so each clip's voice is generated then. Preview and edit it in Fix captions after.",
-                      );
-                      return;
-                    }
-                    if (!parsed.ok) {
-                      setDubNote("Paste a valid link first.");
-                      return;
-                    }
-                    const range =
-                      addedRanges[0] ??
-                      { startSec: Math.round(rangeStart), endSec: Math.round(rangeEnd) };
-                    const key = `${audioMode}|${range.startSec}|${range.endSec}`;
-                    setDubBusy(true);
+            </div>
+            {audioMode !== "original" && (
+              <DubScriptEditor
+                lines={dubLines}
+                onLines={setDubLines}
+                audioUrl={dubAudioUrl}
+                busy={dubBusy}
+                note={dubNote}
+                generateLabel={
+                  dubLines.length
+                    ? "Regenerate voice"
+                    : `Make ${audioMode === "hindi" ? "Hindi" : "English"} voice`
+                }
+                bgVol={audioSettings.bgVol}
+                muteOriginal={audioSettings.muteOriginal}
+                getVideo={() => dubPreviewVideoRef.current}
+                showNotice={showNotice}
+                onGenerate={() => {
+                  if (file) {
                     setDubNote(
-                      `Writing the ${audioMode === "hindi" ? "Hindi" : "English"} script and generating the voice...`,
+                      "Uploaded videos have no caption track to dub from. Make the clip first, then add the spoken lines in Fix captions and export with the voice.",
                     );
-                    void api
-                      .previewDub({
-                        url: parsed.normalizedUrl,
-                        startSec: range.startSec,
-                        endSec: range.endSec,
-                        mode: audioMode,
-                        audioSettings: JSON.stringify(audioSettings),
-                        lines:
-                          dubLines.length > 0 && dubScriptFor === key
-                            ? dubLines
-                            : undefined,
-                      })
-                      .then((res) => {
-                        setDubNote(res.note);
-                        if (res.ok) {
-                          setDubLines(res.script);
-                          setDubAudioUrl(res.audioUrl);
-                          setDubScriptFor(key);
-                        }
-                      })
-                      .catch(() =>
-                        setDubNote("Voice generation failed. Tap again to retry."),
-                      )
-                      .finally(() => setDubBusy(false));
-                  }}
-                />
-              )}
-            </div>
-
-            <div className="mt-6 rounded-3xl bg-[var(--bg)]">
-              <button
-                type="button"
-                aria-expanded={moreOpen}
-                onClick={() => setMoreOpen((o) => !o)}
-                className="flex w-full items-center justify-between px-4 py-4 text-left active:scale-[0.99]"
-              >
-                <span className="font-[family-name:var(--font-display)] text-base font-extrabold">{moreOpen ? "Fewer options" : "More options"}<span className="ml-2 text-sm font-semibold text-[var(--dim)]">Watermark, effects</span></span>
-                <ChevronDown className={`h-5 w-5 text-[var(--dim)] transition ${moreOpen ? "rotate-180" : ""}`} aria-hidden />
-              </button>
-              {moreOpen && (
-                <div className="space-y-5 px-4 pb-5">
-                  <div className="sticky top-2 z-10 flex items-start gap-4 rounded-3xl bg-[var(--bg)] py-2">
-                    <div className="relative aspect-[9/16] w-[104px] shrink-0 overflow-hidden rounded-[1.2rem] border border-[var(--border)] bg-black">
-                      <ResultPreview layout={layout} settings={layoutSettings} frameUrl={frameUrl} />
-                      {hook.trim() && hookStyle !== "none" && (
-                        <span className="absolute inset-x-1 top-[7%] text-center">
-                          <CaptionSample template={hookTemplate} settings={hookSettings} compact />
-                        </span>
-                      )}
-                      {captions && (
-                        <span className="absolute inset-x-1 bottom-[9%] text-center">
-                          <CaptionSample template={captionTemplate} settings={captionSettings} compact />
-                        </span>
-                      )}
-                      {watermark.trim() && (
-                        <span className="absolute bottom-1 right-1 rounded bg-black/60 px-1.5 py-0.5 text-[9px] font-bold text-white">
-                          {watermark.trim()}
-                        </span>
-                      )}
-                    </div>
-                    <p className="min-w-0 flex-1 pt-1 text-sm leading-relaxed text-[var(--dim)]">
-                      Full preview on your real frame — it stays here while you
-                      change watermark, effects and positions below.
-                    </p>
-                  </div>
-                  <div>
-                    <p className="mb-2 font-[family-name:var(--font-display)] text-sm font-bold">Watermark / channel name (optional)</p>
-                    <input
-                      {...FIELDS.createJob.watermark}
-                      aria-label="Watermark or channel name, optional"
-                      placeholder="For example: @yourchannel"
-                      value={watermark}
-                      onChange={(e) => setWatermark(e.target.value)}
-                      className="w-full rounded-2xl border border-[var(--border)] bg-[var(--surface)] px-4 py-3.5 text-base outline-none placeholder:text-[var(--dim)]/70 focus:border-[var(--accent)]"
-                    />
-                  </div>
-                  <div className="space-y-3">
-                    <Toggle label="Progress bar" desc="Thin teal bar showing clip progress" value={progressBar} onChange={setProgressBar} />
-                    <Toggle label="Punch-in zoom" desc="Slow push-in across the clip for energy" value={punchZoom} onChange={setPunchZoom} />
-                  </div>
-                  <div className="grid grid-cols-2 gap-3">
-                    <div>
-                      <p className="mb-2 text-sm font-semibold">Hook position</p>
-                      <Segmented
-                        ariaLabel="Hook position"
-                        value={layoutSettings.hookPos}
-                        onChange={(hookPos) => setLayoutSettings({ ...layoutSettings, hookPos })}
-                        options={[
-                          { value: "top", label: "Top" },
-                          { value: "middle", label: "Mid" },
-                          { value: "bottom", label: "Bottom" },
-                        ]}
-                      />
-                    </div>
-                    <div>
-                      <p className="mb-2 text-sm font-semibold">Caption position</p>
-                      <Segmented
-                        ariaLabel="Caption position quick"
-                        value={captionSettings.position === "auto" || captionSettings.position === "custom" ? "bottom" : captionSettings.position}
-                        onChange={(position) => setCaptionSettings({ ...captionSettings, position })}
-                        options={[
-                          { value: "top", label: "Top" },
-                          { value: "middle", label: "Mid" },
-                          { value: "bottom", label: "Bottom" },
-                        ]}
-                      />
-                    </div>
-                  </div>
-                </div>
-              )}
-            </div>
-
-            <p className="mt-5 text-xs leading-relaxed text-[var(--dim)]">
-              {qualityLabel} · {layoutLabel(layout)} · Captions {captions ? `on (${captionTemplateLabel(captionTemplate)})` : "off"}.
-              Only the needed seconds are downloaded and the first clip appears as soon
-              as it is ready. To avoid copyright strikes, clip your own videos or
-              creators who allow clipping.
-            </p>
+                    return;
+                  }
+                  if (isLive || mode === "auto") {
+                    setDubNote(
+                      isLive
+                        ? "Live clips get their voice from the live captions while capturing. Preview and edit it in Fix captions after the clip is ready."
+                        : "Auto moments are picked while making the clips, so each clip's voice is generated then. Preview and edit it in Fix captions after.",
+                    );
+                    return;
+                  }
+                  if (!parsed.ok) {
+                    setDubNote("Paste a valid link first.");
+                    return;
+                  }
+                  const range =
+                    addedRanges[0] ??
+                    { startSec: Math.round(rangeStart), endSec: Math.round(rangeEnd) };
+                  const key = `${audioMode}|${range.startSec}|${range.endSec}`;
+                  setDubBusy(true);
+                  setDubNote(
+                    `Writing the ${audioMode === "hindi" ? "Hindi" : "English"} script and generating the voice...`,
+                  );
+                  void api
+                    .previewDub({
+                      url: parsed.normalizedUrl,
+                      startSec: range.startSec,
+                      endSec: range.endSec,
+                      mode: audioMode,
+                      audioSettings: JSON.stringify(audioSettings),
+                      lines:
+                        dubLines.length > 0 && dubScriptFor === key
+                          ? dubLines
+                          : undefined,
+                    })
+                    .then((res) => {
+                      setDubNote(res.note);
+                      if (res.ok) {
+                        setDubLines(res.script);
+                        setDubAudioUrl(res.audioUrl);
+                        setDubScriptFor(key);
+                      }
+                    })
+                    .catch(() =>
+                      setDubNote("Voice generation failed. Tap again to retry."),
+                    )
+                    .finally(() => setDubBusy(false));
+                }}
+              />
+            )}
           </section>
+
+          {/* 5 · More options (collapsed) */}
+          <section className="mt-4 rounded-[20px] bg-[var(--surface)]" aria-label="5. More options">
+            <button
+              type="button"
+              aria-expanded={moreOpen}
+              onClick={() => setMoreOpen((o) => !o)}
+              className="flex w-full items-center justify-between gap-3 p-5 text-left active:scale-[0.99]"
+            >
+              <SectionHeading
+                number={5}
+                title="More options"
+                helper="Quality, watermark and effects. Most clips do not need these."
+                status={qualityLabel}
+              />
+              <ChevronDown className={`h-6 w-6 shrink-0 text-[var(--dim)] transition ${moreOpen ? "rotate-180" : ""}`} aria-hidden />
+            </button>
+            {moreOpen && (
+              <div className="space-y-5 px-5 pb-5">
+                <div>
+                  <p className="mb-2 text-sm font-bold">Video quality</p>
+                  <Segmented
+                    ariaLabel="Render quality"
+                    value={quality}
+                    onChange={setQuality}
+                    options={[
+                      { value: "data", label: "Save data" },
+                      { value: "fast", label: "Standard" },
+                      { value: "hd", label: "Best" },
+                    ]}
+                  />
+                  <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">
+                    {quality === "hd"
+                      ? "Best: sharpest, 1080x1920. Slower, bigger download."
+                      : quality === "data"
+                        ? "Save data: smallest download, 720x1280. Fastest on slow networks."
+                        : "Standard: balanced speed and sharpness, 720x1280. Recommended for most clips."}
+                  </p>
+                </div>
+                <div>
+                  <p className="mb-2 text-sm font-bold">Watermark / channel name (optional)</p>
+                  <input
+                    {...FIELDS.createJob.watermark}
+                    aria-label="Watermark or channel name, optional"
+                    placeholder="For example: @yourchannel"
+                    value={watermark}
+                    onChange={(e) => setWatermark(e.target.value)}
+                    className="w-full rounded-2xl border border-[var(--border)] bg-[var(--bg)] px-4 py-3.5 text-base outline-none placeholder:text-[var(--dim)]/70 focus:border-[var(--accent)]"
+                  />
+                  <p className="mt-1.5 text-xs text-[var(--dim)]">
+                    Shown small at the bottom centre of every clip. See it in
+                    the pinned preview.
+                  </p>
+                </div>
+                <div className="space-y-3">
+                  <Toggle
+                    label="Progress bar"
+                    desc="Teal bar at the bottom that fills as the clip plays"
+                    value={progressBar}
+                    onChange={setProgressBar}
+                  />
+                  <Toggle
+                    label="Slow zoom-in"
+                    desc="The picture slowly zooms in during the clip, for energy"
+                    value={punchZoom}
+                    onChange={setPunchZoom}
+                  />
+                </div>
+              </div>
+            )}
+          </section>
+
+          <p className="mt-5 px-1 text-xs leading-relaxed text-[var(--dim)]">
+            {qualityLabel} · {layoutLabel(layout)} · Captions {captions ? `on (${captionTemplateLabel(captionTemplate)})` : "off"}.
+            Only the needed seconds are downloaded and the first clip appears as soon
+            as it is ready. To avoid copyright strikes, clip your own videos or
+            creators who allow clipping.
+          </p>
         </div>
       )}
 
@@ -6006,8 +6441,9 @@ function CreateTab({
           setHookTemplate(t);
           setHookSettings({
             ...s2,
-            position: s2.position === "custom" ? "custom" : "top",
-            customY: s2.position === "custom" ? s2.customY : 0.14,
+            // Keep the position the user picked (Top/Middle/Bottom/Custom).
+            position: s2.position,
+            customY: s2.customY,
           });
           setHookStyle("banner");
         }}
@@ -6241,17 +6677,37 @@ function FixCaptionsEditor({
   const upper = resolveCapitals(captionTemplate, captionSettings) === "all";
 
   const makeCaptions = async () => {
+    if (making) return;
     setMaking(true);
     setMakeNote("Making captions — reading the video's caption track...");
     try {
-      const res = await api.makeClipCaptions({ clipId: clip.id, captionLang: lang });
+      // Hard client timeout: a hung request must never look like a
+      // dead button (the server answers from phone captions in ms;
+      // the watch-track fallback is capped well under this).
+      const res = await Promise.race([
+        api.makeClipCaptions({ clipId: clip.id, captionLang: lang }),
+        new Promise<never>((_, reject) =>
+          setTimeout(
+            () => reject(new Error("Caption loading timed out. Check your connection and tap Make captions again, or add lines manually.")),
+            45000,
+          ),
+        ),
+      ]);
       setMakeNote(res.note);
       if (res.ok && res.cues.length) {
         applyCues(res.cues);
         queryClient.invalidateQueries({ queryKey: ["clips"] });
+        showNotice(`${res.cues.length} caption lines loaded. Voice options are unlocked below.`);
+      } else {
+        showNotice(res.note);
       }
-    } catch {
-      setMakeNote("Captions could not be loaded just now. Try again, or add lines manually.");
+    } catch (e) {
+      const msg =
+        e instanceof Error && e.message
+          ? e.message
+          : "Captions could not be loaded just now. Try again, or add lines manually.";
+      setMakeNote(msg);
+      showNotice(msg);
     } finally {
       setMaking(false);
     }
@@ -6711,8 +7167,8 @@ function FixCaptionsEditor({
               setHookTemplate(t);
               setHookSettings({
                 ...s,
-                position: s.position === "custom" ? "custom" : "top",
-                customY: s.position === "custom" ? s.customY : 0.14,
+                position: s.position,
+                customY: s.customY,
               });
             }}
             onSettings={setHookSettings}
@@ -6780,6 +7236,14 @@ function FixCaptionsEditor({
                       dubLines.length > 0 && dubScriptMode === audioMode
                         ? dubLines
                         : undefined,
+                    // Manual/edited editor lines are the spoken source
+                    // when there is no dub script yet — without this
+                    // the server only saw the clip's stored cues and
+                    // reported "No speech" after Add line.
+                    sourceCues:
+                      dubLines.length > 0 && dubScriptMode === audioMode
+                        ? undefined
+                        : cues.filter((c) => c.text.trim() && c.end > c.start),
                   })
                   .then((res) => {
                     setDubNote(res.note);
@@ -6871,7 +7335,7 @@ function ClipEditor({
   const [hookSheetOpen, setHookSheetOpen] = useState(false);
   const [watermark, setWatermark] = useState(clip.watermark ?? "");
   const [quality, setQuality] = useState<"data" | "fast" | "hd">(clip.quality);
-  const [progressBar, setProgressBar] = useState(false);
+  const [progressBar, setProgressBar] = useState(clip.progressBar ?? false);
   const [normalizeAudio, setNormalizeAudio] = useState(clip.normalizeAudio);
   const [audioMode, setAudioMode] = useState<AudioMode>(clip.audioMode);
   const [audioSettings, setAudioSettings] = useState<AudioSettingsUI>(
@@ -6885,7 +7349,7 @@ function ClipEditor({
   const [dubBusy, setDubBusy] = useState(false);
   const [dubNote, setDubNote] = useState<string | null>(clip.dubNote);
   const editorVideoRef = useRef<HTMLVideoElement>(null);
-  const [punchZoom, setPunchZoom] = useState(false);
+  const [punchZoom, setPunchZoom] = useState(clip.punchZoom ?? false);
   const [coverAt, setCoverAt] = useState(1);
   // Sharp real frame at the clip start for placing boxes — the editor
   // used to show only the thumbnail, so boxes could not be adjusted.
@@ -7366,8 +7830,8 @@ function ClipEditor({
                   setHookTemplate(t);
                   setHookSettings({
                     ...s2,
-                    position: s2.position === "custom" ? "custom" : "top",
-                    customY: s2.position === "custom" ? s2.customY : 0.14,
+                    position: s2.position,
+                    customY: s2.customY,
                   });
                   setHookStyle("banner");
                 }}

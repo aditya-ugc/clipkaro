@@ -24,7 +24,33 @@ const sessionDeviceId = `dev-${Date.now().toString(36)}-${Math.random()
   .toString(36)
   .slice(2, 14)}`;
 
+let nativeDeviceId: string | null = null;
+
 export function getDeviceId(): string {
+  // APK: stable ID from native SharedPreferences (survives WebView
+  // storage clears). adoptDeviceId seeds it with the existing
+  // localStorage ID on first use so the current library is kept.
+  try {
+    if (nativeDeviceId) return nativeDeviceId;
+    const bridge =
+      typeof window !== "undefined" ? window.ClipkaroNative : undefined;
+    if (bridge && (bridge.adoptDeviceId || bridge.getDeviceId)) {
+      let existing = "";
+      try {
+        existing = localStorage.getItem(DEVICE_KEY) ?? "";
+      } catch { /* ignore */ }
+      const id = bridge.adoptDeviceId
+        ? bridge.adoptDeviceId(existing)
+        : bridge.getDeviceId!();
+      if (id && /^[A-Za-z0-9-]{8,80}$/.test(id)) {
+        nativeDeviceId = id;
+        try {
+          localStorage.setItem(DEVICE_KEY, id);
+        } catch { /* ignore */ }
+        return id;
+      }
+    }
+  } catch { /* fall through to localStorage ID */ }
   try {
     const existing = localStorage.getItem(DEVICE_KEY);
     if (existing && /^[A-Za-z0-9-]{8,80}$/.test(existing)) return existing;
@@ -48,6 +74,8 @@ type AnyAction = (args: Record<string, unknown>) => Promise<unknown>;
 // ---------- native phone-segment bridge ----------
 
 interface ClipkaroNative {
+  getDeviceId?: () => string;
+  adoptDeviceId?: (existing: string) => string;
   extractSegment: (
     url: string,
     startSec: number,
@@ -159,10 +187,11 @@ async function serverHasSegment(
   videoId: string,
   startSec: number,
   endSec: number,
+  height: number,
 ): Promise<boolean> {
   try {
     const res = await fetch(
-      `./phone-segment?videoId=${videoId}&start=${Math.floor(startSec)}&end=${Math.ceil(endSec)}`,
+      `./phone-segment?videoId=${videoId}&start=${Math.floor(startSec)}&end=${Math.ceil(endSec)}&height=${height}`,
       { signal: AbortSignal.timeout(8000) },
     );
     if (!res.ok) return false;
@@ -235,7 +264,7 @@ function extractOnPhone(
   const job = (async (): Promise<boolean> => {
     // Already on the server (e.g. an earlier prefetch covered this
     // range): answer without queueing behind an unrelated extraction.
-    if (await serverHasSegment(videoId, start, end)) return true;
+    if (await serverHasSegment(videoId, start, end, height)) return true;
     // A real request may have started while we checked: prefetch yields.
     if (prefetch && extractBusy()) {
       reportDebug({ event: "prefetch-skip-busy", videoId, start, end, height });
@@ -244,7 +273,7 @@ function extractOnPhone(
     return enqueueExtract(prefetch, async () => {
       // Re-check at the front of the queue: a covering segment may
       // have landed while this task waited.
-      if (await serverHasSegment(videoId, start, end)) return true;
+      if (await serverHasSegment(videoId, start, end, height)) return true;
       return nativeRun();
     });
   })();
@@ -320,7 +349,13 @@ function prefetchDefaultMoment(
 }
 
 function heightForQuality(quality: unknown): number {
-  return quality === "hd" ? 1080 : quality === "data" ? 480 : 720;
+  // Final render source is always at least 720p: a small facecam
+  // crop from a 360/480p source upscaled into the split layout is
+  // visibly blurry. Preview/layout extraction stays 360p (fast);
+  // only createJob/processStep extraction pays for 720p, and the
+  // height-aware server check above stops a 360p preview segment
+  // from being reused for the render.
+  return quality === "hd" ? 1080 : 720;
 }
 
 interface ClipRowLike {
@@ -383,6 +418,74 @@ try {
   setTimeout(() => reportDebug({ event: "bridge-check", bridge: !!nativeBridge(), ua: navigator.userAgent.slice(0, 120) }), 1500);
 } catch { /* diagnostics only */ }
 
+// Wake the free-tier server early (it sleeps when idle; cold wake
+// ~50s). The APK also pings /health on app open. This only starts
+// the wake sooner -- free-tier sleep itself remains.
+function pingHealth(timeoutMs = 90_000): Promise<boolean> {
+  try {
+    return fetch("./health", { signal: AbortSignal.timeout(timeoutMs) })
+      .then((r) => r.ok)
+      .catch(() => false);
+  } catch {
+    return Promise.resolve(false);
+  }
+}
+try {
+  void pingHealth();
+} catch { /* best effort */ }
+
+// Last YouTube URL the user probed/previewed, for moment-typing
+// prefetch below (no App.tsx change needed).
+let lastVideoUrl = "";
+function rememberUrl(args: Record<string, unknown>): void {
+  const url = String(args.url ?? "");
+  if (youtubeId(url)) lastVideoUrl = url;
+}
+
+// Moment-time typing prefetch: when the user types a timestamp
+// (m:ss / h:mm:ss) into any input, debounce, then idle-prefetch
+// that 15s 360p preview segment on the phone so tapping preview
+// finds it already extracted. Prefetch is idle-only + deduped, so
+// it can never delay a real extraction.
+try {
+  let typingTimer: ReturnType<typeof setTimeout> | null = null;
+  document.addEventListener(
+    "input",
+    (ev) => {
+      try {
+        if (!nativeBridge() || !lastVideoUrl) return;
+        const el = ev.target as HTMLInputElement | null;
+        if (!el || el.tagName !== "INPUT") return;
+        const value = String(el.value ?? "").trim();
+        const m = value.match(/^(?:(\d{1,2}):)?([0-5]?\d):([0-5]\d)$/);
+        if (!m) return;
+        const start =
+          Number(m[1] ?? 0) * 3600 + Number(m[2]) * 60 + Number(m[3]);
+        if (typingTimer) clearTimeout(typingTimer);
+        const url = lastVideoUrl;
+        typingTimer = setTimeout(() => {
+          reportDebug({ event: "prefetch-typing", videoId: youtubeId(url), start, end: start + 15, height: 360 });
+          void extractOnPhone(url, start, start + 15, 360, {
+            prefetch: true,
+          }).catch(() => undefined);
+        }, 1500);
+      } catch { /* glue only */ }
+    },
+    true,
+  );
+} catch { /* glue only */ }
+
+// After a preview lands, idle-prefetch the next 15s so scrubbing
+// forward / extending the moment is instant. Idle-only + deduped.
+function prefetchAdjacent(url: string, endSec: number): void {
+  try {
+    if (!nativeBridge() || !youtubeId(url)) return;
+    void extractOnPhone(url, endSec, endSec + 15, 360, {
+      prefetch: true,
+    }).catch(() => undefined);
+  } catch { /* glue only */ }
+}
+
 // Inject deviceId into every call so no call site can forget it.
 export const api = new Proxy(rawApi, {
   get(target, prop, receiver) {
@@ -395,6 +498,7 @@ export const api = new Proxy(rawApi, {
       return f({ deviceId: getDeviceId(), ...args });
     };
     return async (args: Record<string, unknown> = {}) => {
+      rememberUrl(args);
       try {
         if (nativeBridge()) {
           if (action === "getPreviewSegment") {
@@ -426,12 +530,29 @@ export const api = new Proxy(rawApi, {
         // Phone extraction is best-effort glue; the server action still
         // runs and reports its own honest result.
       }
-      const result = await fn({ deviceId: getDeviceId(), ...args });
+      let result: unknown;
+      try {
+        result = await fn({ deviceId: getDeviceId(), ...args });
+      } catch (err) {
+        // Network failure is usually the free-tier server still
+        // waking (or a proxy 502 during wake): ping /health to
+        // finish the wake, then retry ONCE. createJob is excluded
+        // (non-idempotent: a lost response could double-create).
+        if (action === "createJob") throw err;
+        reportDebug({ event: "api-retry-wake", action });
+        await pingHealth();
+        result = await fn({ deviceId: getDeviceId(), ...args });
+      }
       // Probe succeeded: warm the default-moment segment on the phone
       // in the background (deduped across probeMetaFast+probeSource,
       // skipped if the phone is busy). Never blocks this response.
       if (action === "probeMetaFast" || action === "probeSource")
         prefetchDefaultMoment(args, result);
+      if (action === "getPreviewSegment") {
+        const start = Number(args.startSec ?? 0);
+        const end = Math.min(Number(args.endSec ?? start + 15), start + 15);
+        prefetchAdjacent(String(args.url ?? ""), end);
+      }
       return result;
     };
   },
