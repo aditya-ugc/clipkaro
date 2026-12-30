@@ -21,7 +21,7 @@ import { join } from "node:path";
 
 export const clipEngine = definePrivilegedContracts({
   analyzeSource: {
-    request: z.object({ url: z.string(), cacheDir: z.string(), quality: z.enum(["data", "fast", "hd"]), captionLang: z.string(), captionsOn: z.boolean().optional() }),
+    request: z.object({ url: z.string(), cacheDir: z.string(), quality: z.enum(["data", "fast", "hd"]), captionLang: z.string(), captionsOn: z.boolean().optional(), captionsOnly: z.boolean().optional(), deviceId: z.string().optional() }),
     response: z.object({
       ok: z.boolean(),
       error: z.string().nullable(),
@@ -130,6 +130,7 @@ export const clipEngine = definePrivilegedContracts({
       liveSegDur: z.number().nullable(),
       liveBackSec: z.number(),
       clipDurationSec: z.number(),
+      deviceId: z.string().optional(),
     }),
     response: z.object({
       ok: z.boolean(),
@@ -235,7 +236,7 @@ export const clipEngine = definePrivilegedContracts({
     timeoutMs: 120000,
   },
   probeSource: {
-    request: z.object({ url: z.string(), cacheDir: z.string(), captionLang: z.string().optional() }),
+    request: z.object({ url: z.string(), cacheDir: z.string(), captionLang: z.string().optional(), deviceId: z.string().optional() }),
     response: z.object({
       ok: z.boolean(),
       error: z.string().nullable(),
@@ -270,6 +271,7 @@ export const clipEngine = definePrivilegedContracts({
       startSec: z.number(),
       endSec: z.number(),
       cacheDir: z.string(),
+      deviceId: z.string().optional(),
     }),
     response: z.object({
       ok: z.boolean(),
@@ -288,6 +290,7 @@ export const clipEngine = definePrivilegedContracts({
       startSec: z.number(),
       windowSec: z.number(),
       cacheDir: z.string(),
+      deviceId: z.string().optional(),
     }),
     response: z.object({
       ok: z.boolean(),
@@ -302,6 +305,7 @@ export const clipEngine = definePrivilegedContracts({
       streamUrls: z.array(z.string()),
       atSec: z.number(),
       cacheDir: z.string(),
+      deviceId: z.string().optional(),
     }),
     response: z.object({
       ok: z.boolean(),
@@ -335,6 +339,41 @@ export const clipEngine = definePrivilegedContracts({
       ),
     }),
     timeoutMs: 30000,
+  },
+  // High-energy auto moments: loudness + scene-change scan. Modes:
+  // VOD/upload sampled windows; live = capture (DVR tail for YouTube,
+  // forward-record for Twitch/Kick) then picks relative to capture.
+  energyMoments: {
+    request: z.object({
+      urls: z.array(z.string()),
+      segmentPath: z.string().nullable().optional(),
+      segmentBase64: z.string().nullable().optional(),
+      isLive: z.boolean(),
+      liveEdgeSq: z.number().nullable().optional(),
+      liveSegDur: z.number().nullable().optional(),
+      durationSec: z.number(),
+      clipLengthSec: z.number(),
+      count: z.number(),
+      cacheDir: z.string(),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().nullable(),
+      picks: z.array(
+        z.object({
+          startSec: z.number(),
+          endSec: z.number(),
+          score: z.number(),
+          loudDb: z.number(),
+          scene: z.number(),
+        }),
+      ),
+      capturePath: z.string().nullable(),
+      captureDurSec: z.number(),
+      scannedSec: z.number(),
+      debug: z.string(),
+    }),
+    timeoutMs: 300000,
   },
 });
 
@@ -623,8 +662,18 @@ function friendlyDownloadError(stderr: string): string {
     return "This video is region-blocked on the server.";
   if (s.includes("video unavailable") || s.includes("removed") || s.includes("deleted"))
     return "This video is unavailable or was removed.";
+  if (s.includes("not currently live") || s.includes("is offline") || s.includes("channel is not live"))
+    return "This channel is not live right now. Paste a VOD link from the channel, or try again when the stream is live.";
+  if (s.includes("subscribers-only") || s.includes("members-only") || s.includes("subscriber-only") || s.includes("paid content"))
+    return "This VOD is for subscribers/members only, so it cannot be clipped here.";
   if (s.includes("is live") || s.includes("live event") || s.includes("premieres"))
     return "This stream is live and its live feed could not be read just now. Retrying automatically...";
+  if (
+    s.includes("unable to download") || s.includes("incompleteread") ||
+    s.includes("remote end closed") || s.includes("connection reset") ||
+    s.includes("read operation timed out") || s.includes("timed out")
+  )
+    return "The platform connection dropped while reading this link. Retrying automatically...";
   if (s.includes("429") || s.includes("too many requests") || s.includes("bot"))
     return "The platform is rate-limiting the server right now. Wait a few minutes and tap Retry.";
   const lastLine = stderr.trim().split("\n").filter(Boolean).pop() ?? "";
@@ -636,8 +685,12 @@ function formatForQuality(quality: "data" | "fast" | "hd" | "preview"): string {
   // slowly; H.264 segment URLs work and render fast.
   const cap = quality === "hd" ? 1080 : quality === "fast" ? 720 : quality === "preview" ? 240 : 480;
   if (quality === "preview")
-    return `bv*[height<=240][vcodec^=avc1]+worstaudio[ext=m4a]/bv*[height<=240][vcodec^=avc1]+ba[ext=m4a]/b[height<=240][vcodec^=avc1]/b`;
-  return `bv*[height<=${cap}][vcodec^=avc1]+ba[ext=m4a]/bv*[height<=${cap}][vcodec^=avc1]+ba/bv*[vcodec^=avc1]+ba/b[ext=mp4][vcodec^=avc1]/b[height<=${cap}]/b`;
+    return `bv*[height<=240][vcodec^=avc1]+worstaudio[ext=m4a]/bv*[height<=240][vcodec^=avc1]+ba[ext=m4a]/b[height<=240][vcodec^=avc1]/b[height<=360][vcodec^=avc1]/b[height<=360]/worst`;
+  // Capped combined formats MUST come before any uncapped fallback:
+  // Kick (and some Twitch) HLS has no audio-only format, so bv+ba
+  // fails there and an uncapped b[ext=mp4] used to grab 1080p60 for
+  // Fast quality and even for 240p previews (measured 2026-12-30).
+  return `bv*[height<=${cap}][vcodec^=avc1]+ba[ext=m4a]/bv*[height<=${cap}][vcodec^=avc1]+ba/b[height<=${cap}][vcodec^=avc1]/b[height<=${cap}]/bv*[vcodec^=avc1]+ba/b[ext=mp4][vcodec^=avc1]/b`;
 }
 
 
@@ -740,6 +793,85 @@ function parseVtt(raw: string): Cue[] {
       deduped[i]!.end = next.start;
   }
   return deduped.filter((c) => c.end > c.start);
+}
+
+// srv3 XML (<timedtext><body><p t="ms" d="ms"><s>word </s>…</p>) and
+// srv1 (<transcript><text start="s" dur="s">…). YouTube returns this
+// when a caption baseUrl already carries fmt=srv3 and a second
+// fmt=json3 is appended (first fmt wins) — the phone upload that
+// 400'd on 2026-12-30. server-main now normalises uploads to json3,
+// but parse it here too so a raw XML file can never silently lose cues.
+function parseTimedtextXml(raw: string): Cue[] {
+  const decode = (s: string) =>
+    s
+      .replace(/&#x([0-9a-fA-F]+);/g, (_, h: string) =>
+        String.fromCodePoint(parseInt(h, 16)),
+      )
+      .replace(/&#(\d+);/g, (_, d: string) => String.fromCodePoint(Number(d)))
+      .replace(/&quot;/g, '"')
+      .replace(/&apos;/g, "'")
+      .replace(/&lt;/g, "<")
+      .replace(/&gt;/g, ">")
+      .replace(/&amp;/g, "&");
+  const cues: Cue[] = [];
+  const pRe = /<p\b([^>]*)>([\s\S]*?)<\/p>/g;
+  let m: RegExpExecArray | null;
+  while ((m = pRe.exec(raw)) !== null) {
+    const t = Number(m[1]!.match(/\bt="(\d+)"/)?.[1] ?? NaN);
+    if (!Number.isFinite(t)) continue;
+    const d = Number(m[1]!.match(/\bd="(\d+)"/)?.[1] ?? 2000);
+    const text = decode(m[2]!.replace(/<br\s*\/?>/gi, " ").replace(/<[^>]+>/g, ""))
+      .replace(/\s+/g, " ")
+      .trim();
+    if (text)
+      cues.push({
+        start: t / 1000,
+        end: t / 1000 + Math.max(0.4, (Number.isFinite(d) ? d : 2000) / 1000),
+        text,
+      });
+  }
+  if (cues.length === 0) {
+    const textRe = /<text\b([^>]*)>([\s\S]*?)<\/text>/g;
+    while ((m = textRe.exec(raw)) !== null) {
+      const start = Number(m[1]!.match(/\bstart="([\d.]+)"/)?.[1] ?? NaN);
+      if (!Number.isFinite(start)) continue;
+      const dur = Number(m[1]!.match(/\bdur="([\d.]+)"/)?.[1] ?? 2);
+      const text = decode(m[2]!.replace(/<[^>]+>/g, ""))
+        .replace(/\s+/g, " ")
+        .trim();
+      if (text)
+        cues.push({
+          start,
+          end: start + Math.max(0.4, Number.isFinite(dur) ? dur : 2),
+          text,
+        });
+    }
+  }
+  cues.sort((a, b) => a.start - b.start);
+  for (let i = 0; i < cues.length - 1; i++) {
+    const next = cues[i + 1]!;
+    if (next.start > cues[i]!.start && cues[i]!.end > next.start)
+      cues[i]!.end = next.start;
+  }
+  return cues.filter((c) => c.end > c.start);
+}
+
+// Any caption payload shape YouTube/phone can hand us.
+function parseAnyCaptions(raw: string): Cue[] {
+  const head = raw.trimStart();
+  if (head.startsWith("{")) return parseJson3(raw);
+  if (head.startsWith("<")) return parseTimedtextXml(raw);
+  if (head.startsWith("WEBVTT")) return parseVtt(raw);
+  return [];
+}
+
+// Caption baseUrls from some clients already contain fmt=srv3;
+// appending &fmt=json3 makes a duplicate param and YouTube honours
+// the first (XML). Replace any existing fmt instead of appending.
+function withCaptionFmt(baseUrl: string, fmt: string): string {
+  if (/[?&]fmt=[^&]*/.test(baseUrl))
+    return baseUrl.replace(/([?&])fmt=[^&]*/, `$1fmt=${fmt}`);
+  return `${baseUrl}${baseUrl.includes("?") ? "&" : "?"}fmt=${fmt}`;
 }
 
 
@@ -855,6 +987,9 @@ export function findPhoneSegment(
   videoId: string | null,
   startSec: number,
   endSec: number,
+  // Per-device isolation: a segment uploaded by one phone is only
+  // used for that same device's jobs (when the caller knows it).
+  deviceId?: string | null,
 ): PhoneSegment | null {
   if (!videoId) return null;
   const dir = join(cacheDir, "phone-segments");
@@ -876,8 +1011,10 @@ export function findPhoneSegment(
         videoFile?: string;
         audioFile?: string | null;
         createdAt?: number;
+        deviceId?: string;
       };
       if (meta.videoId !== videoId) continue;
+      if (deviceId && meta.deviceId && meta.deviceId !== deviceId) continue;
       const segStart = Number(meta.segStartSec);
       const segEnd = Number(meta.segEndSec);
       if (!Number.isFinite(segStart) || !Number.isFinite(segEnd)) continue;
@@ -931,6 +1068,7 @@ export function findPhoneSegment(
 export function hasPhoneSegmentAny(
   cacheDir: string,
   videoId: string | null,
+  deviceId?: string | null,
 ): boolean {
   if (!videoId) return false;
   const dir = join(cacheDir, "phone-segments");
@@ -940,9 +1078,11 @@ export function hasPhoneSegmentAny(
         const meta = JSON.parse(readFileSync(join(dir, name), "utf8")) as {
           videoId?: string;
           videoFile?: string;
+          deviceId?: string;
         };
         if (
           meta.videoId === videoId &&
+          (!deviceId || !meta.deviceId || meta.deviceId === deviceId) &&
           meta.videoFile &&
           !meta.videoFile.includes("/") &&
           existsSync(join(dir, meta.videoFile))
@@ -969,17 +1109,28 @@ export function hasPhoneSegmentAny(
 export function readPhoneCaptions(
   cacheDir: string,
   videoId: string | null,
+  // Per-device isolation: captions are stored per uploading device
+  // (<videoId>.<deviceId>.json); another device never reads them.
+  // Legacy unscoped files are only read when no device is known.
+  deviceId?: string | null,
 ): { cues: Cue[]; lang: string | null } {
   if (!videoId) return { cues: [], lang: null };
   const dir = join(cacheDir, "phone-captions");
   let names: string[] = [];
   try {
-    names = readdirSync(dir).filter(
-      (n) =>
-        n === `${videoId}.json` ||
-        n === `${videoId}.json3` ||
-        (n.startsWith(`${videoId}.`) && /\.(json|json3)$/.test(n)),
-    );
+    names = readdirSync(dir).filter((n) => {
+      if (deviceId)
+        return n === `${videoId}.${deviceId}.json` ||
+          n === `${videoId}.${deviceId}.json3`;
+      return (
+        n !== `${videoId}.meta.json` &&
+        (n === `${videoId}.json` ||
+          n === `${videoId}.json3` ||
+          n === `${videoId}.xml` ||
+          n === `${videoId}.vtt` ||
+          (n.startsWith(`${videoId}.`) && /\.(json|json3|xml|vtt)$/.test(n)))
+      );
+    });
   } catch {
     return { cues: [], lang: null };
   }
@@ -993,8 +1144,9 @@ export function readPhoneCaptions(
     try {
       const raw = readFileSync(join(dir, name), "utf8");
       if (!raw.trim()) continue;
-      let cues = parseJson3(raw);
-      if (cues.length === 0) {
+      // json3, srv3/srv1 XML or vtt — whatever the phone uploaded.
+      let cues = parseAnyCaptions(raw);
+      if (cues.length === 0 && raw.trimStart().startsWith("{")) {
         const data = JSON.parse(raw) as Record<string, unknown>;
         const inner =
           (data.json3 as Record<string, unknown> | undefined) ??
@@ -1040,10 +1192,30 @@ export function readPhoneCaptions(
       }
       const langSuffix = name
         .slice(videoId.length + 1)
-        .replace(/\.(json|json3)$/, "");
+        .replace(/\.(json|json3|xml|vtt)$/, "");
+      // Real lang lives in the server-main sidecar (<videoId>.meta.json).
+      let metaLang: string | null = null;
+      try {
+        const meta = JSON.parse(
+          readFileSync(
+            join(
+              dir,
+              deviceId
+                ? `${videoId}.${deviceId}.meta.json`
+                : `${videoId}.meta.json`,
+            ),
+            "utf8",
+          ),
+        ) as { lang?: unknown };
+        if (typeof meta.lang === "string" && meta.lang) metaLang = meta.lang;
+      } catch {
+        // no sidecar: fall back to the file-name suffix
+      }
       return {
         cues: cues.slice(0, 12000),
-        lang: langSuffix && langSuffix !== "json" ? langSuffix : "phone",
+        lang:
+          metaLang ??
+          (langSuffix && langSuffix !== "json" ? langSuffix : "phone"),
       };
     } catch {
       // unreadable file: try the next candidate
@@ -1287,11 +1459,11 @@ async function cuesFromWatchInfo(
   });
   for (const track of ordered.slice(0, 2)) {
     if (!track.baseUrl) continue;
-    const raw = await fetchTextCapped(`${track.baseUrl}&fmt=json3`, 3000, {
+    const raw = await fetchTextCapped(withCaptionFmt(track.baseUrl, "json3"), 3000, {
       referer: "https://www.youtube.com/",
     });
     if (!raw || !raw.trim()) continue;
-    const cues = parseJson3(raw).filter((c) => c.text.trim() && c.end > c.start);
+    const cues = parseAnyCaptions(raw).filter((c) => c.text.trim() && c.end > c.start);
     if (cues.length > 0)
       return { cues: cues.slice(0, 12000), lang: track.languageCode ?? null };
   }
@@ -1299,7 +1471,7 @@ async function cuesFromWatchInfo(
 }
 
 interface LiveStreamRow {
-  platform: "youtube";
+  platform: "youtube" | "twitch" | "kick";
   title: string;
   streamer: string;
   category: string | null;
@@ -1371,7 +1543,7 @@ async function searchLiveStreams(item: {
 let liveCatalogMemCache: { at: number; streams: LiveStreamRow[] } | null = null;
 
 
-async function slimInfo(
+export async function slimInfo(
   ytdlp: string[],
   cacheDir: string,
   url: string,
@@ -1399,7 +1571,9 @@ async function slimInfo(
   // Parallel race, hard-capped: sequential client retries on a
   // blocked datacenter IP used to stack past 90s. First success wins;
   // total budget ~6s, then fast watch-page metadata.
-  const attempts: Promise<RunResult>[] = [attempt(extra, 6000)];
+  const attempts: Promise<RunResult>[] = [
+    attempt(extra, isYouTubeUrl(url) ? 6000 : 15000),
+  ];
   if (
     process.env.CLIPKARO_HOSTED &&
     isYouTubeUrl(url) &&
@@ -1411,7 +1585,11 @@ async function slimInfo(
       );
     }
   }
-  const results = await Promise.all(attempts);
+  let results = await Promise.all(attempts);
+  // Kick/Twitch extraction intermittently drops connections
+  // (IncompleteRead / remote-closed, measured 2026-12-30): one retry.
+  if (!results.some((r) => r.code === 0) && !isYouTubeUrl(url))
+    results = [await attempt(extra, 15000)];
   const res = results.find((r) => r.code === 0) ?? results[0]!;
   if (res.code === 0) {
     try {
@@ -1449,6 +1627,89 @@ async function slimInfo(
   return { info: null, error: friendlyDownloadError(res.stderr) };
 }
 
+// One extraction for Twitch/Kick: metadata + every format URL in a
+// single yt-dlp call. The old path ran slim+fast+data+preview as 4
+// parallel extractions; Kick's playback API truncates connections
+// under that burst (IncompleteRead, measured 2026-12-30).
+async function nonYtInfo(
+  ytdlp: string[],
+  cacheDir: string,
+  url: string,
+  quality: "data" | "fast" | "hd",
+): Promise<{
+  info: Record<string, unknown> | null;
+  error: string;
+  streamUrls: string[];
+  dataUrls: string[];
+  previewUrls: string[];
+}> {
+  const attempt = () =>
+    run(
+      ytdlp[0]!,
+      [
+        ...ytdlp.slice(1),
+        "--no-playlist", "--skip-download",
+        "--socket-timeout", "8", "--no-warnings",
+        "--print",
+        "%(.{id,title,duration,is_live,live_status,channel,uploader,thumbnail,concurrent_view_count,release_timestamp,timestamp,formats})j",
+        url,
+      ],
+      { timeoutMs: 20000, env: ytdlpEnv(cacheDir) },
+    );
+  let res = await attempt();
+  if (res.code !== 0) res = await attempt(); // one retry: Kick drops
+  if (res.code !== 0)
+    return {
+      info: null,
+      error: friendlyDownloadError(res.stderr),
+      streamUrls: [], dataUrls: [], previewUrls: [],
+    };
+  try {
+    const line = res.stdout.trim().split("\n").filter(Boolean).pop() ?? "{}";
+    const info = JSON.parse(line) as Record<string, unknown>;
+    const formats = (
+      Array.isArray(info.formats) ? info.formats : []
+    ) as {
+      url?: string;
+      height?: number;
+      vcodec?: string;
+      acodec?: string;
+    }[];
+    const pick = (cap: number): string[] => {
+      const usable = formats.filter(
+        (f) =>
+          typeof f.url === "string" &&
+          f.url.startsWith("http") &&
+          typeof f.height === "number" &&
+          f.height > 0 &&
+          f.vcodec !== "none",
+      );
+      const capped = usable
+        .filter((f) => f.height! <= cap)
+        .sort((a, b) => b.height! - a.height!);
+      const chosen =
+        capped.find((f) => (f.vcodec ?? "").startsWith("avc1")) ??
+        capped[0] ??
+        usable.sort((a, b) => a.height! - b.height!)[0];
+      return chosen?.url ? [chosen.url] : [];
+    };
+    const cap = quality === "hd" ? 1080 : quality === "fast" ? 720 : 480;
+    return {
+      info,
+      error: "",
+      streamUrls: pick(cap),
+      dataUrls: pick(480),
+      previewUrls: pick(240),
+    };
+  } catch {
+    return {
+      info: null,
+      error: "The platform returned unreadable video details. Retrying...",
+      streamUrls: [], dataUrls: [], previewUrls: [],
+    };
+  }
+}
+
 async function resolveStreamUrls(
   ytdlp: string[],
   cacheDir: string,
@@ -1462,16 +1723,18 @@ async function resolveStreamUrls(
     : formatForQuality(quality);
   // Parallel client race, 6s cap: sequential retries hung actions on
   // blocked datacenter IPs. First non-empty result wins.
-  const clientAttempts: string[][] =
-    process.env.CLIPKARO_HOSTED && isYouTubeUrl(url)
+  // Twitch/Kick: ONE extraction (the youtube player_client args are
+  // no-ops there, so the old parallel pair just extracted twice and
+  // doubled the flake/rate-limit surface) with a longer cap — Kick
+  // live resolve measured >6s and intermittently drops connections.
+  const clientAttempts: string[][] = isYouTubeUrl(url)
+    ? process.env.CLIPKARO_HOSTED
       ? [
           ["--extractor-args", "youtube:player_client=tv_embedded"],
           ["--extractor-args", "youtube:player_client=mweb"],
         ]
-      : [
-          ["--extractor-args", "youtube:player_client=tv_embedded"],
-          [],
-        ];
+      : [["--extractor-args", "youtube:player_client=tv_embedded"], []]
+    : [[]];
   const results = await Promise.all(
     clientAttempts.map((extra) =>
       run(
@@ -1483,13 +1746,32 @@ async function resolveStreamUrls(
           ...extra,
           "-f", selector, "-g", url,
         ],
-        { timeoutMs: 6000, env: ytdlpEnv(cacheDir) },
+        {
+          timeoutMs: isYouTubeUrl(url) ? 6000 : 15000,
+          env: ytdlpEnv(cacheDir),
+        },
       ),
     ),
   );
   for (const res of results) {
     if (res.code === 0) {
       const urls = res.stdout.trim().split("\n").filter(Boolean).slice(0, 2);
+      if (urls.length > 0) return urls;
+    }
+  }
+  if (!isYouTubeUrl(url)) {
+    const retry = await run(
+      ytdlp[0]!,
+      [
+        ...ytdlp.slice(1),
+        "--no-playlist", "--skip-download",
+        "--socket-timeout", "8", "--no-warnings",
+        "-f", selector, "-g", url,
+      ],
+      { timeoutMs: 15000, env: ytdlpEnv(cacheDir) },
+    );
+    if (retry.code === 0) {
+      const urls = retry.stdout.trim().split("\n").filter(Boolean).slice(0, 2);
       if (urls.length > 0) return urls;
     }
   }
@@ -1599,7 +1881,7 @@ async function fetchCues(
       if (!res.ok) continue;
       const raw = await res.text();
       if (!raw.trim()) continue;
-      const cues = (cand.ext === "json3" ? parseJson3(raw) : parseVtt(raw))
+      const cues = parseAnyCaptions(raw)
         .filter((c) => c.text.trim().length > 0 && c.end > c.start);
       if (cues.length > 0) return { cues: cues.slice(0, 12000), lang: cand.lang };
     } catch {
@@ -1763,7 +2045,7 @@ function cropScale(
   const cy = clamp(region.y, 0, 1) * srcH;
   const x = Math.round(clamp(cx - cropW / 2, 0, Math.max(0, srcW - cropW)));
   const y = Math.round(clamp(cy - cropH / 2, 0, Math.max(0, srcH - cropH)));
-  return `crop=${cropW}:${cropH}:${x}:${y},scale=${targetW}:${targetH}:flags=bilinear,setsar=1`;
+  return `crop=${cropW}:${cropH}:${x}:${y},scale=${targetW}:${targetH}:flags=lanczos,unsharp=5:5:0.6:5:5:0.0,setsar=1`;
 }
 
 // Crop exactly the user's GAME/CAM box (fractions of the source frame),
@@ -1808,7 +2090,7 @@ function cropBox(
   else y = (boxTop + boxBottom) / 2 - cropH / 2;
   x = Math.round(clamp(x, 0, Math.max(0, srcW - cropW)));
   y = Math.round(clamp(y, 0, Math.max(0, srcH - cropH)));
-  return `crop=${cropW}:${cropH}:${x}:${y},scale=${targetW}:${targetH}:flags=bilinear,setsar=1`;
+  return `crop=${cropW}:${cropH}:${x}:${y},scale=${targetW}:${targetH}:flags=lanczos,unsharp=5:5:0.6:5:5:0.0,setsar=1`;
 }
 
 function fitWidth(srcW: number, srcH: number, targetW: number): number {
@@ -1837,7 +2119,7 @@ function buildLayoutFilter(
   const gameFull = cropBox(srcW, srcH, W, H, s.gameBox);
   const camFull = cropBox(srcW, srcH, W, H, s.camBox);
   const borderHex = `0x${(s.borderColor || "#2f7cff").replace("#", "")}`;
-  const borderW = Math.round(clamp(s.borderPx || 6, 0, 24) * (W / 1080));
+  const borderW = Math.round(clamp(s.borderPx ?? 6, 0, 24) * (W / 1080));
   const pipOverlay = (base: string, pipW: number, pipH: number, circle: boolean) => {
     const margin = Math.round(W * 0.035);
     const x = Math.round(clamp(s.pipX, 0, 1) * (W - pipW - margin * 2)) + margin;
@@ -1915,18 +2197,18 @@ function buildLayoutFilter(
     case "whole": {
       const fh = fitWidth(srcW, srcH, W);
       const barY = Math.round((H - fh) / 2);
-      return `[0:v]fps=30,split=2[bg][fg];[bg]scale=${W}:${H},drawbox=x=0:y=0:w=${W}:h=${H}:color=0x071426:t=fill,setsar=1[bgb];[fg]scale=${W}:${fh}:flags=bilinear,setsar=1[fgs];[bgb][fgs]overlay=0:${barY}`;
+      return `[0:v]fps=30,split=2[bg][fg];[bg]scale=${W}:${H},drawbox=x=0:y=0:w=${W}:h=${H}:color=0x071426:t=fill,setsar=1[bgb];[fg]scale=${W}:${fh}:flags=lanczos,unsharp=5:5:0.5:5:5:0.0,setsar=1[fgs];[bgb][fgs]overlay=0:${barY}`;
     }
     case "cam_game": {
       const fh = fitWidth(srcW, srcH, W);
       const camH = even(H * 0.34);
       const y = camH + Math.round((H - camH - fh) / 2);
-      return `[0:v]fps=30,split=3[bg][fg][cm];[bg]scale=${W}:${H},drawbox=x=0:y=0:w=${W}:h=${H}:color=0x071426:t=fill,setsar=1[bgb];[fg]scale=${W}:${fh}:flags=bilinear,setsar=1[fgs];[cm]${cropBox(srcW, srcH, W, camH, s.camBox)}[cams];[bgb][fgs]overlay=0:${y}[mid];[mid][cams]overlay=0:0`;
+      return `[0:v]fps=30,split=3[bg][fg][cm];[bg]scale=${W}:${H},drawbox=x=0:y=0:w=${W}:h=${H}:color=0x071426:t=fill,setsar=1[bgb];[fg]scale=${W}:${fh}:flags=lanczos,unsharp=5:5:0.5:5:5:0.0,setsar=1[fgs];[cm]${cropBox(srcW, srcH, W, camH, s.camBox)}[cams];[bgb][fgs]overlay=0:${y}[mid];[mid][cams]overlay=0:0`;
     }
     case "blur_cam": {
       const fh = fitWidth(srcW, srcH, W);
       const camH = even(H * 0.3);
-      return `[0:v]fps=30,split=3[bg][fg][cm];[bg]scale=${W}:${H}:force_original_aspect_ratio=increase,crop=${W}:${H},boxblur=24:2,setsar=1[bgb];[fg]scale=${W}:${fh}:flags=bilinear,setsar=1[fgs];[cm]${cropBox(srcW, srcH, W, camH, s.camBox)}[cams];[bgb][cams]overlay=0:${Math.round(H * 0.06)}[mid];[mid][fgs]overlay=0:${Math.round(H * 0.42)}`;
+      return `[0:v]fps=30,split=3[bg][fg][cm];[bg]scale=${W}:${H}:force_original_aspect_ratio=increase,crop=${W}:${H},boxblur=24:2,setsar=1[bgb];[fg]scale=${W}:${fh}:flags=lanczos,unsharp=5:5:0.5:5:5:0.0,setsar=1[fgs];[cm]${cropBox(srcW, srcH, W, camH, s.camBox)}[cams];[bgb][cams]overlay=0:${Math.round(H * 0.06)}[mid];[mid][fgs]overlay=0:${Math.round(H * 0.42)}`;
     }
     case "polaroid": {
       const cardW = even(W * 0.86);
@@ -1952,18 +2234,18 @@ function buildLayoutFilter(
     }
     case "blur": {
       const fh = fitWidth(srcW, srcH, W);
-      return `[0:v]fps=30,${blurBg};[fg]scale=${W}:${fh}:flags=bilinear,setsar=1[fgs];[bgb][fgs]overlay=0:(H-h)/2`;
+      return `[0:v]fps=30,${blurBg};[fg]scale=${W}:${fh}:flags=lanczos,unsharp=5:5:0.5:5:5:0.0,setsar=1[fgs];[bgb][fgs]overlay=0:(H-h)/2`;
     }
     case "minimal_fit": {
       const fh = fitWidth(srcW, srcH, W);
       const barY = Math.round((H - fh) / 2);
-      return `[0:v]fps=30,split=2[bg][fg];[bg]scale=${W}:${H},drawbox=x=0:y=0:w=${W}:h=${H}:color=0x071426:t=fill,setsar=1[bgb];[fg]scale=${W}:${fh}:flags=bilinear,setsar=1[fgs];[bgb][fgs]overlay=0:${barY},drawbox=x=0:y=${barY - 6}:w=${W}:h=6:color=0x2F7CFF:t=fill,drawbox=x=0:y=${barY + fh}:w=${W}:h=6:color=0x2F7CFF:t=fill`;
+      return `[0:v]fps=30,split=2[bg][fg];[bg]scale=${W}:${H},drawbox=x=0:y=0:w=${W}:h=${H}:color=0x071426:t=fill,setsar=1[bgb];[fg]scale=${W}:${fh}:flags=lanczos,unsharp=5:5:0.5:5:5:0.0,setsar=1[fgs];[bgb][fgs]overlay=0:${barY},drawbox=x=0:y=${barY - 6}:w=${W}:h=6:color=0x2F7CFF:t=fill,drawbox=x=0:y=${barY + fh}:w=${W}:h=6:color=0x2F7CFF:t=fill`;
     }
     case "hook_banner": {
       const fh = fitWidth(srcW, srcH, W);
       const bandH = even(H * 0.2);
       const y = bandH + Math.round((H - bandH - fh) / 2);
-      return `[0:v]fps=30,${blurBg};[fg]scale=${W}:${fh}:flags=bilinear,setsar=1[fgs];[bgb][fgs]overlay=0:${y},drawbox=x=0:y=0:w=${W}:h=${bandH}:color=0x2F7CFF:t=fill`;
+      return `[0:v]fps=30,${blurBg};[fg]scale=${W}:${fh}:flags=lanczos,unsharp=5:5:0.5:5:5:0.0,setsar=1[fgs];[bgb][fgs]overlay=0:${y},drawbox=x=0:y=0:w=${W}:h=${bandH}:color=0x2F7CFF:t=fill`;
     }
     case "caption_focus": {
       const top = cropScale(srcW, srcH, W, even(H * 0.6), s.main);
@@ -2667,6 +2949,19 @@ async function downloadChunkToFile(
   }
   if (urls.length === 0)
     return fail("No downloadable stream URL is available. Tap Retry to refresh the link.");
+  // Twitch/Kick VOD: HLS segment-range download (ffmpeg seeking on
+  // these playlists measured ~20s for 30s, over the chunk timeout).
+  if (urls.length === 1 && isHlsUrl(urls[0]!)) {
+    const hls = await downloadHlsRange(
+      urls[0]!, startSec, endSec, cacheDir, fileName,
+    );
+    if (hls)
+      return {
+        ok: true, error: null, path: hls.path,
+        durationSec: hls.durationSec, offsetSec: hls.offsetSec,
+        audioPath: null, audioOffsetSec: 0, debug: "hls-range",
+      };
+  }
   // Fast path: ranged sidx segment fetch, video+audio in parallel.
   const rangedStarted = Date.now();
   let rangedDebug = "ranged:skipped";
@@ -2796,6 +3091,628 @@ async function downloadChunkToFile(
   };
 }
 
+// ---------- HLS segment-range download (Twitch/Kick VOD + live tail) ----------
+// Twitch/Kick stream URLs are HLS media playlists of 2-10s .ts segments.
+// ffmpeg input-seeking on them measured ~20s for a 30s segment (over the
+// 18s chunk timeout, so renders failed); fetching only the overlapping
+// segments in parallel and concat-copying takes ~1-3s. Live playlists
+// only carry a short tail (Twitch ~6-30s, Kick ~28s measured
+// 2026-12-30), so live capture uses the tail when the wanted window
+// fits and forward-records otherwise.
+
+interface HlsSegment {
+  url: string;
+  dur: number;
+  start: number; // cumulative seconds from playlist start
+  title: string;
+}
+
+function isHlsUrl(url: string): boolean {
+  return /\.m3u8($|\?)/.test(url) || url.includes("/playlist/") ||
+    url.includes("live-video.net") || url.includes("ttvnw.net");
+}
+
+async function fetchHlsSegments(
+  playlistUrl: string,
+): Promise<{ segments: HlsSegment[]; totalDur: number; isLive: boolean } | null> {
+  try {
+    let url = playlistUrl;
+    for (let hop = 0; hop < 3; hop++) {
+      const res = await fetch(url, {
+        signal: AbortSignal.timeout(15000),
+        headers: { "user-agent": FAST_UA },
+      });
+      if (!res.ok) return null;
+      const text = await res.text();
+      if (!text.includes("#EXTM3U")) return null;
+      const lines = text.split("\n").map((l) => l.trim()).filter(Boolean);
+      // Master playlist: pick the best variant at or under 720p.
+      const variants: { url: string; height: number }[] = [];
+      for (let i = 0; i < lines.length; i++) {
+        if (lines[i]!.startsWith("#EXT-X-STREAM-INF")) {
+          const h = Number(lines[i]!.match(/RESOLUTION=\d+x(\d+)/)?.[1] ?? 0);
+          const next = lines[i + 1];
+          if (next && !next.startsWith("#"))
+            variants.push({ url: new URL(next, url).toString(), height: h });
+        }
+      }
+      if (variants.length > 0) {
+        variants.sort((a, b) => a.height - b.height);
+        const pick =
+          [...variants].reverse().find((v) => v.height > 0 && v.height <= 720) ??
+          variants[0]!;
+        url = pick.url;
+        continue;
+      }
+      const segments: HlsSegment[] = [];
+      let acc = 0;
+      let pendingDur: number | null = null;
+      let pendingTitle = "";
+      for (const line of lines) {
+        if (line.startsWith("#EXTINF:")) {
+          pendingDur = Number(line.slice(8).split(",")[0]) || 0;
+          pendingTitle = line.slice(8).split(",").slice(1).join(",");
+        } else if (!line.startsWith("#") && pendingDur !== null) {
+          segments.push({
+            url: new URL(line, url).toString(),
+            dur: pendingDur,
+            start: acc,
+            title: pendingTitle,
+          });
+          acc += pendingDur;
+          pendingDur = null;
+          pendingTitle = "";
+        }
+      }
+      if (segments.length === 0) return null;
+      return {
+        segments,
+        totalDur: acc,
+        isLive: !text.includes("#EXT-X-ENDLIST"),
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function downloadHlsSegmentsToFile(
+  segments: HlsSegment[],
+  cacheDir: string,
+  outPath: string,
+): Promise<boolean> {
+  if (segments.length === 0) return false;
+  mkdirSync(cacheDir, { recursive: true });
+  const stamp = `${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
+  const paths = segments.map((_, i) => join(cacheDir, `hls-${stamp}-${i}.ts`));
+  let idx = 0;
+  let failed = false;
+  const worker = async () => {
+    while (idx < segments.length && !failed) {
+      const i = idx++;
+      let ok = false;
+      for (let attempt = 0; attempt < 3 && !ok; attempt++) {
+        try {
+          const res = await fetch(segments[i]!.url, {
+            signal: AbortSignal.timeout(30000),
+            headers: { "user-agent": FAST_UA },
+          });
+          if (!res.ok) continue;
+          const bytes = new Uint8Array(await res.arrayBuffer());
+          if (bytes.length < 1000) continue;
+          writeFileSync(paths[i]!, bytes);
+          ok = true;
+        } catch {
+          // retry
+        }
+      }
+      if (!ok) failed = true;
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(6, segments.length) }, worker),
+  );
+  if (failed) return false;
+  const listPath = join(cacheDir, `hls-list-${stamp}.txt`);
+  writeFileSync(
+    listPath,
+    paths.map((p) => `file '${p.replace(/'/g, "'\\''")}'`).join("\n"),
+  );
+  const mux = await run(
+    "ffmpeg",
+    [
+      "-hide_banner", "-loglevel", "error",
+      "-f", "concat", "-safe", "0", "-i", listPath,
+      "-c", "copy", "-avoid_negative_ts", "make_zero",
+      "-movflags", "+faststart", "-y", outPath,
+    ],
+    { timeoutMs: 60000 },
+  );
+  return mux.code === 0 && existsSync(outPath);
+}
+
+// Download [startSec,endSec] of an HLS VOD by segment range. offsetSec
+// is where startSec sits inside the returned file (segment granularity).
+async function downloadHlsRange(
+  playlistUrl: string,
+  startSec: number,
+  endSec: number,
+  cacheDir: string,
+  fileName: string,
+): Promise<{ path: string; offsetSec: number; durationSec: number } | null> {
+  const pl = await fetchHlsSegments(playlistUrl);
+  if (!pl || pl.isLive) return null;
+  const wanted = pl.segments.filter(
+    (seg) => seg.start + seg.dur > startSec && seg.start < endSec,
+  );
+  if (wanted.length === 0) return null;
+  const outPath = join(cacheDir, fileName);
+  if (!(await downloadHlsSegmentsToFile(wanted, cacheDir, outPath)))
+    return null;
+  const probed = await probe(outPath);
+  if (!probed || probed.durationSec < Math.min(3, endSec - startSec - 2))
+    return null;
+  return {
+    path: outPath,
+    offsetSec: Math.max(0, startSec - wanted[0]!.start),
+    durationSec: probed.durationSec,
+  };
+}
+
+// ---------- high-energy auto moments (loudness + scene change) ----------
+// Fallback when there is no most-replayed heatmap (Twitch/Kick/upload,
+// most YouTube): per-second audio RMS + scene-change score, sliding
+// clip-length window, top non-overlapping picks. This is the "audience
+// pagal" signal: shouting/cheering + fast visual change.
+
+interface EnergyPick {
+  startSec: number;
+  endSec: number;
+  score: number;
+  loudDb: number;
+  scene: number;
+}
+
+async function scanEnergyPerSecond(
+  input: string,
+  offsetSec: number,
+  windowSec: number,
+  isRemote: boolean,
+): Promise<{ rmsDb: number[]; scene: number[] } | null> {
+  const seek = isRemote
+    ? ["-user_agent", FAST_UA, "-ss", String(Math.max(0, offsetSec))]
+    : ["-ss", String(Math.max(0, offsetSec))];
+  const [audio, video] = await Promise.all([
+    run(
+      "ffmpeg",
+      [
+        "-hide_banner", "-loglevel", "info",
+        ...seek, "-t", String(windowSec), "-i", input,
+        "-vn", "-af",
+        "aresample=8000,asetnsamples=n=8000,astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level",
+        "-f", "null", "-",
+      ],
+      { timeoutMs: isRemote ? 45000 : 90000 },
+    ),
+    run(
+      "ffmpeg",
+      [
+        "-hide_banner", "-loglevel", "info",
+        ...seek, "-t", String(windowSec), "-i", input,
+        "-an", "-vf",
+        "fps=2,scale=320:-2,select='gte(scene,0)',metadata=print:key=lavfi.scene_score",
+        "-f", "null", "-",
+      ],
+      { timeoutMs: isRemote ? 45000 : 90000 },
+    ),
+  ]);
+  const rmsDb: number[] = [];
+  for (const m of audio.stderr.matchAll(/RMS_level=(-?[\d.]+|-inf)/g)) {
+    const v = m[1] === "-inf" ? -80 : Number(m[1]);
+    if (Number.isFinite(v)) rmsDb.push(Math.max(-80, v));
+  }
+  // Scene scores arrive at 2fps; fold to per-second max.
+  const sceneHalf: number[] = [];
+  for (const m of video.stderr.matchAll(/scene_score=([\d.]+)/g))
+    sceneHalf.push(Number(m[1]) || 0);
+  const scene: number[] = [];
+  for (let i = 0; i < sceneHalf.length; i += 2)
+    scene.push(Math.max(sceneHalf[i] ?? 0, sceneHalf[i + 1] ?? 0));
+  if (rmsDb.length < 5 && scene.length < 5) return null;
+  return { rmsDb, scene };
+}
+
+function pickEnergyWindows(
+  windows: {
+    baseSec: number;
+    rmsDb: number[];
+    scene: number[];
+  }[],
+  clipLengthSec: number,
+  count: number,
+  durationSec: number,
+): EnergyPick[] {
+  const len = Math.max(10, Math.min(clipLengthSec, durationSec || clipLengthSec));
+  // Normalise loudness against the scanned material itself: a quiet
+  // podcast's loudest second should still win over its own silence.
+  const allRms = windows.flatMap((w) => w.rmsDb).sort((a, b) => a - b);
+  if (allRms.length === 0) return [];
+  const floor = allRms[Math.floor(allRms.length * 0.25)] ?? -50;
+  const ceil = allRms[Math.floor(allRms.length * 0.98)] ?? -10;
+  const span = Math.max(6, ceil - floor);
+  const candidates: EnergyPick[] = [];
+  for (const w of windows) {
+    const n = Math.max(w.rmsDb.length, w.scene.length);
+    const perSec: number[] = [];
+    for (let i = 0; i < n; i++) {
+      const loud = Math.min(
+        1,
+        Math.max(0, ((w.rmsDb[i] ?? floor) - floor) / span),
+      );
+      const scene = Math.min(1, (w.scene[i] ?? 0) * 2.5);
+      // Loudness dominates (cheering/shouting), scene breaks ties.
+      perSec.push(loud * 0.75 + scene * 0.25);
+    }
+    const step = 2;
+    for (let s = 0; s + Math.min(len, n) <= n; s += step) {
+      const end = Math.min(n, s + len);
+      let sum = 0;
+      let peak = 0;
+      for (let i = s; i < end; i++) {
+        sum += perSec[i]!;
+        peak = Math.max(peak, perSec[i]!);
+      }
+      const score = sum / Math.max(1, end - s) + peak * 0.35;
+      const rmsSlice = w.rmsDb.slice(s, end);
+      candidates.push({
+        startSec: Math.round(w.baseSec + s),
+        endSec: Math.round(w.baseSec + s + len),
+        score: Math.round(score * 1000) / 1000,
+        loudDb: rmsSlice.length
+          ? Math.round(Math.max(...rmsSlice) * 10) / 10
+          : -80,
+        scene:
+          Math.round(
+            Math.max(0, ...w.scene.slice(s, end)) * 1000,
+          ) / 1000,
+      });
+    }
+  }
+  candidates.sort((a, b) => b.score - a.score);
+  const picked: EnergyPick[] = [];
+  for (const cand of candidates) {
+    if (picked.length >= count) break;
+    if (durationSec > 0 && cand.endSec > durationSec + 2) continue;
+    if (picked.some((p) => cand.startSec < p.endSec && cand.endSec > p.startSec))
+      continue;
+    picked.push(cand);
+  }
+  return picked.sort((a, b) => b.score - a.score);
+}
+
+// ---------- Twitch/Kick live metadata + trending sources ----------
+
+function channelSlugFromUrl(
+  url: string,
+): { platform: "twitch" | "kick"; slug: string } | null {
+  try {
+    const u = new URL(url);
+    const host = u.hostname.toLowerCase().replace(/^(www\.|m\.)/, "");
+    const first = u.pathname.split("/").filter(Boolean)[0] ?? "";
+    if (host === "twitch.tv" && /^[A-Za-z0-9_]{3,25}$/.test(first))
+      return { platform: "twitch", slug: first.toLowerCase() };
+    if (host === "kick.com" && /^[A-Za-z0-9_-]{3,30}$/.test(first))
+      return { platform: "kick", slug: first.toLowerCase() };
+  } catch {
+    // not a URL
+  }
+  return null;
+}
+
+const TWITCH_GQL_CLIENT_ID = "kimne78kx3ncx6brgo4mv6wki5h1ko";
+
+async function twitchGql(query: string): Promise<Record<string, unknown> | null> {
+  try {
+    const res = await fetch("https://gql.twitch.tv/gql", {
+      method: "POST",
+      signal: AbortSignal.timeout(10000),
+      headers: {
+        "Client-Id": TWITCH_GQL_CLIENT_ID,
+        "Content-Type": "application/json",
+        "user-agent": FAST_UA,
+      },
+      body: JSON.stringify({ query }),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { data?: Record<string, unknown> };
+    return data.data ?? null;
+  } catch {
+    return null;
+  }
+}
+
+// yt-dlp's Twitch live title is generic ("Name (live) date") with no
+// viewers; Kick live has no thumbnail. Enrich from the platforms' own
+// public APIs (same data their web pages show). Best-effort, capped.
+async function enrichLiveMeta(url: string): Promise<{
+  title: string | null;
+  viewers: number | null;
+  thumbnailUrl: string | null;
+  startedAtSec: number | null;
+  category: string | null;
+} | null> {
+  const ch = channelSlugFromUrl(url);
+  if (!ch) return null;
+  if (ch.platform === "twitch") {
+    const data = await twitchGql(
+      `query{user(login:"${ch.slug}"){stream{title viewersCount createdAt previewImageURL(width:640,height:360) game{name}}}}`,
+    );
+    const stream = (data?.user as { stream?: Record<string, unknown> } | null)
+      ?.stream;
+    if (!stream) return null;
+    return {
+      title: typeof stream.title === "string" ? stream.title : null,
+      viewers:
+        typeof stream.viewersCount === "number" ? stream.viewersCount : null,
+      thumbnailUrl:
+        typeof stream.previewImageURL === "string"
+          ? stream.previewImageURL
+          : null,
+      startedAtSec:
+        typeof stream.createdAt === "string"
+          ? Math.floor(Date.parse(stream.createdAt) / 1000) || null
+          : null,
+      category:
+        typeof (stream.game as { name?: unknown } | null)?.name === "string"
+          ? ((stream.game as { name: string }).name)
+          : null,
+    };
+  }
+  try {
+    const res = await fetch(`https://kick.com/api/v1/channels/${ch.slug}`, {
+      signal: AbortSignal.timeout(10000),
+      headers: { "user-agent": FAST_UA, accept: "application/json" },
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      livestream?: {
+        session_title?: string;
+        viewer_count?: number;
+        start_time?: string;
+        thumbnail?: { url?: string };
+        categories?: { name?: string }[];
+      } | null;
+    };
+    const ls = data.livestream;
+    if (!ls) return null;
+    return {
+      title: ls.session_title ?? null,
+      viewers: typeof ls.viewer_count === "number" ? ls.viewer_count : null,
+      thumbnailUrl: ls.thumbnail?.url ?? null,
+      startedAtSec: ls.start_time
+        ? Math.floor(Date.parse(`${ls.start_time.replace(" ", "T")}Z`) / 1000) ||
+          null
+        : null,
+      category: ls.categories?.[0]?.name ?? null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function kindForCategory(category: string | null): string {
+  const c = (category ?? "").toLowerCase();
+  if (/just chatting|talk|podcast/.test(c)) return "Just Chatting";
+  if (/irl|travel|outdoor/.test(c)) return "IRL";
+  if (/music|dj/.test(c)) return "Music";
+  if (/sport|football|cricket|soccer|basketball/.test(c)) return "Sports";
+  if (/news/.test(c)) return "News";
+  return "Games";
+}
+
+async function fetchTwitchLiveCatalog(): Promise<LiveStreamRow[]> {
+  const data = await twitchGql(
+    `query{streams(first:24,options:{sort:VIEWER_COUNT}){edges{node{title viewersCount broadcaster{login displayName} game{name} previewImageURL(width:640,height:360) createdAt}}}}`,
+  );
+  const edges =
+    (data?.streams as { edges?: { node?: Record<string, unknown> }[] } | null)
+      ?.edges ?? [];
+  const rows: LiveStreamRow[] = [];
+  for (const edge of edges) {
+    const node = edge.node;
+    if (!node) continue;
+    const broadcaster = node.broadcaster as
+      | { login?: string; displayName?: string }
+      | undefined;
+    if (!broadcaster?.login) continue;
+    const category =
+      typeof (node.game as { name?: unknown } | null)?.name === "string"
+        ? (node.game as { name: string }).name
+        : null;
+    if (category && /slots|casino/i.test(category)) continue;
+    rows.push({
+      platform: "twitch",
+      title: typeof node.title === "string" ? node.title.slice(0, 300) : "Live stream",
+      streamer: (broadcaster.displayName ?? broadcaster.login).slice(0, 120),
+      category,
+      kind: kindForCategory(category),
+      language: null,
+      viewers: typeof node.viewersCount === "number" ? node.viewersCount : null,
+      url: `https://www.twitch.tv/${broadcaster.login}`,
+      thumbnailUrl:
+        typeof node.previewImageURL === "string" ? node.previewImageURL : null,
+      startedAtSec:
+        typeof node.createdAt === "string"
+          ? Math.floor(Date.parse(node.createdAt) / 1000) || null
+          : null,
+    });
+  }
+  return rows;
+}
+
+// Kick has no public directory API (livestreams endpoints 404/401 from
+// datacenter IPs, measured 2026-12-30); the per-channel API works, so
+// check a curated set of big channels and list only those really live.
+const KICK_TRENDING_SLUGS = [
+  "xqc", "adinross", "trainwreckstv", "n3on", "roshtein", "zackrawrr",
+  "sneako", "jynxzi", "caseoh", "scump", "gaules", "stableronaldo",
+  "jasontheween", "plaqueboymax", "yourrage", "emiru", "pokimane",
+  "hasanabi", "asmongold", "summit1g", "shroud", "tarik", "tenz",
+  "ibai", "auronplay", "rubius", "ishowspeed", "kaicenat", "classybeef",
+  "brucedropemoff", "agent00", "fazeclan", "extraemily", "valkyrae",
+];
+
+async function fetchKickLiveCatalog(): Promise<LiveStreamRow[]> {
+  const rows = await Promise.all(
+    KICK_TRENDING_SLUGS.map(async (slug): Promise<LiveStreamRow | null> => {
+      try {
+        const res = await fetch(`https://kick.com/api/v1/channels/${slug}`, {
+          signal: AbortSignal.timeout(8000),
+          headers: { "user-agent": FAST_UA, accept: "application/json" },
+        });
+        if (!res.ok) return null;
+        const data = (await res.json()) as {
+          user?: { username?: string };
+          livestream?: {
+            session_title?: string;
+            viewer_count?: number;
+            start_time?: string;
+            thumbnail?: { url?: string };
+            categories?: { name?: string }[];
+          } | null;
+        };
+        const ls = data.livestream;
+        if (!ls) return null;
+        const category = ls.categories?.[0]?.name ?? null;
+        if (category && /slots|casino/i.test(category)) return null;
+        return {
+          platform: "kick",
+          title: (ls.session_title ?? "Live stream").slice(0, 300),
+          streamer: (data.user?.username ?? slug).slice(0, 120),
+          category,
+          kind: kindForCategory(category),
+          language: null,
+          viewers: typeof ls.viewer_count === "number" ? ls.viewer_count : null,
+          url: `https://kick.com/${slug}`,
+          thumbnailUrl: ls.thumbnail?.url ?? null,
+          startedAtSec: ls.start_time
+            ? Math.floor(
+                Date.parse(`${ls.start_time.replace(" ", "T")}Z`) / 1000,
+              ) || null
+            : null,
+        };
+      } catch {
+        return null;
+      }
+    }),
+  );
+  return rows
+    .filter((r): r is LiveStreamRow => !!r)
+    .sort((a, b) => (b.viewers ?? 0) - (a.viewers ?? 0));
+}
+
+// Live capture by playlist polling: seed with the segments already in
+// the playlist tail (~28s Kick / ~6-30s Twitch), then collect new
+// segments as they publish until captureDur is covered. Deterministic
+// and hang-free, unlike ffmpeg HLS forward-recording which stalls
+// indefinitely on Kick playlists (measured 2026-12-30: 60s record
+// hit the 106s timeout with no file).
+async function captureLiveHls(
+  playlistUrl: string,
+  captureDurSec: number,
+  cacheDir: string,
+  outPath: string,
+): Promise<{ ok: boolean; error: string | null; durationSec: number }> {
+  const stamp = `${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
+  const seen = new Set<string>();
+  const paths: string[] = [];
+  let collected = 0;
+  let failures = 0;
+  const deadline = Date.now() + (captureDurSec + 45) * 1000;
+  const fetchSeg = async (seg: HlsSegment): Promise<boolean> => {
+    const path = join(cacheDir, `livecap-${stamp}-${paths.length}.ts`);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const res = await fetch(seg.url, {
+          signal: AbortSignal.timeout(20000),
+          headers: { "user-agent": FAST_UA },
+        });
+        if (!res.ok) continue;
+        const bytes = new Uint8Array(await res.arrayBuffer());
+        if (bytes.length < 1000) continue;
+        writeFileSync(path, bytes);
+        paths.push(path);
+        collected += seg.dur;
+        return true;
+      } catch {
+        // retry
+      }
+    }
+    return false;
+  };
+  while (collected < captureDurSec && Date.now() < deadline) {
+    const pl = await fetchHlsSegments(playlistUrl);
+    if (!pl) {
+      failures += 1;
+      if (failures >= 5)
+        return {
+          ok: false,
+          error:
+            "The live feed could not be read. The stream may have ended or the link expired. Retrying automatically...",
+          durationSec: collected,
+        };
+      await new Promise((r) => setTimeout(r, 2000));
+      continue;
+    }
+    failures = 0;
+    let added = false;
+    for (const seg of pl.segments) {
+      if (collected >= captureDurSec) break;
+      if (seen.has(seg.url)) continue;
+      seen.add(seg.url);
+      if (/amazon|stitched-ad/i.test(seg.title)) continue;
+      if (await fetchSeg(seg)) added = true;
+    }
+    if (collected >= captureDurSec) break;
+    if (!added) await new Promise((r) => setTimeout(r, 1500));
+  }
+  if (paths.length === 0 || collected < Math.min(10, captureDurSec - 5))
+    return {
+      ok: false,
+      error:
+        "The live capture came back too short. The stream may have ended. Retrying automatically...",
+      durationSec: collected,
+    };
+  const listPath = join(cacheDir, `livecap-list-${stamp}.txt`);
+  writeFileSync(
+    listPath,
+    paths.map((p) => `file '${p.replace(/'/g, "'\\''")}'`).join("\n"),
+  );
+  const mux = await run(
+    "ffmpeg",
+    [
+      "-hide_banner", "-loglevel", "error",
+      "-f", "concat", "-safe", "0", "-i", listPath,
+      "-c", "copy", "-avoid_negative_ts", "make_zero",
+      "-movflags", "+faststart", "-y", outPath,
+    ],
+    { timeoutMs: 60000 },
+  );
+  if (mux.code !== 0 || !existsSync(outPath))
+    return {
+      ok: false,
+      error: "Live capture join failed. Retrying automatically...",
+      durationSec: collected,
+    };
+  const probed = await probe(outPath);
+  return {
+    ok: true,
+    error: null,
+    durationSec: probed?.durationSec ?? collected,
+  };
+}
+
 // Capture one part of a LIVE stream. YouTube: fetch DVR segments by
 // sequence number ending ~20s behind the live edge (stable, no waiting).
 // Twitch/Kick HLS without addressable segments: record forward in real
@@ -2888,11 +3805,54 @@ async function downloadLiveChunk(
     const offsetSec = Math.max(0, coveredAgo - partStartAgo);
     return { ok: true, error: null, path: outPath, offsetSec };
   }
-  // Forward recording fallback (Twitch/Kick live HLS).
+  // HLS tail: if the wanted window is still inside the live playlist
+  // (Twitch ~6-30s, Kick ~28s), fetch those segments instantly
+  // instead of recording in real time.
+  if (isHlsUrl(manifestUrl)) {
+    const pl = await fetchHlsSegments(manifestUrl);
+    if (pl && pl.isLive) {
+      const partEndAgo =
+        backSec + 20 + (clipDurationSec - (partOffsetSec + partDurationSec));
+      const partStartAgo = partEndAgo + partDurationSec;
+      if (partStartAgo <= pl.totalDur - 1) {
+        const fromSec = pl.totalDur - partStartAgo;
+        const toSec = pl.totalDur - partEndAgo;
+        const wanted = pl.segments.filter(
+          (seg) =>
+            seg.start + seg.dur > fromSec &&
+            seg.start < toSec &&
+            !/amazon|stitched-ad/i.test(seg.title),
+        );
+        if (
+          wanted.length > 0 &&
+          (await downloadHlsSegmentsToFile(wanted, cacheDir, outPath))
+        ) {
+          const probedTail = await probe(outPath);
+          if (probedTail && probedTail.durationSec >= Math.min(3, partDurationSec - 2))
+            return {
+              ok: true, error: null, path: outPath,
+              offsetSec: Math.max(0, fromSec - wanted[0]!.start),
+            };
+        }
+      }
+    }
+  }
+  // Playlist-polling capture (Twitch/Kick): tail segments now, new
+  // segments as they publish, until the part is covered.
+  if (isHlsUrl(manifestUrl)) {
+    const cap = await captureLiveHls(
+      manifestUrl, partDurationSec + 2, cacheDir, outPath,
+    );
+    if (cap.ok) return { ok: true, error: null, path: outPath, offsetSec: 0 };
+    return { ok: false, error: cap.error, path: null, offsetSec: 0 };
+  }
+  // Forward recording fallback (non-HLS live): record in real time.
   const rec = await run(
     "ffmpeg",
     [
       "-hide_banner", "-loglevel", "error",
+      "-rw_timeout", "15000000",
+      "-user_agent", FAST_UA,
       "-live_start_index", "-2",
       "-i", manifestUrl,
       "-t", String(partDurationSec + 1),
@@ -3241,6 +4201,48 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
     };
     try {
       const vid = youtubeVideoId(args.url);
+      // Captions-only callers (Fix captions "Make captions", dub script
+      // fetch): never resolve streams. Phone-uploaded cues answer
+      // instantly; otherwise only the watch-page caption tracks are
+      // tried (hard-capped). Routing these through full analyze made
+      // Make captions spin up to the 45s contract timeout behind
+      // yt-dlp stream resolving on a bot-blocked IP — the dead click.
+      if (args.captionsOnly && vid) {
+        const fromPhone = readPhoneCaptions(args.cacheDir, vid, args.deviceId);
+        if (fromPhone.cues.length > 0)
+          return {
+            ...empty,
+            ok: true,
+            cues: fromPhone.cues,
+            captionLang: fromPhone.lang,
+            thumbnailUrl: `https://i.ytimg.com/vi/${vid}/maxresdefault.jpg`,
+          };
+        const fast = await fastWatchInfo(args.url, 6000);
+        const fromWatch = await withTimeout(
+          cuesFromWatchInfo(fast, args.captionLang),
+          4000,
+          { cues: [] as Cue[], lang: null },
+        );
+        return {
+          ...empty,
+          ok: fromWatch.cues.length > 0,
+          error:
+            fromWatch.cues.length > 0
+              ? null
+              : "No caption track could be read for this video.",
+          title: fast?.title ?? null,
+          uploader: fast?.uploader ?? null,
+          durationSec: fast?.durationSec ?? null,
+          isLive: fast?.isLive ?? false,
+          thumbnailUrl:
+            fast?.thumbnailUrl ??
+            `https://i.ytimg.com/vi/${vid}/maxresdefault.jpg`,
+          heatmap: fast?.heatmap ?? [],
+          cues: fromWatch.cues,
+          captionLang: fromWatch.lang,
+          viewers: fast?.viewers ?? null,
+        };
+      }
       // Phone already uploaded segment+captions: skip yt-dlp entirely
       // (ensure + 6 parallel resolve processes measured ~6-7s even
       // though render/preview/captions all use the phone files).
@@ -3248,9 +4250,9 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
       // the phone:// marker, and caption callers use cues directly.
       const phoneFast =
         !!vid &&
-        hasPhoneSegmentAny(args.cacheDir, vid) &&
+        hasPhoneSegmentAny(args.cacheDir, vid, args.deviceId) &&
         (args.captionsOn === false ||
-          readPhoneCaptions(args.cacheDir, vid).cues.length > 0);
+          readPhoneCaptions(args.cacheDir, vid, args.deviceId).cues.length > 0);
       const ytdlp = phoneFast ? [] : await ensureYtDlp(args.cacheDir);
       if (vid) {
         // Fast path: watch-page metadata + parallel stream resolve,
@@ -3278,7 +4280,7 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
           // datacenter IP is empty/429 (the no-captions bug), and
           // waiting on it also made every clip late. Only when the
           // phone has not uploaded do we try the server tracks.
-          const fromPhone = readPhoneCaptions(args.cacheDir, vid);
+          const fromPhone = readPhoneCaptions(args.cacheDir, vid, args.deviceId);
           cues = fromPhone.cues;
           captionLang = fromPhone.lang;
           if (cues.length > 0)
@@ -3337,19 +4339,29 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
         }
         return { ...base, ok: true, error: null, liveEdgeSq, liveSegDur };
       }
-      // Non-YouTube: slim metadata + stream resolve in parallel, capped.
-      const [infoRes, streamUrls] = await Promise.all([
-        slimInfo(ytdlp, args.cacheDir, args.url),
-        resolveStreamUrls(ytdlp, args.cacheDir, args.url, args.quality, false),
-      ]);
-      const { info, error } = infoRes;
+      // Non-YouTube (Twitch/Kick VOD, clip, live): slim metadata +
+      // stream/preview/data resolves in parallel, capped. Preview
+      // URLs matter: without them preview/filmstrip/energy scan had
+      // to pull the 720p track.
+      const { info, error, streamUrls, dataUrls, previewUrls } =
+        await nonYtInfo(ytdlp, args.cacheDir, args.url, args.quality);
       if (!info) return { ...empty, error };
       const isLive = info.is_live === true || info.live_status === "is_live";
-      const startedAtSec =
+      let startedAtSec =
         typeof info.release_timestamp === "number"
           ? info.release_timestamp
           : typeof info.timestamp === "number"
             ? info.timestamp
+            : null;
+      // Twitch live title is generic and Kick live has no thumbnail:
+      // enrich from the platform's public API when live.
+      const liveMeta = isLive ? await enrichLiveMeta(args.url) : null;
+      if (liveMeta?.startedAtSec) startedAtSec = liveMeta.startedAtSec;
+      const durationSec =
+        typeof info.duration === "number"
+          ? info.duration
+          : isLive && startedAtSec
+            ? Math.max(0, Math.floor(Date.now() / 1000) - startedAtSec)
             : null;
       return {
         ...empty,
@@ -3358,22 +4370,28 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
           streamUrls.length > 0
             ? null
             : "The stream could not be downloaded from this server right now. Upload the video from your phone, or tap Retry in a few minutes.",
-        title: typeof info.title === "string" ? info.title : null,
+        title:
+          liveMeta?.title ??
+          (typeof info.title === "string" ? info.title : null),
         uploader:
           typeof info.uploader === "string"
             ? info.uploader
             : typeof info.channel === "string"
               ? info.channel
               : null,
-        durationSec: typeof info.duration === "number" ? info.duration : null,
+        durationSec,
         isLive,
-        thumbnailUrl: typeof info.thumbnail === "string" ? info.thumbnail : null,
+        thumbnailUrl:
+          liveMeta?.thumbnailUrl ??
+          (typeof info.thumbnail === "string" ? info.thumbnail : null),
         streamUrls,
-        dataUrls: streamUrls,
+        dataUrls: dataUrls.length ? dataUrls : streamUrls,
+        previewUrls,
         viewers:
-          typeof info.concurrent_view_count === "number"
+          liveMeta?.viewers ??
+          (typeof info.concurrent_view_count === "number"
             ? info.concurrent_view_count
-            : null,
+            : null),
         startedAtSec,
       };
     } catch (e) {
@@ -3577,6 +4595,7 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
             phoneUrl ? youtubeVideoId(phoneUrl) : null,
             args.chunkStartSec,
             args.chunkEndSec,
+            args.deviceId,
           )
         : null;
       if (phone) {
@@ -3587,6 +4606,15 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
         console.log(
           `[renderClip] phone segment h=${phone.height} offset=${phone.offsetSec.toFixed(2)}`,
         );
+      } else if (
+        args.isLive &&
+        args.segmentPath &&
+        existsSync(args.segmentPath)
+      ) {
+        // Energy-picked live capture already on disk: render the
+        // picked range from it instead of recording a new window.
+        segmentPath = args.segmentPath;
+        liveOffsetSec = Math.max(0, args.offsetSec);
       } else if (args.isLive && args.urls.length > 0) {
         const dl = await downloadLiveChunk(
           args.urls[0]!,
@@ -3629,13 +4657,14 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
       const H = args.quality === "hd" ? 1920 : 1280;
       const ls = parseLayoutSettings(args.layoutSettings);
       const cs = parseCaptionSettings(args.captionSettings, args.captionTemplate);
-      if (args.layout === "caption_focus" || args.layout === "podcast_solo") {
-        cs.position = "bottom";
-      }
       let filter = buildLayoutFilter(args.layout, ls, src.width, src.height, W, H);
       if (args.punchZoom) {
-        // Slow push-in across the clip.
-        filter += `,scale=${even(W * 1.12)}:${even(H * 1.12)}:flags=bilinear,crop=${W}:${H}:x='(iw-${W})/2':y='(ih-${H})/2'`;
+        // Real slow push-in: scale grows 1x -> 1.12x across the whole
+        // clip (eval=frame; crop w/h expressions do NOT re-evaluate
+        // per frame — measured), then centre-crop back to W x H.
+        // (The old code was a static 1.12x crop — no movement at all.)
+        const z = `(1+0.12*min((t+${args.progressOffsetSec.toFixed(2)})/${Math.max(1, args.progressTotalSec).toFixed(2)},1))`;
+        filter += `,scale=w='trunc(${W}*${z}/2)*2':h='trunc(${H}*${z}/2)*2':eval=frame:flags=bilinear,crop=${W}:${H},setsar=1`;
       }
       filter += ",format=yuv420p";
 
@@ -3658,6 +4687,7 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
         const fromPhone = readPhoneCaptions(
           args.cacheDir,
           youtubeVideoId(phoneUrl),
+          args.deviceId,
         ).cues;
         renderCues = fromPhone
           .filter(
@@ -3709,11 +4739,16 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
             args.hookTemplate,
             {
               ...hs,
-              wordsPerLine: 5,
+              wordsPerLine: Math.round(clamp(hs.wordsPerLine || 5, 1, 7)),
               fontSize: hookFontSize,
+              // The position picked in the hook controls wins;
+              // layout hookPos is only the fallback for "auto".
               position:
-                hs.position === "custom"
-                  ? "custom"
+                hs.position === "custom" ||
+                hs.position === "top" ||
+                hs.position === "middle" ||
+                hs.position === "bottom"
+                  ? hs.position
                   : ls.hookPos === "middle" || ls.hookPos === "bottom"
                     ? ls.hookPos
                     : "top",
@@ -3766,18 +4801,13 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
           `drawtext=fontfile=${hasDevanagari(watermark) ? FONT_DEVANAGARI : FONT_BOLD}:textfile=${wmPath}:fontsize=${Math.round(34 * (W / 1080))}:fontcolor=white@0.85:x=(w-text_w)/2:y=h-text_h-${Math.round(H * 0.045)}:box=1:boxcolor=black@0.35:boxborderw=10`,
         );
       }
-      if (args.progressBar) {
-        // Static width for this part (drawbox size expressions cannot use t).
-        const frac = Math.min(
-          1,
-          (args.progressOffsetSec + args.durationSec) /
-            Math.max(1, args.progressTotalSec),
-        );
-        extras.push(
-          `drawbox=x=0:y=ih-10:w=${Math.max(2, Math.round(W * frac))}:h=10:color=0x2DD4BF:t=fill`,
-        );
-      }
-      const videoFilter = extras.length ? `${filter},${extras.join(",")}[v]` : `${filter}[v]`;
+      const baseFilter = extras.length ? `${filter},${extras.join(",")}` : filter;
+      // Animated progress bar: a full-width teal strip slides in from
+      // the left, so the visible part grows with clip progress
+      // (including across part renders via progressOffsetSec).
+      const videoFilter = args.progressBar
+        ? `${baseFilter},split=2[pbBase][pbSrc];[pbSrc]crop=${W}:10:0:${H - 10},drawbox=x=0:y=0:w=${W}:h=10:color=0x2DD4BF:t=fill[pbStrip];[pbBase][pbStrip]overlay=x='-${W}+${W}*min((${args.progressOffsetSec.toFixed(2)}+t)/${Math.max(1, args.progressTotalSec).toFixed(2)},1)':y=${H - 10}[v]`
+        : `${baseFilter}[v]`;
       const outPath = join(args.cacheDir, args.outName);
       // Audio mix. The generated dub voice track (when present) is the
       // main track and the original is ducked under it by origGain;
@@ -3861,11 +4891,14 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
         "-threads", "0",
         "-filter_threads", "0",
         "-c:v", "libx264",
-        "-preset", "ultrafast",
-        "-tune", "zerolatency",
-        "-crf", args.quality === "hd" ? "25" : args.quality === "data" ? "30" : "27",
-        "-maxrate", args.quality === "hd" ? "3800k" : args.quality === "data" ? "1100k" : "1900k",
-        "-bufsize", args.quality === "hd" ? "9000k" : args.quality === "data" ? "2400k" : "4800k",
+        // veryfast + CRF 18-22 (was ultrafast/zerolatency CRF 25-30,
+        // which smeared the upscaled facecam crop). veryfast keeps
+        // Render-free CPU time sane vs fast; maxrate caps raised so
+        // CRF, not the cap, decides quality on detailed scenes.
+        "-preset", "veryfast",
+        "-crf", args.quality === "hd" ? "18" : args.quality === "data" ? "22" : "20",
+        "-maxrate", args.quality === "hd" ? "6000k" : args.quality === "data" ? "1800k" : "3200k",
+        "-bufsize", args.quality === "hd" ? "12000k" : args.quality === "data" ? "3600k" : "6400k",
         "-r", "30",
         "-c:a", "aac",
         "-b:a", "128k",
@@ -4284,8 +5317,8 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
         // storyboard frame in parallel with a capped stream resolve.
         // Never waits on sequential yt-dlp client retries.
         const phoneFast =
-          hasPhoneSegmentAny(args.cacheDir, vid) &&
-          readPhoneCaptions(args.cacheDir, vid).cues.length > 0;
+          hasPhoneSegmentAny(args.cacheDir, vid, args.deviceId) &&
+          readPhoneCaptions(args.cacheDir, vid, args.deviceId).cues.length > 0;
         const ytdlp = phoneFast
           ? null
           : await ensureYtDlp(args.cacheDir).catch(() => null);
@@ -4312,7 +5345,7 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
         const frameAtSec = fast.durationSec
           ? Math.round(Math.min(Math.max(5, fast.durationSec * 0.25), Math.max(5, fast.durationSec - 5)))
           : 5;
-        const phoneCues = readPhoneCaptions(args.cacheDir, vid);
+        const phoneCues = readPhoneCaptions(args.cacheDir, vid, args.deviceId);
         const [frameBytes, cueResult] = await Promise.all([
           storyboardFrame(args.url, frameAtSec, args.cacheDir, 854, 3),
           phoneCues.cues.length > 0
@@ -4357,35 +5390,48 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
           liveSegDur,
         };
       }
-      // Non-YouTube: capped slim info + resolve in parallel.
+      // Non-YouTube: capped slim info + resolves in parallel.
       const ytdlp = await ensureYtDlp(args.cacheDir);
-      const [infoRes, streamUrls] = await Promise.all([
-        slimInfo(ytdlp, args.cacheDir, args.url),
-        resolveStreamUrls(ytdlp, args.cacheDir, args.url, "fast", false),
-      ]);
-      const { info, error } = infoRes;
+      const { info, error, streamUrls, dataUrls, previewUrls } =
+        await nonYtInfo(ytdlp, args.cacheDir, args.url, "fast");
       if (!info) return { ...empty, error };
       const isLive = info.is_live === true || info.live_status === "is_live";
+      const liveMeta = isLive ? await enrichLiveMeta(args.url) : null;
+      const startedAtSec =
+        liveMeta?.startedAtSec ??
+        (typeof info.timestamp === "number" ? info.timestamp : null);
       return {
         ...empty,
         ok: true,
         error: null,
-        title: typeof info.title === "string" ? info.title : null,
+        title:
+          liveMeta?.title ??
+          (typeof info.title === "string" ? info.title : null),
         uploader:
           typeof info.uploader === "string"
             ? info.uploader
             : typeof info.channel === "string"
               ? info.channel
               : null,
-        durationSec: typeof info.duration === "number" ? info.duration : null,
+        durationSec:
+          typeof info.duration === "number"
+            ? info.duration
+            : isLive && startedAtSec
+              ? Math.max(0, Math.floor(Date.now() / 1000) - startedAtSec)
+              : null,
         isLive,
         viewers:
-          typeof info.concurrent_view_count === "number"
+          liveMeta?.viewers ??
+          (typeof info.concurrent_view_count === "number"
             ? info.concurrent_view_count
-            : null,
-        thumbnailUrl: typeof info.thumbnail === "string" ? info.thumbnail : null,
+            : null),
+        startedAtSec,
+        thumbnailUrl:
+          liveMeta?.thumbnailUrl ??
+          (typeof info.thumbnail === "string" ? info.thumbnail : null),
         streamUrls,
-        dataUrls: streamUrls,
+        previewUrls,
+        dataUrls: dataUrls.length ? dataUrls : streamUrls,
       };
     } catch (e) {
       return { ...empty, error: e instanceof Error ? e.message : "Could not read this link." };
@@ -4469,6 +5515,7 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
       let bytes: Buffer | null = null;
       const phone = findPhoneSegment(
         args.cacheDir, youtubeVideoId(args.url), args.startSec, args.startSec + dur,
+        args.deviceId,
       );
       if (phone)
         bytes = await withTimeout(
@@ -4538,13 +5585,20 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
       let urls = (args.streamUrls ?? []).filter(Boolean);
       const collect = async (u: string[]) => {
         const stamp = `${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
-        const index = await getTrackIndex(u[0]!, args.cacheDir);
+        const hls = isHlsUrl(u[0]!);
+        const index = hls ? null : await getTrackIndex(u[0]!, args.cacheDir);
         const jobs = Array.from({ length: count }, async (_, i) => {
           const atSec = Math.round(args.startSec + (args.windowSec * i) / (count - 1));
-          const ranged = await downloadRangedTrack(
-            u[0]!, atSec, atSec + 1, args.cacheDir,
-            `strip-seg-${stamp}-${i}.mp4`, index,
-          ).catch(() => null);
+          // Twitch/Kick HLS: segment-range download per frame.
+          const ranged = hls
+            ? await downloadHlsRange(
+                u[0]!, atSec, atSec + 1, args.cacheDir,
+                `strip-seg-${stamp}-${i}.mp4`,
+              ).catch(() => null)
+            : await downloadRangedTrack(
+                u[0]!, atSec, atSec + 1, args.cacheDir,
+                `strip-seg-${stamp}-${i}.mp4`, index,
+              ).catch(() => null);
           if (!ranged) return null;
           const framePath = join(args.cacheDir, `strip-${stamp}-${i}.jpg`);
           const fr = await run("ffmpeg", [
@@ -4627,6 +5681,7 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
       // Phone-uploaded segment: sharp real frame, no server download.
       const phone = findPhoneSegment(
         args.cacheDir, youtubeVideoId(args.url), args.atSec, args.atSec + 1,
+        args.deviceId,
       );
       if (phone) {
         const framePath = join(args.cacheDir, `layout-frame-${stamp}.jpg`);
@@ -4745,10 +5800,13 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
       }
     };
     const fetchFresh = async (): Promise<LiveStreamRow[]> => {
-      const results = await Promise.all(queries.map((q) => searchLiveStreams(q)));
+      const [results, twitchRows, kickRows] = await Promise.all([
+        Promise.all(queries.map((q) => searchLiveStreams(q))),
+        fetchTwitchLiveCatalog().catch(() => [] as LiveStreamRow[]),
+        fetchKickLiveCatalog().catch(() => [] as LiveStreamRow[]),
+      ]);
       const seen = new Set<string>();
-      const streams = results
-        .flat()
+      const streams = [...results.flat(), ...twitchRows, ...kickRows]
         .filter((s) => {
           if (seen.has(s.url)) return false;
           seen.add(s.url);
@@ -4783,8 +5841,10 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
         return { ok: true, error: null, streams: disk.streams };
       }
       const started = Date.now();
-      const streams = await withTimeout(fetchFresh(), 14000, [] as LiveStreamRow[]);
-      console.log(`[liveCatalog] search-html ${Date.now() - started}ms n=${streams.length}`);
+      const streams = await withTimeout(fetchFresh(), 20000, [] as LiveStreamRow[]);
+      console.log(
+        `[liveCatalog] yt+twitch+kick ${Date.now() - started}ms n=${streams.length} tw=${streams.filter((x) => x.platform === "twitch").length} kick=${streams.filter((x) => x.platform === "kick").length}`,
+      );
       if (streams.length > 0) return { ok: true, error: null, streams };
       if (disk) return { ok: true, error: null, streams: disk.streams };
       const seedAgeH = (Date.now() - TRENDING_SEED_AT) / 3600000;
@@ -4803,6 +5863,157 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
         error: e instanceof Error ? e.message : "Live streams could not be fetched.",
         streams: [],
       };
+    }
+  },
+  async energyMoments(args) {
+    const fail = (error: string, debug = "") => ({
+      ok: false, error, picks: [] as EnergyPick[],
+      capturePath: null as string | null, captureDurSec: 0,
+      scannedSec: 0, debug,
+    });
+    try {
+      mkdirSync(args.cacheDir, { recursive: true });
+      const stamp = `${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
+      const clipLen = Math.max(10, args.clipLengthSec);
+      const count = Math.max(1, Math.min(5, args.count));
+
+      // ---- live: capture a recent window, pick inside it ----
+      if (args.isLive) {
+        const url = args.urls.find((u) => !u.startsWith("phone://"));
+        if (!url) return fail("Live feed URL is missing. Tap Retry.");
+        const captureDur = Math.round(
+          Math.min(150, Math.max(60, clipLen * 2 + 30)),
+        );
+        const dl = await downloadLiveChunk(
+          url,
+          args.liveEdgeSq ?? null,
+          args.liveSegDur ?? null,
+          0,
+          captureDur,
+          0,
+          captureDur,
+          args.cacheDir,
+          `live-capture-${stamp}.mp4`,
+        );
+        if (!dl.ok || !dl.path)
+          return fail(dl.error ?? "Live capture failed.", "live-capture");
+        const probed = await probe(dl.path);
+        const actualDur = probed?.durationSec ?? captureDur;
+        if (actualDur < Math.min(20, clipLen))
+          return fail(
+            "The live capture was too short to pick a moment. Tap Retry.",
+            `captureDur=${actualDur}`,
+          );
+        const scan = await scanEnergyPerSecond(
+          dl.path, dl.offsetSec, actualDur - dl.offsetSec, false,
+        );
+        if (!scan) return fail("Could not read the live capture audio.", "scan");
+        const picks = pickEnergyWindows(
+          [{ baseSec: dl.offsetSec, ...scan }],
+          clipLen, count, actualDur,
+        );
+        console.log(
+          `[energyMoments] live capture=${Math.round(actualDur)}s picks=${picks.map((p) => `${p.startSec}-${p.endSec}@${p.score}`).join(",")}`,
+        );
+        return {
+          ok: picks.length > 0,
+          error: picks.length ? null : "No high-energy moment found in the live capture.",
+          picks,
+          capturePath: dl.path,
+          captureDurSec: actualDur,
+          scannedSec: Math.round(actualDur),
+          debug: `live-capture ${captureDur}s`,
+        };
+      }
+
+      // ---- upload / local file ----
+      let localPath: string | null = null;
+      if (args.segmentPath && existsSync(args.segmentPath))
+        localPath = args.segmentPath;
+      else if (args.segmentBase64) {
+        localPath = join(args.cacheDir, `energy-src-${stamp}.mp4`);
+        writeFileSync(localPath, Buffer.from(args.segmentBase64, "base64"));
+      }
+      const durationSec = Math.max(0, args.durationSec);
+      if (!localPath && args.urls.length === 0)
+        return fail("No source available to scan for moments.");
+      if (durationSec > 0 && durationSec < 15)
+        return fail("Video is too short for auto moments.");
+
+      // Sampled windows: whole video when short, else 8 windows
+      // spread across it (a 10h VOD cannot be fully decoded).
+      const windowLen = durationSec <= 900 ? 240 : 90;
+      const starts: number[] = [];
+      if (durationSec <= 900) {
+        for (let s = 0; s < durationSec; s += windowLen) starts.push(s);
+      } else {
+        const n = 8;
+        for (let i = 0; i < n; i++)
+          starts.push(
+            Math.floor(
+              durationSec * 0.02 +
+                (durationSec * 0.93 - windowLen) * (i / (n - 1)),
+            ),
+          );
+      }
+      const windows: { baseSec: number; rmsDb: number[]; scene: number[] }[] =
+        [];
+      let scannedSec = 0;
+      const scanOne = async (start: number) => {
+        const len = Math.min(windowLen, durationSec - start);
+        if (len < Math.min(20, clipLen)) return;
+        let scan: { rmsDb: number[]; scene: number[] } | null = null;
+        if (localPath) {
+          scan = await scanEnergyPerSecond(localPath, start, len, false);
+        } else if (isHlsUrl(args.urls[0]!)) {
+          // HLS VOD: segment-range download then local scan (exact,
+          // parallel segments; ffmpeg playlist seeking is ~20s/window).
+          const seg = await downloadHlsRange(
+            args.urls[0]!, start, start + len, args.cacheDir,
+            `energy-${stamp}-${start}.mp4`,
+          );
+          if (seg)
+            scan = await scanEnergyPerSecond(
+              seg.path, seg.offsetSec, len, false,
+            );
+        } else {
+          scan = await scanEnergyPerSecond(args.urls[0]!, start, len, true);
+        }
+        if (scan) {
+          windows.push({ baseSec: start, ...scan });
+          scannedSec += len;
+        }
+      };
+      // Bounded parallelism (Render free tier CPU/RAM).
+      let idx = 0;
+      await Promise.all(
+        Array.from({ length: Math.min(3, starts.length) }, async () => {
+          while (idx < starts.length) await scanOne(starts[idx++]!);
+        }),
+      );
+      if (windows.length === 0)
+        return fail(
+          "Could not scan this video for high-energy moments.",
+          `windows=${starts.length}`,
+        );
+      const picks = pickEnergyWindows(windows, clipLen, count, durationSec);
+      console.log(
+        `[energyMoments] scanned=${scannedSec}s windows=${windows.length} picks=${picks.map((p) => `${p.startSec}-${p.endSec}@${p.score}/loud${p.loudDb}`).join(",")}`,
+      );
+      return {
+        ok: picks.length > 0,
+        error: picks.length ? null : "No high-energy moment found.",
+        picks,
+        capturePath: null,
+        captureDurSec: 0,
+        scannedSec,
+        debug: `windows=${windows.length}/${starts.length}`,
+      };
+    } catch (e) {
+      return fail(
+        e instanceof Error ? e.message : "Moment scan failed.",
+        "exception",
+      );
     }
   },
 });

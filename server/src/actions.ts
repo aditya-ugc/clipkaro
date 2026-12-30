@@ -199,6 +199,8 @@ const clipSchema = z.object({
   dubNote: z.string().nullable(),
   dubAudioUrl: z.string().nullable(),
   normalizeAudio: z.boolean(),
+  progressBar: z.boolean(),
+  punchZoom: z.boolean(),
   watermark: z.string().nullable(),
   thumbnailUrl: z.string().nullable(),
   createdAt: z.string(),
@@ -300,6 +302,8 @@ async function clipToClient(ctx: Ctx, clip: ClipRow, job: JobRow | undefined) {
       ? await ctx.blobs.getUrl(clip.dubAudioKey).catch(() => null)
       : null,
     normalizeAudio: job?.normalizeAudio ?? true,
+    progressBar: job?.progressBar ?? false,
+    punchZoom: job?.punchZoom ?? false,
     watermark: job?.watermark ?? null,
     thumbnailUrl: job?.thumbnailBlobKey
       ? await ctx.blobs.getUrl(job.thumbnailBlobKey).catch(() => null)
@@ -1262,6 +1266,10 @@ async function ensureDub(
     mode: AudioMode;
     settings: AudioSettings;
     scriptOverride?: Cue[];
+    // Spoken lines typed/edited in Fix captions but not exported yet:
+    // they are the dub SOURCE (merged + translated), unlike
+    // scriptOverride which is already in the dub language.
+    sourceCues?: Cue[];
     translateOnly?: boolean;
   },
 ): Promise<DubResult> {
@@ -1275,10 +1283,28 @@ async function ensureDub(
     : parseDubScript(clip.dubScript);
   // A stored script for the other language must not be reused: it is
   // only valid when the clip's saved mode matches the requested mode.
-  if (!opts.scriptOverride?.length && script.length > 0 && clip.audioMode && clip.audioMode !== opts.mode)
-    script = [];
+  // Mode alone is not proof (previewDub/rerender update audioMode
+  // before the script is regenerated, so a Hindi script was spoken
+  // by the English voice and edge-tts returned no audio): also check
+  // the script's actual language. Generated Hindi scripts are
+  // Devanagari, English scripts are Latin.
+  // Fresh editor source lines always re-derive the script (the dub
+  // cache still prevents re-speaking an unchanged script).
+  if (!opts.scriptOverride?.length && opts.sourceCues?.length) script = [];
+  if (!opts.scriptOverride?.length && script.length > 0) {
+    const joined = script.map((l) => l.text).join(" ");
+    const devanagari = (joined.match(/[\u0900-\u097F]/g) ?? []).length;
+    const letters = (joined.match(/[A-Za-z\u0900-\u097F]/g) ?? []).length || 1;
+    const scriptIsHindi = devanagari / letters > 0.5;
+    if (
+      (clip.audioMode && clip.audioMode !== opts.mode) ||
+      (opts.mode === "english" && scriptIsHindi) ||
+      (opts.mode === "hindi" && !scriptIsHindi && devanagari === 0)
+    )
+      script = [];
+  }
   if (script.length === 0) {
-    let cues = clipCues(clip);
+    let cues = opts.sourceCues?.length ? opts.sourceCues : clipCues(clip);
     if (cues.length === 0 && job.platform !== "upload") {
       try {
         const info = await ctx.executePrivileged(clipEngine.analyzeSource, {
@@ -1287,6 +1313,8 @@ async function ensureDub(
           quality: "data",
           captionLang: "auto",
           captionsOn: true,
+          captionsOnly: true,
+          deviceId: job.deviceId ?? undefined,
         });
         {
           cues = cuesForRange(info.cues, clip.startSec ?? 0, clip.endSec ?? duration);
@@ -1326,6 +1354,14 @@ async function ensureDub(
         dubScript: JSON.stringify(script),
         audioMode: opts.mode,
         audioSettings: JSON.stringify(opts.settings),
+        // Manual Fix-captions lines become the clip's captions too, so
+        // Export burns exactly what the voice speaks from.
+        ...(opts.sourceCues?.length
+          ? {
+              captionCues: JSON.stringify(opts.sourceCues),
+              captionText: opts.sourceCues.map((c) => c.text).join("\n"),
+            }
+          : {}),
         updatedAt: new Date(),
       })
       .where(eq(schema.clips.id, clip.id));
@@ -1683,7 +1719,11 @@ function previewBlobKey(url: string, startSec: number, endSec: number): string {
 }
 
 // Step 1: analyze the source, pick moments, assign ranges + captions.
-async function analyzeStep(ctx: Ctx, job: JobRow): Promise<StepResult> {
+async function analyzeStep(
+  ctx: Ctx,
+  job: JobRow,
+  sourceBase64: string | null = null,
+): Promise<StepResult> {
   const db = ctx.db<typeof schema>();
   await setJobProgress(
     ctx,
@@ -1698,6 +1738,7 @@ async function analyzeStep(ctx: Ctx, job: JobRow): Promise<StepResult> {
   let allCues: Cue[] = [];
   let analyzeError: string | null = null;
   let streamUrls: string[] = parseStringArray(job.sourceUrls);
+  let previewUrls: string[] = [];
 
   if (job.platform !== "upload") {
     const cached = await loadSourceCache(ctx, job).catch(() => null);
@@ -1707,6 +1748,7 @@ async function analyzeStep(ctx: Ctx, job: JobRow): Promise<StepResult> {
       chapters = cached.chapters;
       allCues = job.captions || job.audioMode !== "original" ? cached.cues : [];
       streamUrls = cached.streamUrls;
+      previewUrls = cached.previewUrls ?? [];
       const thumbnailBlobKey =
         job.thumbnailBlobKey ?? (await fetchThumbnail(ctx, cached.thumbnailUrl));
       await db
@@ -1740,7 +1782,9 @@ async function analyzeStep(ctx: Ctx, job: JobRow): Promise<StepResult> {
         quality: job.quality,
         captionLang: job.captionLang,
         captionsOn: job.captions || job.audioMode !== "original",
+        deviceId: job.deviceId ?? undefined,
       });
+      if (info.previewUrls.length > 0) previewUrls = info.previewUrls;
       if (info.ok) {
         if (info.isLive && info.streamUrls.length === 0) {
           analyzeError =
@@ -1938,7 +1982,57 @@ async function analyzeStep(ctx: Ctx, job: JobRow): Promise<StepResult> {
       .from(schema.clips)
       .where(eq(schema.clips.jobId, job.id))
       .orderBy(asc(schema.clips.slotIndex));
+    // Auto live: capture a recent window (YouTube DVR tail instantly;
+    // Twitch/Kick forward-record, their playlists only carry ~30s)
+    // and pick the loudest / highest-energy moments inside it.
+    let livePicks: { startSec: number; endSec: number }[] = [];
+    let liveCapturePath: string | null = null;
+    if (job.mode === "auto" && liveClips.some((c) => c.status !== "ready")) {
+      await setJobProgress(
+        ctx, job.id, "Capturing live moment", 10,
+        "Recording the live stream for a bit to find the loudest, highest-energy moment...",
+      );
+      try {
+        const energy = await ctx.executePrivileged(clipEngine.energyMoments, {
+          urls: streamUrls,
+          isLive: true,
+          liveEdgeSq: job.liveEdgeSq,
+          liveSegDur: job.liveSegDur,
+          durationSec: durationSec ?? 0,
+          clipLengthSec: job.clipLengthSec,
+          count: job.clipCount,
+          cacheDir: cacheDir(ctx),
+        });
+        if (energy.ok && energy.capturePath && energy.picks.length > 0) {
+          livePicks = energy.picks;
+          liveCapturePath = energy.capturePath;
+        }
+      } catch {
+        // Fall back to latest-window capture below.
+      }
+    }
     for (const clip of liveClips) {
+      const pick = livePicks[clip.slotIndex] ?? livePicks[livePicks.length - 1];
+      if (pick && liveCapturePath && clip.status !== "ready") {
+        await db
+          .update(schema.clips)
+          .set({
+            startSec: pick.startSec,
+            endSec: pick.endSec,
+            segmentCachePath: liveCapturePath,
+            title: clip.title ?? `High-energy live moment ${clip.slotIndex + 1}`,
+            status: "processing",
+            stage: "Capturing live moment",
+            statusNote:
+              "Picked the loudest moment from the live capture. Rendering it now...",
+            partsDone: 0,
+            partPaths: null,
+            chunkPaths: null,
+            updatedAt: new Date(),
+          })
+          .where(eq(schema.clips.id, clip.id));
+        continue;
+      }
       if (clip.status === "ready") continue;
       const len =
         clip.startSec !== null && clip.endSec !== null && clip.endSec > clip.startSec
@@ -2029,6 +2123,43 @@ async function analyzeStep(ctx: Ctx, job: JobRow): Promise<StepResult> {
       chapters,
       cues: allCues,
     });
+    // No most-replayed heatmap (Twitch/Kick/upload, many YouTube):
+    // scan sampled windows for loudness + scene-change energy and
+    // prefer those picks. Any failure keeps the heatmap/caption picks.
+    if (heatmap.length === 0 && durationSec >= 30) {
+      try {
+        await setJobProgress(
+          ctx, job.id, "Finding best moments", 12,
+          "Scanning for the loudest, highest-energy moments...",
+        );
+        const energy = await ctx.executePrivileged(clipEngine.energyMoments, {
+          urls:
+            job.platform === "upload"
+              ? []
+              : previewUrls.length > 0
+                ? previewUrls
+                : streamUrls,
+          segmentPath:
+            job.platform === "upload" ? job.sourceCachePath : null,
+          segmentBase64:
+            job.platform === "upload" ? sourceBase64 : null,
+          isLive: false,
+          durationSec,
+          clipLengthSec: job.clipLengthSec,
+          count: job.clipCount,
+          cacheDir: cacheDir(ctx),
+        });
+        if (energy.ok && energy.picks.length > 0) {
+          moments = energy.picks.map((pick) => ({
+            start: pick.startSec,
+            end: pick.endSec,
+            title: "High-energy moment",
+          }));
+        }
+      } catch {
+        // Keep pickMoments result.
+      }
+    }
   }
 
   const clips = await db
@@ -2160,6 +2291,8 @@ async function clipStep(
   const partDuration = partEnd - partStart;
 
   let urls = job.platform === "upload" ? [] : parseStringArray(job.sourceUrls);
+  const liveCapturePath =
+    job.isLive && clip.segmentCachePath ? clip.segmentCachePath : null;
   // Phone-segment marker first for YouTube: renderClip uses the
   // segment the APK uploaded from the phone, server URLs are fallback.
   if (job.platform === "youtube" && !job.isLive) {
@@ -2321,12 +2454,12 @@ async function clipStep(
     const hookText = clip.hook ?? job.hookTitle ?? "";
     try {
       const res = await ctx.executePrivileged(clipEngine.renderClip, {
-        segmentPath: "",
+        segmentPath: liveCapturePath ?? "",
         segmentBase64: job.platform === "upload" ? sourceBase64 : null,
         urls,
         chunkStartSec: start,
         chunkEndSec: end,
-        offsetSec: job.platform === "upload" ? start : 0,
+        offsetSec: job.platform === "upload" || liveCapturePath ? start : 0,
         durationSec: duration,
         layout: clip.layout ?? job.layout,
         layoutSettings: clip.layoutSettings ?? job.layoutSettings ?? "{}",
@@ -2360,11 +2493,12 @@ async function clipStep(
         liveBackSec: job.liveBackSec + clip.slotIndex * (duration + 10),
         clipDurationSec: duration,
         wholeClip: true,
+        deviceId: job.deviceId ?? undefined,
       });
       if (res.ok && res.base64) {
         const bytes = decodeBase64(res.base64);
         if (bytes && bytes.length > 0) {
-          const videoKey = `clips/${clip.id}/clip-${Date.now()}.mp4`;
+          const videoKey = `clips/${clip.id}/clip-${crypto.randomUUID()}.mp4`;
           await ctx.blobs.put(videoKey, bytes, {
             contentType: "video/mp4",
             public: true,
@@ -2377,7 +2511,7 @@ async function clipStep(
           if (res.posterBase64) {
             const posterBytes = decodeBase64(res.posterBase64);
             if (posterBytes && posterBytes.length > 0) {
-              coverBlobKey = `clips/${clip.id}/cover-${Date.now()}.jpg`;
+              coverBlobKey = `clips/${clip.id}/cover-${crypto.randomUUID()}.jpg`;
               await ctx.blobs.put(coverBlobKey, posterBytes, {
                 contentType: "image/jpeg",
                 public: true,
@@ -2496,12 +2630,12 @@ async function clipStep(
     }));
   const hook = clip.hook ?? job.hookTitle ?? "";
   const res = await ctx.executePrivileged(clipEngine.renderClip, {
-    segmentPath: "",
+    segmentPath: liveCapturePath ?? "",
     segmentBase64: job.platform === "upload" ? sourceBase64 : null,
     urls,
     chunkStartSec: partStart,
     chunkEndSec: partEnd,
-    offsetSec: job.platform === "upload" ? partStart : 0,
+    offsetSec: job.platform === "upload" || liveCapturePath ? partStart : 0,
     durationSec: partDuration,
     layout: clip.layout ?? job.layout,
     layoutSettings: clip.layoutSettings ?? job.layoutSettings ?? "{}",
@@ -2535,6 +2669,7 @@ async function clipStep(
     liveSegDur: job.liveSegDur,
     liveBackSec: job.liveBackSec + clip.slotIndex * (duration + 10),
     clipDurationSec: duration,
+    deviceId: job.deviceId ?? undefined,
   });
   if (!res.ok || !res.base64) {
     const err = res.error ?? "Render failed.";
@@ -2581,7 +2716,7 @@ async function clipStep(
   // Parts are stored as blobs; the join engine downloads them by URL and
   // returns the finished MP4 to the client in small chunks (large single
   // payloads fail in transport).
-  const partKey = `parts/${clip.id}-${partIndex}-${Date.now()}.mp4`;
+  const partKey = `parts/${clip.id}-${partIndex}-${crypto.randomUUID()}.mp4`;
   const partBytes = decodeBase64(res.base64);
   let storedKeys: (string | null)[] = [];
   try {
@@ -2689,7 +2824,7 @@ async function joinClipInternal(
     await failClip(ctx, clip.id, "The rendered file was empty. Tap Retry.");
     return step({ ok: false, done: false, note: "Empty render." });
   }
-  const key = `clips/${job.id}/slot-${clip.slotIndex}-${Date.now()}.mp4`;
+  const key = `clips/${job.id}/slot-${clip.slotIndex}-${crypto.randomUUID()}.mp4`;
   await ctx.blobs.put(key, bytes, { contentType: "video/mp4" });
   if (clip.videoBlobKey && clip.videoBlobKey !== key)
     await ctx.blobs.delete(clip.videoBlobKey).catch(() => undefined);
@@ -2697,7 +2832,7 @@ async function joinClipInternal(
   if (res.posterBase64) {
     const poster = decodeBase64(res.posterBase64);
     if (poster && poster.length > 0) {
-      coverBlobKey = `covers/${job.id}-slot${clip.slotIndex}-${Date.now()}.jpg`;
+      coverBlobKey = `covers/${job.id}-slot${clip.slotIndex}-${crypto.randomUUID()}.jpg`;
       await ctx.blobs
         .put(coverBlobKey, poster, { contentType: "image/jpeg" })
         .catch(() => {
@@ -2812,7 +2947,7 @@ async function processStepInternal(
     ctx.invalidateQueries();
   }
 
-  if (!job.analyzed) return analyzeStep(ctx, job);
+  if (!job.analyzed) return analyzeStep(ctx, job, sourceBase64);
 
   // A focused lane (parallel clip rendering) stops when its clip is done
   // instead of stealing another lane's clip.
@@ -3236,6 +3371,7 @@ export const Actions = {
         url: parsed.normalizedUrl,
         cacheDir: cacheDir(ctx),
         captionLang: "auto",
+        deviceId: args.deviceId,
       });
       if (info.ok && info.streamUrls.length > 0) {
         // Cache for analyze so "Clip it" starts rendering immediately.
@@ -3416,6 +3552,7 @@ export const Actions = {
         startSec: args.startSec,
         windowSec: args.windowSec,
         cacheDir: cacheDir(ctx),
+        deviceId: args.deviceId,
       });
       return { ...res, tookMs: Date.now() - started };
     },
@@ -3472,6 +3609,7 @@ export const Actions = {
         startSec,
         endSec: previewEndSec,
         cacheDir: cacheDir(ctx),
+        deviceId: args.deviceId,
       });
       if (!res.ok || !res.base64) return fail(res.error ?? "Preview could not be loaded. Tap Retry.");
       const bytes = decodeBase64(res.base64);
@@ -3536,6 +3674,7 @@ export const Actions = {
         streamUrls: cached?.dataUrls?.length ? cached.dataUrls : cached?.streamUrls ?? [],
         atSec,
         cacheDir: cacheDir(ctx),
+        deviceId: args.deviceId,
       });
       if (!res.ok || !res.base64)
         return fail(res.error ?? "A sharp frame could not be pulled. Tap Retry.");
@@ -3575,7 +3714,7 @@ export const Actions = {
       clipId: z.number(),
       needsJoin: z.boolean(),
     }),
-    privileged: [clipEngine.analyzeSource, clipEngine.renderClip, clipEngine.dubVoice],
+    privileged: [clipEngine.analyzeSource, clipEngine.renderClip, clipEngine.dubVoice, clipEngine.energyMoments],
     async handler(ctx, args) {
       if (!(await ownJob(ctx, args.jobId, args.deviceId)))
         return {
@@ -3756,13 +3895,13 @@ export const Actions = {
       const bytes = decodeBase64(args.videoBase64);
       if (!bytes || bytes.length < 1024)
         return { ok: false, note: "The assembled file was empty." };
-      const key = `clips/${job.id}/slot-${clip.slotIndex}-${Date.now()}.mp4`;
+      const key = `clips/${job.id}/slot-${clip.slotIndex}-${crypto.randomUUID()}.mp4`;
       await ctx.blobs.put(key, bytes, { contentType: "video/mp4" });
       let coverBlobKey = clip.coverBlobKey;
       if (args.posterBase64) {
         const poster = decodeBase64(args.posterBase64);
         if (poster && poster.length > 0) {
-          coverBlobKey = `covers/${job.id}-slot${clip.slotIndex}-${Date.now()}.jpg`;
+          coverBlobKey = `covers/${job.id}-slot${clip.slotIndex}-${crypto.randomUUID()}.jpg`;
           await ctx.blobs
             .put(coverBlobKey, poster, { contentType: "image/jpeg" })
             .catch(() => {
@@ -4079,16 +4218,21 @@ export const Actions = {
           audioMode: args.audioMode ?? clip0.audioMode,
           audioSettings: args.audioSettings ?? clip0.audioSettings,
           // Edited dub lines win; a trim change invalidates the old
-          // script timings, so it regenerates for the new range.
+          // script timings, so it regenerates for the new range. An
+          // audio-mode switch without fresh lines also invalidates it
+          // (the stored script is in the other language).
           dubScript:
             args.dubScript ??
-            (start === clip0.startSec && end === clip0.endSec
+            (start === clip0.startSec &&
+            end === clip0.endSec &&
+            (args.audioMode === undefined || args.audioMode === clip0.audioMode)
               ? clip0.dubScript
               : null),
           dubKey:
             args.dubScript !== undefined ||
             start !== clip0.startSec ||
-            end !== clip0.endSec
+            end !== clip0.endSec ||
+            (args.audioMode !== undefined && args.audioMode !== clip0.audioMode)
               ? null
               : clip0.dubKey,
           dubNote: args.audioMode === "original" ? null : clip0.dubNote,
@@ -4146,6 +4290,10 @@ export const Actions = {
           quality: "data",
           captionLang: args.captionLang,
           captionsOn: true,
+          // Phone-uploaded cues answer instantly; never wait on
+          // yt-dlp stream resolving for a captions-only request.
+          captionsOnly: true,
+          deviceId: args.deviceId,
         });
         const cues = cuesForRange(info.cues, start, end);
         if (cues.length === 0)
@@ -4256,6 +4404,19 @@ export const Actions = {
         )
         .max(40)
         .optional(),
+      // Spoken source lines from the Fix captions editor (manual or
+      // edited, not yet exported). Translated into the dub language,
+      // unlike `lines` which are already dub-language script lines.
+      sourceCues: z
+        .array(
+          z.object({
+            start: z.number().min(0),
+            end: z.number().min(0),
+            text: z.string().trim().min(1).max(320),
+          }),
+        )
+        .max(80)
+        .optional(),
     }),
     response: z.object({
       ok: z.boolean(),
@@ -4280,7 +4441,17 @@ export const Actions = {
           const owned = await ownClip(ctx, args.clipId, args.deviceId);
           if (!owned) return fail("This clip was not found.");
           const { clip, job } = owned;
-          // Persist the choice on the clip so Export renders this audio.
+          // Do NOT persist audioMode before ensureDub: it compares the
+          // clip's saved mode with the requested mode to detect a
+          // stale other-language script. Persist after success so
+          // Export renders this audio.
+          const dub = await ensureDub(ctx, job, clip, {
+            mode: args.mode,
+            settings,
+            scriptOverride: args.lines?.length ? args.lines : undefined,
+            sourceCues: args.sourceCues?.length ? args.sourceCues : undefined,
+          });
+          if (!dub.ok) return fail(dub.note, dub.noSpeech);
           await db
             .update(schema.clips)
             .set({
@@ -4289,13 +4460,6 @@ export const Actions = {
               updatedAt: new Date(),
             })
             .where(eq(schema.clips.id, clip.id));
-          const fresh = { ...clip, audioMode: args.mode, audioSettings: JSON.stringify(settings) };
-          const dub = await ensureDub(ctx, job, fresh, {
-            mode: args.mode,
-            settings,
-            scriptOverride: args.lines?.length ? args.lines : undefined,
-          });
-          if (!dub.ok) return fail(dub.note, dub.noSpeech);
           return {
             ok: true,
             noSpeech: false,
@@ -4316,7 +4480,11 @@ export const Actions = {
         let script = args.lines?.length ? args.lines : [];
         if (script.length === 0) {
           const cached = await loadSourceCacheByUrl(ctx, parsed.normalizedUrl).catch(() => null);
-          let cues = cached ? cuesForRange(cached.cues, args.startSec, args.endSec) : [];
+          let cues = args.sourceCues?.length
+            ? args.sourceCues
+            : cached
+              ? cuesForRange(cached.cues, args.startSec, args.endSec)
+              : [];
           if (cues.length === 0) {
             const info = await ctx.executePrivileged(clipEngine.analyzeSource, {
               url: parsed.normalizedUrl,
@@ -4324,6 +4492,8 @@ export const Actions = {
               quality: "data",
               captionLang: "auto",
               captionsOn: true,
+              captionsOnly: true,
+              deviceId: args.deviceId,
             });
             cues = cuesForRange(info.cues, args.startSec, args.endSec);
           }
@@ -4419,7 +4589,7 @@ export const Actions = {
         return { ok: false, note: res.error ?? "Cover could not be created." };
       const bytes = decodeBase64(res.base64);
       if (!bytes) return { ok: false, note: "Cover could not be created." };
-      const key = `covers/clip${clip.id}-${Date.now()}.jpg`;
+      const key = `covers/clip${clip.id}-${crypto.randomUUID()}.jpg`;
       await ctx.blobs.put(key, bytes, { contentType: "image/jpeg" });
       await db
         .update(schema.clips)
@@ -4580,12 +4750,17 @@ export const Actions = {
       const device = validDeviceId(args.deviceId);
       if (!device) return { ok: false };
       const db = ctx.db<typeof schema>();
-      await db
-        .update(schema.templates)
-        .set({ name: args.name })
+      const [owned] = await db
+        .select()
+        .from(schema.templates)
         .where(
           and(eq(schema.templates.id, args.id), eq(schema.templates.deviceId, device)),
         );
+      if (!owned) return { ok: false };
+      await db
+        .update(schema.templates)
+        .set({ name: args.name })
+        .where(eq(schema.templates.id, args.id));
       ctx.invalidateQueries();
       return { ok: true };
     },
@@ -4599,11 +4774,16 @@ export const Actions = {
       const device = validDeviceId(args.deviceId);
       if (!device) return { ok: false };
       const db = ctx.db<typeof schema>();
-      await db
-        .delete(schema.templates)
+      const [owned] = await db
+        .select()
+        .from(schema.templates)
         .where(
           and(eq(schema.templates.id, args.id), eq(schema.templates.deviceId, device)),
         );
+      if (!owned) return { ok: false };
+      await db
+        .delete(schema.templates)
+        .where(eq(schema.templates.id, args.id));
       ctx.invalidateQueries();
       return { ok: true };
     },
@@ -4701,14 +4881,18 @@ export const Actions = {
           cacheDir: cacheDir(ctx),
         });
         if (catalog.ok && catalog.streams.length > 0) {
-          // Replace YouTube rows, keep Twitch/Kick rows until supplement lands.
+          // Replace rows for platforms present in this catalog
+          // (YouTube + Twitch + Kick); keep others until supplement.
+          const catalogPlatforms = new Set(
+            catalog.streams.map((x) => x.platform),
+          );
           const old = await db.select().from(schema.trendingStreams);
-          for (const row of old.filter((r) => r.platform === "youtube")) {
+          for (const row of old.filter((r) => catalogPlatforms.has(r.platform))) {
             if (row.thumbnailBlobKey)
               await ctx.blobs.delete(row.thumbnailBlobKey).catch(() => undefined);
             await db.delete(schema.trendingStreams).where(eq(schema.trendingStreams.id, row.id));
           }
-          const catalogStreams = catalog.streams.slice(0, 36);
+          const catalogStreams = catalog.streams.slice(0, 48);
           const thumbKeys = await Promise.all(
             catalogStreams.map((stream) =>
               stream.thumbnailUrl
@@ -4931,7 +5115,7 @@ export const Actions = {
         ctx.invalidateQueries();
         return { ok: false, note: "Invalid file." };
       }
-      const key = `clips/${job.id}/slot-${args.slotIndex}-${Date.now()}.mp4`;
+      const key = `clips/${job.id}/slot-${args.slotIndex}-${crypto.randomUUID()}.mp4`;
       await ctx.blobs.put(key, bytes, { contentType: "video/mp4" });
       if (clip.videoBlobKey && clip.videoBlobKey !== key)
         await ctx.blobs.delete(clip.videoBlobKey).catch(() => undefined);
