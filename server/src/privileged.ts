@@ -99,6 +99,9 @@ export const clipEngine = definePrivilegedContracts({
       captionTemplate: z.string(),
       captionSettings: z.string(),
       cues: z.array(z.object({ start: z.number(), end: z.number(), text: z.string() })),
+      // True when the user explicitly cleared every caption line in
+      // Fix captions: render must not resurrect phone-uploaded cues.
+      noCaptionFallback: z.boolean().optional(),
       hook: z.string(),
       hookStyle: z.string(),
       hookTemplate: z.string().nullable().optional(),
@@ -141,6 +144,11 @@ export const clipEngine = definePrivilegedContracts({
       path: z.string().nullable(),
       hasAudio: z.boolean(),
       audioMeanDb: z.number().nullable(),
+      // Caption cues actually burned (clip-relative), so the action can
+      // persist phone-uploaded cues it did not know about at analyze.
+      cuesUsed: z
+        .array(z.object({ start: z.number(), end: z.number(), text: z.string() }))
+        .optional(),
     }),
     timeoutMs: 900000,
   },
@@ -915,6 +923,133 @@ export function findPhoneSegment(
     }
   }
   return best;
+}
+
+// Any phone segment for this video (any range): the phone is clearly
+// driving this clip, so server stream resolves (6 yt-dlp processes,
+// ~6s on a bot-blocked IP) can be skipped in analyze/probe.
+export function hasPhoneSegmentAny(
+  cacheDir: string,
+  videoId: string | null,
+): boolean {
+  if (!videoId) return false;
+  const dir = join(cacheDir, "phone-segments");
+  try {
+    for (const name of readdirSync(dir).filter((n) => n.endsWith(".json"))) {
+      try {
+        const meta = JSON.parse(readFileSync(join(dir, name), "utf8")) as {
+          videoId?: string;
+          videoFile?: string;
+        };
+        if (
+          meta.videoId === videoId &&
+          meta.videoFile &&
+          !meta.videoFile.includes("/") &&
+          existsSync(join(dir, meta.videoFile))
+        )
+          return true;
+      } catch {
+        // skip
+      }
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+// ---------- phone-uploaded captions ----------
+// Same bot-block story as segments: timedtext from the datacenter IP
+// returns empty/429, so the APK fetches the caption track on-device
+// and uploads it to POST /phone-captions (server-main.ts). Convention:
+// <cacheDir>/phone-captions/<videoId>.json (or .json3), raw YouTube
+// json3 {events:[{tStartMs,dDurationMs,segs:[{utf8}]}]}. Wrapper
+// shapes ({cues:[...]}, {json3:{events}}, lang-suffixed file names)
+// are also accepted so a convention drift cannot silently lose cues.
+export function readPhoneCaptions(
+  cacheDir: string,
+  videoId: string | null,
+): { cues: Cue[]; lang: string | null } {
+  if (!videoId) return { cues: [], lang: null };
+  const dir = join(cacheDir, "phone-captions");
+  let names: string[] = [];
+  try {
+    names = readdirSync(dir).filter(
+      (n) =>
+        n === `${videoId}.json` ||
+        n === `${videoId}.json3` ||
+        (n.startsWith(`${videoId}.`) && /\.(json|json3)$/.test(n)),
+    );
+  } catch {
+    return { cues: [], lang: null };
+  }
+  // Exact names first, then newest lang-suffixed variant.
+  names.sort((a, b) => {
+    const rank = (n: string) =>
+      n === `${videoId}.json` ? 0 : n === `${videoId}.json3` ? 1 : 2;
+    return rank(a) - rank(b);
+  });
+  for (const name of names) {
+    try {
+      const raw = readFileSync(join(dir, name), "utf8");
+      if (!raw.trim()) continue;
+      let cues = parseJson3(raw);
+      if (cues.length === 0) {
+        const data = JSON.parse(raw) as Record<string, unknown>;
+        const inner =
+          (data.json3 as Record<string, unknown> | undefined) ??
+          (data.data as Record<string, unknown> | undefined) ??
+          (data.captions as Record<string, unknown> | undefined);
+        if (inner && Array.isArray(inner.events))
+          cues = parseJson3(JSON.stringify(inner));
+        const cueList = (data.cues ?? data.lines) as
+          | { start?: number; end?: number; text?: string }[]
+          | undefined;
+        if (cues.length === 0 && Array.isArray(cueList)) {
+          cues = cueList
+            .filter(
+              (c) =>
+                typeof c?.text === "string" &&
+                c.text.trim() &&
+                typeof c.start === "number" &&
+                typeof c.end === "number" &&
+                c.end > c.start,
+            )
+            .map((c) => ({
+              start: Math.max(0, c.start!),
+              end: c.end!,
+              text: c.text!.replace(/\s+/g, " ").trim(),
+            }))
+            .sort((a, b) => a.start - b.start);
+          for (let i = 0; i < cues.length - 1; i++) {
+            const next = cues[i + 1]!;
+            if (next.start > cues[i]!.start && cues[i]!.end > next.start)
+              cues[i]!.end = next.start;
+          }
+          cues = cues.filter((c) => c.end > c.start);
+        }
+        const lang =
+          typeof data.lang === "string"
+            ? data.lang
+            : typeof data.languageCode === "string"
+              ? data.languageCode
+              : null;
+        if (cues.length > 0)
+          return { cues: cues.slice(0, 12000), lang: lang ?? "phone" };
+        continue;
+      }
+      const langSuffix = name
+        .slice(videoId.length + 1)
+        .replace(/\.(json|json3)$/, "");
+      return {
+        cues: cues.slice(0, 12000),
+        lang: langSuffix && langSuffix !== "json" ? langSuffix : "phone",
+      };
+    } catch {
+      // unreadable file: try the next candidate
+    }
+  }
+  return { cues: [], lang: null };
 }
 
 async function fetchTextCapped(
@@ -1885,16 +2020,20 @@ function buildAss(
     rounded: { name: "Noto Sans", scaleX: 104, italic: 0 },
     marker: { name: "DejaVu Serif", scaleX: 100, italic: -1 },
     mono: { name: "DejaVu Sans Mono", scaleX: 100, italic: 0 },
-    anton: { name: "Noto Sans Condensed", scaleX: 92, italic: 0 },
+    // fonts-noto-core ships Noto Sans (not Condensed) and
+    // fonts-liberation ships no Narrow: use installed families with
+    // ScaleX narrowing instead of names fontconfig cannot resolve
+    // in the Docker image (it silently fell back / tofu'd Devanagari).
+    anton: { name: "Noto Sans", scaleX: 82, italic: 0 },
     bangers: { name: "DejaVu Serif", scaleX: 96, italic: -1 },
-    bebas: { name: "Noto Sans Condensed", scaleX: 86, italic: 0 },
+    bebas: { name: "Noto Sans", scaleX: 76, italic: 0 },
     luckiest: { name: "DejaVu Sans", scaleX: 112, italic: 0 },
     pixel: { name: "Liberation Mono", scaleX: 100, italic: 0 },
     permanent: { name: "DejaVu Serif", scaleX: 104, italic: -1 },
     poppins: { name: "Noto Sans", scaleX: 100, italic: 0 },
     baloo: { name: "Noto Sans", scaleX: 108, italic: 0 },
     mukta: { name: "Noto Sans", scaleX: 96, italic: 0 },
-    narrow: { name: "Liberation Sans Narrow", scaleX: 100, italic: 0 },
+    narrow: { name: "Liberation Sans", scaleX: 82, italic: 0 },
     grotesk: { name: "Liberation Sans", scaleX: 104, italic: 0 },
   };
   const fontChoice = fontByChoice[cs.font] ?? fontByChoice.bold!;
@@ -2086,7 +2225,14 @@ function buildAss(
 }
 
 const FONT_BOLD = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf";
-const FONT_DEVANAGARI = "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Bold.ttf";
+// fonts-noto-core provides this in Docker; if it is ever missing,
+// drawtext with a nonexistent fontfile fails the WHOLE render, so
+// fall back to DejaVu instead of losing the clip.
+const FONT_DEVANAGARI = existsSync(
+  "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Bold.ttf",
+)
+  ? "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Bold.ttf"
+  : FONT_BOLD;
 
 function hasDevanagari(text: string): boolean {
   return /[\u0900-\u097F]/.test(text);
@@ -3094,8 +3240,18 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
       startedAtSec: null as number | null,
     };
     try {
-      const ytdlp = await ensureYtDlp(args.cacheDir);
       const vid = youtubeVideoId(args.url);
+      // Phone already uploaded segment+captions: skip yt-dlp entirely
+      // (ensure + 6 parallel resolve processes measured ~6-7s even
+      // though render/preview/captions all use the phone files).
+      // streamUrls stays empty; analyzeStep's phone fallback adds
+      // the phone:// marker, and caption callers use cues directly.
+      const phoneFast =
+        !!vid &&
+        hasPhoneSegmentAny(args.cacheDir, vid) &&
+        (args.captionsOn === false ||
+          readPhoneCaptions(args.cacheDir, vid).cues.length > 0);
+      const ytdlp = phoneFast ? [] : await ensureYtDlp(args.cacheDir);
       if (vid) {
         // Fast path: watch-page metadata + parallel stream resolve,
         // all hard-capped. If extraction is blocked we still return
@@ -3103,22 +3259,39 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
         // of hanging through sequential client retries.
         const [fast, streamUrls, dataUrls, previewUrls] = await Promise.all([
           fastWatchInfo(args.url, 6000),
-          resolveStreamUrls(ytdlp, args.cacheDir, args.url, args.quality, false),
-          args.quality === "data"
+          phoneFast
+            ? Promise.resolve([] as string[])
+            : resolveStreamUrls(ytdlp, args.cacheDir, args.url, args.quality, false),
+          phoneFast || args.quality === "data"
             ? Promise.resolve([] as string[])
             : resolveStreamUrls(ytdlp, args.cacheDir, args.url, "data", false),
-          resolveStreamUrls(ytdlp, args.cacheDir, args.url, "preview", false),
+          phoneFast
+            ? Promise.resolve([] as string[])
+            : resolveStreamUrls(ytdlp, args.cacheDir, args.url, "preview", false),
         ]);
+        if (phoneFast)
+          console.log("[analyzeSource] phone segment+captions: yt-dlp skipped");
         let cues: Cue[] = [];
         let captionLang: string | null = null;
         if (args.captionsOn !== false) {
-          const fromWatch = await withTimeout(
-            cuesFromWatchInfo(fast, args.captionLang),
-            4000,
-            { cues: [] as Cue[], lang: null },
-          );
-          cues = fromWatch.cues;
-          captionLang = fromWatch.lang;
+          // Phone-uploaded captions first: timedtext from this
+          // datacenter IP is empty/429 (the no-captions bug), and
+          // waiting on it also made every clip late. Only when the
+          // phone has not uploaded do we try the server tracks.
+          const fromPhone = readPhoneCaptions(args.cacheDir, vid);
+          cues = fromPhone.cues;
+          captionLang = fromPhone.lang;
+          if (cues.length > 0)
+            console.log(`[analyzeSource] phone captions n=${cues.length}`);
+          if (cues.length === 0) {
+            const fromWatch = await withTimeout(
+              cuesFromWatchInfo(fast, args.captionLang),
+              3000,
+              { cues: [] as Cue[], lang: null },
+            );
+            cues = fromWatch.cues;
+            captionLang = fromWatch.lang;
+          }
           if (cues.length === 0 && streamUrls.length > 0) {
             const subs = await slimSubs(ytdlp, args.cacheDir, args.url);
             const fromSubs = await withTimeout(
@@ -3468,13 +3641,48 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
 
       const extras: string[] = [];
       const stamp = `${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
-      if (args.captionsOn && args.cues.length > 0) {
+      // Last-resort caption source: analyze may have run before the
+      // phone uploaded its caption track (or a cue-less source cache
+      // was reused). If captions are on, no cues were passed, and the
+      // user did not explicitly clear them, read the phone captions
+      // file now and slice it to this chunk. This is the guarantee
+      // that a captions-on clip never renders caption-less when the
+      // phone track exists.
+      let renderCues = args.cues;
+      if (
+        args.captionsOn &&
+        renderCues.length === 0 &&
+        !args.noCaptionFallback &&
+        phoneUrl
+      ) {
+        const fromPhone = readPhoneCaptions(
+          args.cacheDir,
+          youtubeVideoId(phoneUrl),
+        ).cues;
+        renderCues = fromPhone
+          .filter(
+            (c) => c.end > args.chunkStartSec && c.start < args.chunkEndSec,
+          )
+          .map((c) => ({
+            start: Math.max(0, c.start - args.chunkStartSec),
+            end: Math.min(args.durationSec, c.end - args.chunkStartSec),
+            text: c.text,
+          }))
+          .filter((c) => c.end > c.start + 0.05);
+        if (renderCues.length > 0)
+          console.log(
+            `[renderClip] phone captions fallback n=${renderCues.length}`,
+          );
+      }
+      if (args.captionsOn && renderCues.length > 0) {
         const assPath = join(args.cacheDir, `cap-${stamp}.ass`);
         writeFileSync(
           assPath,
-          buildAss(args.cues, args.captionTemplate, cs, W, H, args.durationSec),
+          buildAss(renderCues, args.captionTemplate, cs, W, H, args.durationSec),
         );
         extras.push(`ass=${assPath.replace(/:/g, "\\:")}`);
+      } else if (args.captionsOn) {
+        console.log("[renderClip] captions on but no cues available");
       }
       const hook = args.hook.trim();
       const hookHs = args.hookTemplate
@@ -3650,6 +3858,8 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
           : videoFilter,
         "-map", "[v]",
         "-map", audioChains.length ? "[aout]" : `${silentIdx}:a`,
+        "-threads", "0",
+        "-filter_threads", "0",
         "-c:v", "libx264",
         "-preset", "ultrafast",
         "-tune", "zerolatency",
@@ -3686,7 +3896,12 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
           posterBase64 = readFileSync(posterPath).toString("base64");
         }
       }
-      const outProbe = await probe(outPath);
+      // No post-render probe/volumedetect decode passes: nothing in
+      // actions reads hasAudio/audioMeanDb, and volumedetect decoded
+      // the whole clip again after every render (pure lateness).
+      console.log(
+        `[renderClip] done ${Date.now() - started}ms cues=${args.captionsOn ? renderCues.length : 0}`,
+      );
       return {
         ok: true,
         error: null,
@@ -3698,8 +3913,9 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
         durationSec: args.durationSec,
         renderMs: Date.now() - started,
         path: outPath,
-        hasAudio: outProbe?.hasAudio ?? false,
-        audioMeanDb: await audioMeanDb(outPath),
+        hasAudio: true,
+        audioMeanDb: null,
+        cuesUsed: args.captionsOn ? renderCues : [],
       };
     } catch (e) {
       return fail(e instanceof Error ? e.message : "Render failed.");
@@ -4067,7 +4283,12 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
         // Fast probe (<=~8s): watch-page metadata + thumbnail +
         // storyboard frame in parallel with a capped stream resolve.
         // Never waits on sequential yt-dlp client retries.
-        const ytdlp = await ensureYtDlp(args.cacheDir).catch(() => null);
+        const phoneFast =
+          hasPhoneSegmentAny(args.cacheDir, vid) &&
+          readPhoneCaptions(args.cacheDir, vid).cues.length > 0;
+        const ytdlp = phoneFast
+          ? null
+          : await ensureYtDlp(args.cacheDir).catch(() => null);
         const [fast, streamUrls, dataUrls, previewUrls] = await Promise.all([
           fastWatchInfo(args.url, 6000),
           ytdlp
@@ -4091,13 +4312,16 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
         const frameAtSec = fast.durationSec
           ? Math.round(Math.min(Math.max(5, fast.durationSec * 0.25), Math.max(5, fast.durationSec - 5)))
           : 5;
+        const phoneCues = readPhoneCaptions(args.cacheDir, vid);
         const [frameBytes, cueResult] = await Promise.all([
           storyboardFrame(args.url, frameAtSec, args.cacheDir, 854, 3),
-          withTimeout(
-            cuesFromWatchInfo(fast, args.captionLang ?? "auto"),
-            2500,
-            { cues: [] as Cue[], lang: null },
-          ),
+          phoneCues.cues.length > 0
+            ? Promise.resolve(phoneCues)
+            : withTimeout(
+                cuesFromWatchInfo(fast, args.captionLang ?? "auto"),
+                2500,
+                { cues: [] as Cue[], lang: null },
+              ),
         ]);
         let liveEdgeSq: number | null = null;
         let liveSegDur: number | null = null;

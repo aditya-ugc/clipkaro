@@ -924,7 +924,11 @@ function cuesForRange(cues: Cue[], start: number, end: number): Cue[] {
 
 // 20s parts: fewer download/render round trips and a smaller join than
 // 15s parts, still comfortably inside the action time budget.
-const PART_SEC = { data: 10, fast: 10, hd: 10 } as const;
+// 20s parts (was 10 despite the comment above): each part is an
+// action round trip + blob put + join fetch, so halving the part
+// count roughly halves that overhead on 30-60s clips. The hosted
+// server has no 30s action budget (idleTimeout 255s).
+const PART_SEC = { data: 20, fast: 20, hd: 15 } as const;
 
 async function setJobProgress(
   ctx: Ctx,
@@ -1284,7 +1288,7 @@ async function ensureDub(
           captionLang: "auto",
           captionsOn: true,
         });
-        if (info.ok) {
+        {
           cues = cuesForRange(info.cues, clip.startSec ?? 0, clip.endSec ?? duration);
           if (cues.length > 0 && !clip.captionCues) {
             await db
@@ -1951,7 +1955,12 @@ async function analyzeStep(ctx: Ctx, job: JobRow): Promise<StepResult> {
           startSec: 0,
           endSec: len,
           title: clip.title ?? `Live moment ${clip.slotIndex + 1}`,
-          captionCues: rangeCues.length ? JSON.stringify(rangeCues) : clip.captionCues,
+          // Never overwrite cues already on the clip: they may be the
+          // user's Fix-captions edits, and re-analyze (quality change,
+          // whole-render fallback) used to silently revert them.
+          captionCues:
+            clip.captionCues ??
+            (rangeCues.length ? JSON.stringify(rangeCues) : null),
           captionText:
             clip.captionText ??
             (rangeCues.length ? rangeCues.map((c) => c.text).join("\n") : null),
@@ -2038,7 +2047,12 @@ async function analyzeStep(ctx: Ctx, job: JobRow): Promise<StepResult> {
       await db
         .update(schema.clips)
         .set({
-          captionCues: rangeCues.length ? JSON.stringify(rangeCues) : clip.captionCues,
+          // Never overwrite cues already on the clip: they may be the
+          // user's Fix-captions edits, and re-analyze (quality change,
+          // whole-render fallback) used to silently revert them.
+          captionCues:
+            clip.captionCues ??
+            (rangeCues.length ? JSON.stringify(rangeCues) : null),
           captionText:
             clip.captionText ??
             (rangeCues.length ? rangeCues.map((c) => c.text).join("\n") : null),
@@ -2062,7 +2076,12 @@ async function analyzeStep(ctx: Ctx, job: JobRow): Promise<StepResult> {
         startSec: start,
         endSec: end,
         title: clip.title ?? moment.title,
-        captionCues: rangeCues.length ? JSON.stringify(rangeCues) : clip.captionCues,
+        // Never overwrite cues already on the clip: they may be the
+          // user's Fix-captions edits, and re-analyze (quality change,
+          // whole-render fallback) used to silently revert them.
+          captionCues:
+            clip.captionCues ??
+            (rangeCues.length ? JSON.stringify(rangeCues) : null),
         captionText:
           clip.captionText ??
           (rangeCues.length ? rangeCues.map((c) => c.text).join("\n") : null),
@@ -2150,6 +2169,10 @@ async function clipStep(
     if (vid && !urls.some((u) => u.startsWith("phone://")))
       urls = [`phone://${vid}`, ...urls];
   }
+  const hasPhoneMarker = urls.some((u) => u.startsWith("phone://"));
+  // User explicitly cleared every Fix-captions line (stored "[]"):
+  // render must not resurrect phone-uploaded cues.
+  const captionsCleared = clip.captionCues === "[]";
   // Adaptive finish: if the whole-clip render already failed once
   // (throttled stream), render parts from the 480p track instead of
   // 720p. Measured 2026-12-29: a 20s 720p part is ~8MB and blows the
@@ -2311,6 +2334,7 @@ async function clipStep(
         captionTemplate: clip.captionTemplate ?? job.captionTemplate,
         captionSettings: clip.captionSettings ?? job.captionSettings ?? "{}",
         cues: renderCues(job, clip, audio.mode, dubScript),
+        noCaptionFallback: captionsCleared,
         hook: (clip.hookStyle ?? job.hookStyle) === "none" ? "" : hookText.slice(0, 80),
         hookStyle: clip.hookStyle ?? job.hookStyle,
         hookTemplate: clip.hookTemplate ?? job.hookTemplate,
@@ -2345,6 +2369,10 @@ async function clipStep(
             contentType: "video/mp4",
             public: true,
           });
+          // Re-render replaces the old file (new key = new URL, so
+          // no stale cached clip can be served after Export).
+          if (clip.videoBlobKey && clip.videoBlobKey !== videoKey)
+            await ctx.blobs.delete(clip.videoBlobKey).catch(() => undefined);
           let coverBlobKey: string | null = clip.coverBlobKey;
           if (res.posterBase64) {
             const posterBytes = decodeBase64(res.posterBase64);
@@ -2364,12 +2392,24 @@ async function clipStep(
               statusNote:
                 [
                   audioNote,
-                  job.captions && renderCues(job, clip, audio.mode, dubScript).length === 0
+                  job.captions &&
+                  !captionsCleared &&
+                  (res.cuesUsed?.length ?? 0) === 0
                     ? "No caption track was found for this part of the video, so this clip has no burned captions. Add caption text in the clip editor and re-render."
                     : null,
                 ]
                   .filter(Boolean)
                   .join(" ") || null,
+              // Persist phone-uploaded cues burned via the render
+              // fallback so Fix captions shows the real lines.
+              captionCues:
+                !clip.captionCues && (res.cuesUsed?.length ?? 0) > 0
+                  ? JSON.stringify(res.cuesUsed)
+                  : clip.captionCues,
+              captionText:
+                !clip.captionText && (res.cuesUsed?.length ?? 0) > 0
+                  ? res.cuesUsed!.map((c) => c.text).join("\n")
+                  : clip.captionText,
               videoBlobKey: videoKey,
               videoSizeBytes: bytes.length,
               coverBlobKey,
@@ -2388,21 +2428,28 @@ async function clipStep(
         }
       }
       // Fall through to parts on the next step (attempts already bumped).
-      await db
-        .update(schema.jobs)
-        .set({ analyzed: false, updatedAt: new Date() })
-        .where(eq(schema.jobs.id, job.id));
+      // Phone path: the segment is already local, so re-analyzing
+      // (yt-dlp resolves on a bot-blocked IP) only adds lateness and
+      // used to overwrite edited cues. Go straight to parts.
+      if (!hasPhoneMarker)
+        await db
+          .update(schema.jobs)
+          .set({ analyzed: false, updatedAt: new Date() })
+          .where(eq(schema.jobs.id, job.id));
       return step({
         ok: true,
         done: false,
-        note: "Refreshing stream link and rendering in parts.",
+        note: hasPhoneMarker
+          ? "Rendering in parts from the phone segment."
+          : "Refreshing stream link and rendering in parts.",
         clipId: clip.id,
       });
     } catch (e) {
-      await db
-        .update(schema.jobs)
-        .set({ analyzed: false, updatedAt: new Date() })
-        .where(eq(schema.jobs.id, job.id));
+      if (!hasPhoneMarker)
+        await db
+          .update(schema.jobs)
+          .set({ analyzed: false, updatedAt: new Date() })
+          .where(eq(schema.jobs.id, job.id));
       return step({
         ok: true,
         done: false,
@@ -2462,6 +2509,7 @@ async function clipStep(
     captionTemplate: clip.captionTemplate ?? job.captionTemplate,
     captionSettings: clip.captionSettings ?? job.captionSettings ?? "{}",
     cues,
+    noCaptionFallback: captionsCleared,
     hook: (clip.hookStyle ?? job.hookStyle) === "none" ? "" : hook.slice(0, 80),
     hookStyle: clip.hookStyle ?? job.hookStyle,
     hookTemplate: clip.hookTemplate ?? job.hookTemplate,
@@ -2495,10 +2543,11 @@ async function clipStep(
     // A clip must never die on the first 403, throttle or dropped segment.
     const blockedErr = /blocking|not arrived from your phone|bot/i.test(err);
     if (job.platform !== "upload" && clip.attempts < (blockedErr ? 1 : 7)) {
-      await db
-        .update(schema.jobs)
-        .set({ analyzed: false, updatedAt: new Date() })
-        .where(eq(schema.jobs.id, job.id));
+      if (!hasPhoneMarker)
+        await db
+          .update(schema.jobs)
+          .set({ analyzed: false, updatedAt: new Date() })
+          .where(eq(schema.jobs.id, job.id));
       await db
         .update(schema.clips)
         .set({
@@ -4008,8 +4057,21 @@ export const Actions = {
           layoutSettings: args.layoutSettings ?? clip0.layoutSettings,
           captionTemplate: args.captionTemplate ?? clip0.captionTemplate,
           captionSettings: args.captionSettings ?? clip0.captionSettings,
-          captionText: editedText ?? args.captionText ?? clip0.captionText,
-          captionCues: editedCues ?? clip0.captionCues,
+          // Trim change without fresh caption edits invalidates the
+          // old clip-relative cues (they would burn at wrong times);
+          // clearing lets analyze/phone-captions refill the new range.
+          captionText:
+            editedText ??
+            args.captionText ??
+            (start === clip0.startSec && end === clip0.endSec
+              ? clip0.captionText
+              : null),
+          captionCues:
+            editedCues ??
+            (args.captionText !== undefined ||
+            (start === clip0.startSec && end === clip0.endSec)
+              ? clip0.captionCues
+              : null),
           hook: args.hook ?? clip0.hook,
           hookStyle: args.hookStyle ?? clip0.hookStyle,
           hookTemplate: args.hookTemplate !== undefined ? args.hookTemplate : clip0.hookTemplate,
@@ -4085,7 +4147,7 @@ export const Actions = {
           captionLang: args.captionLang,
           captionsOn: true,
         });
-        const cues = info.ok ? cuesForRange(info.cues, start, end) : [];
+        const cues = cuesForRange(info.cues, start, end);
         if (cues.length === 0)
           return {
             ok: false,
@@ -4263,7 +4325,7 @@ export const Actions = {
               captionLang: "auto",
               captionsOn: true,
             });
-            cues = info.ok ? cuesForRange(info.cues, args.startSec, args.endSec) : [];
+            cues = cuesForRange(info.cues, args.startSec, args.endSec);
           }
           const spoken = mergeCuesToLines(cues);
           if (spoken.length === 0) return fail(NO_SPEECH_NOTE, true);
