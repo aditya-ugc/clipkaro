@@ -170,7 +170,8 @@ def parse_vtt(text):
             g = list(map(int, m.groups()))
             cur = {"start": g[0]*3600+g[1]*60+g[2]+g[3]/1000, "end": g[4]*3600+g[5]*60+g[6]+g[7]/1000, "text": ""}
         elif cur is not None and raw.strip() and not raw.strip().isdigit():
-            t = re.sub(r"<[^>]+>", "", raw).strip()
+            import html as _html
+            t = _html.unescape(re.sub(r"<[^>]+>", "", raw)).strip().lstrip(">").strip()
             if t and t not in cur["text"]: cur["text"] = (cur["text"] + " " + t).strip()
         elif not raw.strip() and cur and cur["text"]:
             lines.append(cur); cur = None
@@ -230,59 +231,174 @@ def ass_color(hexc):
     r, g, b = hexc[0:2], hexc[2:4], hexc[4:6]
     return f"&H00{b}{g}{r}".upper()
 
-STYLES = {
-    "beast":  {"font": "DejaVu Sans", "bold": 1, "spoken": "#FFE600", "other": "#FFFFFF", "stroke": "#000000", "box": 0},
-    "boxpop": {"font": "DejaVu Sans", "bold": 1, "spoken": "#111111", "other": "#111111", "stroke": "#FFFFFF", "box": 1},
-    "neon":   {"font": "DejaVu Sans", "bold": 1, "spoken": "#00F5D4", "other": "#FFFFFF", "stroke": "#003B8E", "box": 0},
-    "fire":   {"font": "DejaVu Sans", "bold": 1, "spoken": "#FF6B00", "other": "#FFF3E0", "stroke": "#4A0E00", "box": 0},
-    "clean":  {"font": "DejaVu Sans", "bold": 0, "spoken": "#FFFFFF", "other": "#E8E8E8", "stroke": "#000000", "box": 0},
-    "meme":   {"font": "DejaVu Sans", "bold": 1, "spoken": "#FFFFFF", "other": "#FFFFFF", "stroke": "#000000", "box": 0},
+FONT_MAP = {
+    "default": "DejaVu Sans", "bold": "DejaVu Sans", "sans": "DejaVu Sans",
+    "narrow": "DejaVu Sans Condensed", "condensed": "DejaVu Sans Condensed",
+    "mono": "DejaVu Sans Mono", "monospace": "DejaVu Sans Mono", "typewriter": "DejaVu Sans Mono",
+    "serif": "DejaVu Serif", "rounded": "DejaVu Sans",
+    "dejavu sans": "DejaVu Sans", "dejavu sans condensed": "DejaVu Sans Condensed",
+    "dejavu sans mono": "DejaVu Sans Mono", "dejavu serif": "DejaVu Serif",
 }
 
+def map_font(name, fallback="DejaVu Sans"):
+    if not name: return fallback
+    return FONT_MAP.get(str(name).strip().lower(), fallback)
+
+STYLES = {
+    "bluepop":    {"font": "DejaVu Sans", "bold": 1, "spoken": "#2196FF", "other": "#FFFFFF", "stroke": "#0A2A5E", "box": 0},
+    "beast":      {"font": "DejaVu Sans", "bold": 1, "spoken": "#FFE600", "other": "#FFFFFF", "stroke": "#000000", "box": 0},
+    "karaoke":    {"font": "DejaVu Sans", "bold": 1, "spoken": "#00E5FF", "other": "#FFFFFF", "stroke": "#000000", "box": 0, "karaoke": 1},
+    "boxpop":     {"font": "DejaVu Sans", "bold": 1, "spoken": "#111111", "other": "#111111", "stroke": "#FFFFFF", "box": 1},
+    "neon":       {"font": "DejaVu Sans", "bold": 1, "spoken": "#00F5D4", "other": "#FFFFFF", "stroke": "#003B8E", "box": 0},
+    "comic":      {"font": "DejaVu Sans", "bold": 1, "spoken": "#FF4081", "other": "#FFF9C4", "stroke": "#000000", "box": 0, "spacing": 1, "angle": -2},
+    "pixel":      {"font": "DejaVu Sans Mono", "bold": 1, "spoken": "#00FF41", "other": "#CCFFCC", "stroke": "#003300", "box": 0, "spacing": 2},
+    "glitch":     {"font": "DejaVu Sans Mono", "bold": 1, "spoken": "#FF004C", "other": "#00F5FF", "stroke": "#000000", "box": 0, "spacing": 3, "angle": -3},
+    "fire":       {"font": "DejaVu Sans", "bold": 1, "spoken": "#FF6B00", "other": "#FFF3E0", "stroke": "#4A0E00", "box": 0},
+    "ice":        {"font": "DejaVu Sans", "bold": 1, "spoken": "#AEE9FF", "other": "#FFFFFF", "stroke": "#005B8F", "box": 0},
+    "typewriter": {"font": "DejaVu Sans Mono", "bold": 1, "spoken": "#FFE082", "other": "#FFFFFF", "stroke": "#000000", "box": 0, "typewriter": 1},
+    "bubble":     {"font": "DejaVu Sans", "bold": 1, "spoken": "#FF80BF", "other": "#FFFFFF", "stroke": "#7B1FA2", "box": 0, "spacing": 1},
+    "outline":    {"font": "DejaVu Sans", "bold": 1, "spoken": "#FFFFFF", "other": "#FFFFFF", "stroke": "#000000", "box": 0, "outline_mult": 2.2},
+    "shadow3d":   {"font": "DejaVu Sans", "bold": 1, "spoken": "#FFD600", "other": "#FFFFFF", "stroke": "#B71C1C", "box": 0, "shadow": 6, "angle": -2},
+    "clean":      {"font": "DejaVu Sans", "bold": 0, "spoken": "#FFFFFF", "other": "#E8E8E8", "stroke": "#000000", "box": 0},
+    "meme":       {"font": "DejaVu Sans", "bold": 1, "spoken": "#FFFFFF", "other": "#FFFFFF", "stroke": "#000000", "box": 0, "spacing": 2},
+}
+
+ENTRANCE_TAGS = {
+    "pop": r"{\fscx60\fscy60\t(0,140,\fscx100\fscy100)}",
+    "bounce": r"{\fscx70\fscy70\t(0,120,\fscx115\fscy115)\t(120,240,\fscx100\fscy100)}",
+    "slide": r"{\fad(150,60)}",
+    "shake": r"{\frz-4\t(0,70,\frz4)\t(70,140,\frz-3)\t(140,210,\frz0)}",
+    "type": r"{\fad(80,40)}",
+    "fade": r"{\fad(150,200)}",
+    "none": "",
+}
+
+def _ass_esc(text):
+    return str(text).replace("{", "").replace("}", "").replace("\r", " ").replace("\n", r"\N").strip()
+
+def _pos_align(pos, default="bottom"):
+    pos = str(pos or default).lower()
+    if pos in ("auto", ""): pos = default
+    if pos == "center": pos = "middle"
+    return {"bottom": (2, 300), "middle": (5, 0), "top": (8, 180)}.get(pos, (2, 300))
+
+def _color_of(d, keys, fallback):
+    for k in keys:
+        v = d.get(k)
+        if isinstance(v, str) and re.fullmatch(r"#?[0-9A-Fa-f]{6}", v.strip()):
+            return v if v.startswith("#") else "#" + v
+    return fallback
+
 def build_ass(spec, W=720, H=1280):
-    cap = spec.get("captions", {}); st = STYLES.get(cap.get("style", "beast"), STYLES["beast"])
-    size = int(54 * cap.get("size", 100) / 100)
-    pos = cap.get("position", "bottom")
-    align, margin_v = {"bottom": (2, 300), "middle": (5, 0), "top": (8, 180)}.get(pos, (2, 300))
-    border = 4 if st["box"] else 3
-    stroke_w = max(1, int(cap.get("stroke", 60) / 20))
+    cap = spec.get("captions", {}) or {}
+    st = STYLES.get(str(cap.get("style", "beast")).lower(), STYLES["beast"])
+    try: size = int(54 * float(cap.get("size", 100)) / 100)
+    except Exception: size = 54
+    size = max(20, min(140, size))
+    align, margin_v = _pos_align(cap.get("position", "bottom"))
+    box = cap.get("box", st["box"])
+    border = 4 if box else 3
+    stroke_raw = cap.get("stroke", 60)
+    try: stroke_w = max(1, int(float(stroke_raw) / 20))
+    except Exception: stroke_w = 3
+    stroke_w = max(1, int(round(stroke_w * st.get("outline_mult", 1))))
+    spoken = _color_of(cap, ["spoken", "spoken_color", "highlight", "highlight_color"], st["spoken"])
+    other = _color_of(cap, ["other", "other_color", "color", "text_color"], st["other"])
+    stroke_c = _color_of(cap, ["stroke_color", "outline_color", "stroke"], st["stroke"])
+    # Karaoke: ASS Primary = sung colour, Secondary = unsung. Normal styles keep
+    # Primary=other / Secondary=spoken (first-word highlight uses inline \c).
+    primary, secondary = (spoken, other) if st.get("karaoke") else (other, spoken)
+    spacing = cap.get("spacing", st.get("spacing", 0))
+    angle = cap.get("angle", st.get("angle", 0))
+    shadow = cap.get("shadow", st.get("shadow", 1))
+    cap_font = map_font(cap.get("font"), st["font"])
+
+    hook = spec.get("hook") or {}
+    if isinstance(hook, str): hook = {"text": hook}
+    hst = STYLES.get(str(hook.get("style", "")).lower()) if hook.get("style") else None
+    h_align, h_margin = _pos_align(hook.get("position", "top"), default="top")
+    if hook.get("position") in (None, "auto"): h_align, h_margin = 8, 120
+    if hook.get("font_size"):
+        try: h_size = max(20, min(160, int(float(hook["font_size"]))))
+        except Exception: h_size = int(size * 1.15)
+    elif hook.get("size") is not None:
+        try: h_size = max(20, min(160, int(size * 1.15 * float(hook["size"]) / 100)))
+        except Exception: h_size = int(size * 1.15)
+    else:
+        h_size = int(size * 1.15)
+    h_font = map_font(hook.get("font"), hst["font"] if hst else st["font"])
+    if hst:
+        h_primary = _color_of(hook, ["color", "text_color", "other", "spoken"], hst["other"])
+        h_stroke = _color_of(hook, ["stroke_color", "outline_color", "stroke"], hst["stroke"])
+        h_border = 4 if hook.get("box", hst["box"]) else 3
+        h_bold = 1 if hook.get("bold", hst["bold"]) else 0
+        h_spacing, h_angle, h_shadow = hst.get("spacing", 0), hst.get("angle", 0), hst.get("shadow", 0)
+    else:
+        # Legacy default hook look: black text on white box.
+        h_primary = _color_of(hook, ["color", "text_color", "other", "spoken"], "#111111")
+        h_stroke = _color_of(hook, ["stroke_color", "outline_color", "stroke"], "#FFFFFF")
+        h_border = 4 if hook.get("box", 1) else 3
+        h_bold = 1 if hook.get("bold", 1) else 0
+        h_spacing, h_angle, h_shadow = 0, 0, 0
+    h_stroke_raw = hook.get("stroke_width", hook.get("stroke"))
+    try: h_outline = max(1, int(float(h_stroke_raw) / 20)) if not isinstance(h_stroke_raw, str) else 6
+    except Exception: h_outline = 6
+    if h_border == 4 and h_outline < 4: h_outline = 6  # box padding
+
     head = f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: {W}
 PlayResY: {H}
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Cap,{cap.get('font') or st['font']},{size},{ass_color(cap.get('other') or st['other'])},{ass_color(cap.get('spoken') or st['spoken'])},{ass_color(cap.get('stroke_color') or st['stroke'])},&H64000000,{st['bold']},0,0,0,100,100,0,0,{border},{stroke_w},1,{align},40,40,{margin_v},1
-Style: Hook,{st['font']},{int(size*1.15)},{ass_color('#111111')},{ass_color('#111111')},{ass_color('#FFFFFF')},&H00000000,1,0,0,0,100,100,0,0,4,6,0,8,40,40,120,1
+Style: Cap,{cap_font},{size},{ass_color(primary)},{ass_color(secondary)},{ass_color(stroke_c)},&H64000000,{1 if cap.get('bold', st['bold']) else 0},0,0,0,100,100,{spacing},{angle},{border},{stroke_w},{shadow},{align},40,40,{margin_v},1
+Style: Hook,{h_font},{h_size},{ass_color(h_primary)},{ass_color(h_primary)},{ass_color(h_stroke)},&H00000000,{h_bold},0,0,0,100,100,{h_spacing},{h_angle},{h_border},{h_outline},{h_shadow},{h_align},40,40,{h_margin},1
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
     events = []
-    hook = (spec.get("hook") or {}).get("text", "").strip()
-    if hook:
-        hs = float((spec.get("hook") or {}).get("seconds", 3))
-        events.append(f"Dialogue: 1,{ass_time(0)},{ass_time(hs)},Hook,,0,0,0,,{{\\fad(120,200)}}{hook.upper()}")
+    hook_text = _ass_esc(hook.get("text", ""))
+    if hook_text:
+        if hook.get("capitals", True): hook_text = hook_text.upper()
+        try: hs = float(hook.get("seconds", hook.get("duration", 3)))
+        except Exception: hs = 3
+        h_tag = ENTRANCE_TAGS.get(str(hook.get("entrance", "fade")).lower(), ENTRANCE_TAGS["fade"])
+        events.append(f"Dialogue: 1,{ass_time(0)},{ass_time(max(0.5, hs))},Hook,,0,0,0,,{h_tag}{hook_text}")
     if cap.get("on", True):
-        wpl = int(cap.get("words_per_line", 3))
-        entrance = cap.get("entrance", "pop")
-        for line in spec.get("lines", []):
-            text = line["text"].strip()
+        try: wpl = max(1, min(10, int(cap.get("words_per_line", 3))))
+        except Exception: wpl = 3
+        entrance = str(cap.get("entrance", "pop")).lower()
+        tag = ENTRANCE_TAGS.get(entrance, "")
+        progressive = bool(st.get("typewriter")) or entrance == "type"
+        for line in spec.get("lines", []) or []:
+            text = _ass_esc(line.get("text", ""))
+            if not text: continue
             if cap.get("capitals", True): text = text.upper()
             words = text.split()
-            chunks = [" ".join(words[i:i+wpl]) for i in range(0, len(words), wpl)] or [text]
-            dur = max(0.3, line["end"] - line["start"])
-            for i, ch in enumerate(chunks):
-                s = line["start"] + dur * i / len(chunks); e = line["start"] + dur * (i+1) / len(chunks)
-                esc = ch.replace("{", "").replace("}", "")
-                # highlight first word in spoken colour
-                parts = esc.split(" ", 1)
-                body = f"{{\\c{ass_color(cap.get('spoken') or st['spoken'])}}}{parts[0]}"
-                if len(parts) > 1: body += f"{{\\c{ass_color(cap.get('other') or st['other'])}}} {parts[1]}"
-                tag = {"pop": r"{\fscx60\fscy60\t(0,140,\fscx100\fscy100)}",
-                       "bounce": r"{\fscx70\fscy70\t(0,120,\fscx115\fscy115)\t(120,240,\fscx100\fscy100)}",
-                       "slide": r"{\fad(150,60)}", "shake": r"{\frz-4\t(0,70,\frz4)\t(70,140,\frz-3)\t(140,210,\frz0)}",
-                       "type": r"{\fad(80,40)}", "none": ""}.get(entrance, "")
-                events.append(f"Dialogue: 0,{ass_time(s)},{ass_time(e)},Cap,,0,0,0,,{tag}{body}")
+            chunks = [words[i:i+wpl] for i in range(0, len(words), wpl)] or [words]
+            try: ls, le = float(line["start"]), float(line["end"])
+            except Exception: continue
+            dur = max(0.3, le - ls)
+            for i, chunk in enumerate(chunks):
+                s = ls + dur * i / len(chunks); e = ls + dur * (i + 1) / len(chunks)
+                cdur = e - s
+                if st.get("karaoke"):
+                    total_chars = sum(len(w) for w in chunk) or 1
+                    body = "".join(
+                        "{\\k%d}%s " % (max(5, int(cdur * 100 * len(w) / total_chars)), w)
+                        for w in chunk).strip()
+                    events.append(f"Dialogue: 0,{ass_time(s)},{ass_time(e)},Cap,,0,0,0,,{body}")
+                elif progressive and len(chunk) > 1:
+                    step = cdur / len(chunk)
+                    for k in range(1, len(chunk) + 1):
+                        body = " ".join(chunk[:k])
+                        events.append(f"Dialogue: 0,{ass_time(s + step * (k - 1))},{ass_time(s + step * k)},Cap,,0,0,0,,{body}")
+                else:
+                    esc = " ".join(chunk)
+                    parts = esc.split(" ", 1)
+                    body = f"{{\\c{ass_color(spoken)}}}{parts[0]}"
+                    if len(parts) > 1: body += f"{{\\c{ass_color(other)}}} {parts[1]}"
+                    events.append(f"Dialogue: 0,{ass_time(s)},{ass_time(e)},Cap,,0,0,0,,{tag}{body}")
     return head + "\n".join(events) + "\n"
 
 # ---------- render ----------
@@ -290,29 +406,132 @@ def crop_filter(box, out_w, out_h, label_in="0:v"):
     return (f"[{label_in}]crop=iw*{box['w']:.4f}:ih*{box['h']:.4f}:iw*{box['x']:.4f}:ih*{box['y']:.4f},"
             f"scale={out_w}:{out_h}:force_original_aspect_ratio=increase,crop={out_w}:{out_h},setsar=1")
 
+LAYOUTS = ["split", "circle", "gameonly", "whole", "bigcam", "cambox", "camgame",
+           "camtop", "freecam", "sidecam", "triple", "twocams", "fullcam",
+           "blurcam", "polaroid", "square"]
+
+def _even(n):
+    return max(2, int(n) // 2 * 2)
+
+def _clamp_box(box, default):
+    try:
+        x, y = float(box.get("x", default["x"])), float(box.get("y", default["y"]))
+        w, h = float(box.get("w", default["w"])), float(box.get("h", default["h"]))
+    except Exception:
+        return dict(default)
+    w = min(1.0, max(0.05, w)); h = min(1.0, max(0.05, h))
+    return {"x": min(1 - w, max(0.0, x)), "y": min(1 - h, max(0.0, y)), "w": w, "h": h}
+
 def layout_filter(spec, W=720, H=1280):
-    layout = spec.get("layout", "split")
-    game = spec.get("game_box") or {"x": 0, "y": 0, "w": 1, "h": 1}
-    cam = spec.get("cam_box") or {"x": 0.78, "y": 0.02, "w": 0.21, "h": 0.30}
-    split_pct = int(spec.get("game_size", 55)) / 100
+    W, H = _even(W), _even(H)
+    layout = str(spec.get("layout", "split")).lower()
+    game = _clamp_box(spec.get("game_box") or {}, {"x": 0, "y": 0, "w": 1, "h": 1})
+    cam = _clamp_box(spec.get("cam_box") or {}, {"x": 0.78, "y": 0.02, "w": 0.21, "h": 0.30})
+    swapped = str(spec.get("order", "normal")).lower() == "swapped"
+
+    def pct(default, use_size=True):
+        # game_height (%) wins, then game_size (50/60/70), then layout default.
+        v = spec.get("game_height")
+        if v is None and use_size: v = spec.get("game_size")
+        if v is None: v = default
+        try: v = float(v)
+        except Exception: v = default
+        if 0 < v <= 1: v *= 100
+        return min(85.0, max(15.0, v)) / 100.0
+
+    def stack(top_box, top_h, bot_box):
+        top_h = _even(top_h)
+        return (f"[0:v]split[a][b];{crop_filter(top_box, W, top_h, 'a')}[ta];"
+                f"{crop_filter(bot_box, W, H - top_h, 'b')}[tb];[ta][tb]vstack[v]")
+
+    def blur_bg(label_in, label_out):
+        return (f"[{label_in}]scale={W}:{H}:force_original_aspect_ratio=increase,"
+                f"crop={W}:{H},gblur=sigma=30,setsar=1[{label_out}]")
+
+    def pip(cam_w, cam_h, x, y, extra=""):
+        cam_w, cam_h = _even(cam_w), _even(cam_h)
+        x = _even(min(max(0, x), W - cam_w)); y = _even(min(max(0, y), H - cam_h))
+        return (f"[0:v]split[g][c];{crop_filter(game, W, H, 'g')}[gv];"
+                f"{crop_filter(cam, cam_w, cam_h, 'c')}{extra}[cv];"
+                f"[gv][cv]overlay={x}:{y}[v]")
+
     if layout == "gameonly":
         return crop_filter(game, W, H) + "[v]"
+    if layout == "fullcam":
+        return crop_filter(cam, W, H) + "[v]"
     if layout == "whole":
-        return (f"[0:v]split[a][b];[a]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},gblur=sigma=30[bg];"
-                f"[b]scale={W}:-2[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2[v]")
-    if layout in ("split", "bigcam"):
-        gh = int(H * (split_pct if layout == "split" else 1 - split_pct)) // 2 * 2
-        return (f"[0:v]split[g][c];{crop_filter(game, W, gh, 'g')}[gv];{crop_filter(cam, W, H-gh, 'c')}[cv];"
-                f"[gv][cv]vstack[v]")
+        return (f"[0:v]split[a][b];{blur_bg('a', 'bg')};"
+                f"[b]scale={W}:-2,setsar=1[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2[v]")
+    if layout == "split":
+        gh = _even(H * pct(60))
+        return stack(cam, H - gh, game) if swapped else stack(game, gh, cam)
+    if layout == "camgame":
+        gh = _even(H * pct(50))
+        return stack(game, gh, cam) if swapped else stack(cam, H - gh, game)
+    if layout == "bigcam":
+        if spec.get("game_height") is not None:
+            gh = _even(H * pct(40))
+        elif spec.get("game_size") is not None:
+            gh = _even(H * (1 - pct(60)))  # game_size = game share in split; cam is big here
+        else:
+            gh = _even(H * 0.40)
+        return stack(cam, H - gh, game) if swapped else stack(game, gh, cam)
+    if layout == "camtop":
+        cam_h = _even(H * (1 - pct(70, use_size=False)))  # ~30% cam strip by default
+        return stack(game, cam_h, cam) if swapped else stack(cam, cam_h, game)
+    if layout == "sidecam":
+        gw = _even(W * pct(70))
+        if swapped:
+            return (f"[0:v]split[a][b];{crop_filter(cam, W - gw, H, 'a')}[ca];"
+                    f"{crop_filter(game, gw, H, 'b')}[ga];[ca][ga]hstack[v]")
+        return (f"[0:v]split[a][b];{crop_filter(game, gw, H, 'a')}[ga];"
+                f"{crop_filter(cam, W - gw, H, 'b')}[ca];[ga][ca]hstack[v]")
+    if layout == "triple":
+        cam_frac = min(0.40, max(0.25, 1 - pct(70)))
+        cam_h = _even(H * cam_frac)
+        top_h = _even((H - cam_h) / 2); bot_h = H - cam_h - top_h
+        zoom = {"x": game["x"] + game["w"] * 0.225, "y": game["y"] + game["h"] * 0.225,
+                "w": game["w"] * 0.55, "h": game["h"] * 0.55}
+        if swapped:
+            parts = [(cam, top_h), (game, cam_h), (cam, bot_h)]
+        else:
+            parts = [(game, top_h), (cam, cam_h), (zoom, bot_h)]
+        chains = ";".join(f"{crop_filter(b, W, h, lab)}[{lab}v]"
+                           for (b, h), lab in zip(parts, "abc"))
+        return f"[0:v]split=3[a][b][c];{chains};[av][bv][cv]vstack=inputs=3[v]"
     if layout == "circle":
         d = 340
         return (f"[0:v]split[g][c];{crop_filter(game, W, H, 'g')}[gv];{crop_filter(cam, d, d, 'c')},"
                 f"format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='if(lte(pow(X-{d//2},2)+pow(Y-{d//2},2),pow({d//2},2)),255,0)'[cv];"
                 f"[gv][cv]overlay=W-w-24:H-h-220[v]")
-    # cambox PiP
-    cw, chh = 300, 400
-    return (f"[0:v]split[g][c];{crop_filter(game, W, H, 'g')}[gv];{crop_filter(cam, cw, chh, 'c')}[cv];"
-            f"[gv][cv]overlay=W-w-20:180[v]")
+    if layout == "freecam":
+        cw, chh = 360, 480
+        cx = (cam["x"] + cam["w"] / 2) * W; cy = (cam["y"] + cam["h"] / 2) * H
+        return pip(cw, chh, cx - cw / 2, cy - chh / 2)
+    if layout == "twocams":
+        cw, chh = 240, 320
+        return (f"[0:v]split=3[g][c1][c2];{crop_filter(game, W, H, 'g')}[gv];"
+                f"{crop_filter(cam, cw, chh, 'c1')}[cv1];{crop_filter(cam, cw, chh, 'c2')}[cv2];"
+                f"[gv][cv1]overlay=20:180[tmp];[tmp][cv2]overlay=W-w-20:H-h-220[v]")
+    if layout == "blurcam":
+        sharp = game if swapped else cam
+        sh = _even(H * 0.62)
+        return (f"[0:v]split[a][b];{blur_bg('a', 'bg')};"
+                f"{crop_filter(sharp, W, sh, 'b')}[fg];[bg][fg]overlay=0:(H-h)/2[v]")
+    if layout == "polaroid":
+        cw, chh = 300, 380
+        return (f"[0:v]split[g][c];{crop_filter(game, W, H, 'g')}[gv];"
+                f"{crop_filter(cam, cw, chh, 'c')},pad=iw+28:ih+56:14:14:white,format=rgba,"
+                f"rotate=0.06:c=none:ow=rotw(0.06):oh=roth(0.06)[cv];"
+                f"[gv][cv]overlay=W-w-16:170[v]")
+    if layout == "square":
+        sq = W; top = _even((H - sq) / 2)
+        cw, chh = 220, 280
+        return (f"[0:v]split=3[a][g][c];{blur_bg('a', 'bg')};"
+                f"{crop_filter(game, sq, sq, 'g')}[gv];{crop_filter(cam, cw, chh, 'c')}[cv];"
+                f"[bg][gv]overlay=0:{top}[tmp];[tmp][cv]overlay=W-w-20:{top + 20}[v]")
+    # cambox PiP (default / unknown layout)
+    return pip(300, 400, W - 300 - 20, 180)
 
 async def make_dub(spec, workdir, dur):
     """Returns (dub_wav_path, note). TTS per line, timed."""
@@ -376,7 +595,8 @@ async def render_job(job_id, spec):
             vf = layout_filter(spec) + f";[v]ass={ass}[out]"
             cmd = ["ffmpeg", "-y", "-i", str(seg)]
             if dub: cmd += ["-i", str(dub)]
-            fc = vf + f";[0:a]volume={vol}[oa]"
+            norm = ",loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000" if audio.get("normalize") else ""
+            fc = vf + f";[0:a]volume={vol}{norm}[oa]"
             if dub: fc += ";[oa][1:a]amix=inputs=2:normalize=0[aout]"
             else: fc += ";[oa]anull[aout]"
             out_name = f"{job_id}.mp4"
@@ -442,12 +662,216 @@ async def clip_spec(clip_id: str, device: str):
             return {"spec": m["spec"], "file": m["file"]}
     raise HTTPException(404, "Clip not found")
 
+# ---------- templates (per-device) ----------
+def _templates_all():
+    p = DATA / "templates.json"
+    try:
+        d = json.loads(p.read_text()) if p.exists() else {}
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+def _templates_save(d):
+    tmp = DATA / "templates.json.tmp"
+    tmp.write_text(json.dumps(d))
+    tmp.replace(DATA / "templates.json")
+
+@app.get("/api/templates")
+async def list_templates(device: str):
+    dev_id(device)
+    return {"templates": _templates_all().get(device, [])}
+
+@app.post("/api/templates")
+async def create_template(req: Request):
+    b = await req.json()
+    device = dev_id(b.get("device", ""))
+    settings = b.get("settings")
+    if not isinstance(settings, dict): raise HTTPException(400, "Template settings missing.")
+    name = str(b.get("name") or "My template").strip()[:80] or "My template"
+    all_t = _templates_all()
+    mine = all_t.get(device, [])
+    if len(mine) >= 50: raise HTTPException(400, "Template limit reached (50). Delete one first.")
+    entry = {"id": uuid.uuid4().hex[:12], "name": name, "settings": settings,
+             "created": int(time.time())}
+    mine.append(entry); all_t[device] = mine; _templates_save(all_t)
+    return entry
+
+@app.delete("/api/templates/{template_id}")
+async def delete_template(template_id: str, device: str):
+    dev_id(device)
+    all_t = _templates_all()
+    mine = all_t.get(device, [])
+    keep = [t for t in mine if t.get("id") != template_id]
+    if len(keep) == len(mine): raise HTTPException(404, "Template not found")
+    all_t[device] = keep; _templates_save(all_t)
+    return {"ok": True}
+
+# ---------- share text (local generation, no external API) ----------
+SHARE_KEYWORDS = [
+    (r"\bgta\b|grand theft", ["#GTA", "#GTAV"]),
+    (r"valorant", ["#Valorant"]),
+    (r"minecraft", ["#Minecraft"]),
+    (r"free ?fire", ["#FreeFire"]),
+    (r"bgmi|pubg|battlegrounds", ["#BGMI"]),
+    (r"fortnite", ["#Fortnite"]),
+    (r"call of duty|\bcod\b|warzone", ["#COD"]),
+    (r"apex", ["#ApexLegends"]),
+    (r"roblox", ["#Roblox"]),
+    (r"horror|scary|ghost", ["#HorrorGaming"]),
+    (r"funny|comedy|lol", ["#FunnyMoments"]),
+    (r"clutch", ["#Clutch"]),
+    (r"headshot|sniper|sniping", ["#Headshot"]),
+    (r"rage|angry", ["#RageMoment"]),
+    (r"\blive\b|stream", ["#LiveGaming"]),
+    (r"race|racing|car\b", ["#Racing"]),
+    (r"football|fifa|fc ?2[45]", ["#FC25"]),
+    (r"cricket", ["#Cricket"]),
+]
+
+@app.post("/api/share")
+async def share(req: Request):
+    b = await req.json()
+    title = re.sub(r"https?://\S+", "", str(b.get("title") or ""))
+    title = re.sub(r"#\S+", "", title)
+    title = re.sub(r"\s+", " ", title).strip(" |-–—")
+    if len(title) > 90: title = title[:90].rsplit(" ", 1)[0].strip()
+    if not title: title = "Insane gaming moment"
+    hook = re.sub(r"\s+", " ", str(b.get("hook") or "")).strip()
+    hay = (title + " " + hook).lower()
+    tags = []
+    for pat, ts in SHARE_KEYWORDS:
+        if re.search(pat, hay):
+            for t in ts:
+                if t not in tags: tags.append(t)
+    for t in ["#Gaming", "#GamingClips", "#Shorts", "#Viral", "#ClipKaro"]:
+        if len(tags) >= 5: break
+        if t not in tags: tags.append(t)
+    tags = tags[:5]
+    head = f"{hook} 🔥" if hook and hook.lower() not in title.lower() else title
+    caption = head
+    if hook and hook.lower() not in title.lower():
+        caption += f"\n{title}"
+    caption += "\n\n" + " ".join(tags)
+    return {"title": title, "hashtags": tags, "caption": caption}
+
+# ---------- auto moments (captions + chapters, no video download) ----------
+PROBE_CACHE = {}
+EXCITE_WORDS = ["wow", "omg", "oh my god", "insane", "crazy", "clutch", "headshot",
+                "let's go", "lets go", "finally", "amazing", "unbelievable", "oh no",
+                "help", "run", "escape", "dead", "died", "kill", "killed", "win",
+                "won", "victory", "no way", "danger", "attack", "boss",
+                "bhai", "arre", "kya baat", "mar gaya", "jeet", "bach gaya",
+                "khatarnak", "zabardast", "dhamaal", "loot", "chicken dinner"]
+
+async def probe_cached(url):
+    hit = PROBE_CACHE.get(url)
+    if hit and time.time() - hit[0] < 3600: return hit[1]
+    try:
+        rc, out, err = await run(ytdlp_args() + ["-j", url], 120)
+    except FileNotFoundError:
+        raise HTTPException(502, "Video reader unavailable on server.")
+    if rc != 0: raise HTTPException(400, "Could not read this link.")
+    d = json.loads(out)
+    PROBE_CACHE[url] = (time.time(), d)
+    if len(PROBE_CACHE) > 50: PROBE_CACHE.pop(next(iter(PROBE_CACHE)))
+    return d
+
+async def fetch_caption_lines(url):
+    key = cache_key(url, "moments-cap")
+    vtt = DATA / "cache" / f"{key}.vtt"
+    if not vtt.exists():
+        tmp = DATA / "cache" / key
+        await run(ytdlp_args() + ["--skip-download", "--write-auto-subs", "--write-subs",
+                                  "--sub-langs", "en-orig,hi-orig,en,hi",
+                                  "--sub-format", "vtt", "-o", str(tmp), url], 180)
+        found = sorted(DATA.glob(f"cache/{key}*.vtt"))
+        if found: found[0].rename(vtt)
+    if not vtt.exists(): return []
+    return parse_vtt(vtt.read_text(errors="ignore"))
+
+@app.post("/api/moments")
+async def moments(req: Request):
+    b = await req.json()
+    url = clean_url(b.get("url", ""))
+    if url.startswith("upload:"):
+        return {"moments": [], "note": "Auto moments need a YouTube/Twitch/Kick link with captions."}
+    info = await probe_cached(url)
+    duration = float(info.get("duration") or 0)
+    chapters = [c for c in (info.get("chapters") or []) if c.get("start_time") is not None]
+    lines = []
+    try:
+        lines = await fetch_caption_lines(url)
+    except Exception:
+        lines = []
+    if not duration and lines: duration = lines[-1]["end"]
+    win = 30.0
+    if lines and duration > 0:
+        import bisect
+        starts = [l["start"] for l in lines]
+        step = 10 if duration <= 7200 else 30
+        cands = []
+        t = 0.0
+        while t < max(1.0, duration - 5):
+            lo = bisect.bisect_left(starts, t - 5)
+            hi = bisect.bisect_left(starts, t + win)
+            seg = [l for l in lines[lo:hi] if l["end"] > t and l["start"] < t + win]
+            text = " ".join(l["text"] for l in seg)
+            low = text.lower()
+            hits = sum(min(low.count(w), 3) for w in EXCITE_WORDS)
+            density = len(text.split()) / win
+            excl = text.count("!")
+            caps = sum(1 for w in text.split() if len(w) > 2 and w.isupper())
+            score = hits * 0.8 + min(density, 2.5) * 0.6 + excl * 0.5 + min(caps, 5) * 0.2
+            chap = next((c for c in chapters if t <= float(c["start_time"]) < t + win), None)
+            if chap: score += 1.0
+            best_line, best_hits = "", 0
+            for l in seg:
+                lh = sum(l["text"].lower().count(w) for w in EXCITE_WORDS)
+                if lh > best_hits: best_hits, best_line = lh, l["text"]
+            if best_line:
+                label = re.sub(r"\s+", " ", best_line).strip()
+                if len(label) > 60: label = label[:60].rsplit(" ", 1)[0]
+            elif chap and chap.get("title"):
+                label = str(chap["title"])[:60]
+            elif hits or excl:
+                label = "Exciting moment"
+            else:
+                label = "Busy moment"
+            cands.append({"start": round(t, 1), "end": round(min(duration, t + win), 1),
+                          "label": label, "score": round(min(10.0, score), 2)})
+            t += step
+        picked = []
+        for c in sorted(cands, key=lambda c: -c["score"]):
+            if c["score"] <= 0: continue
+            if any(abs(c["start"] - p["start"]) < win + 10 for p in picked): continue
+            if any(c["label"] == p["label"] for p in picked): continue
+            picked.append(c)
+            if len(picked) >= 6: break
+        picked.sort(key=lambda c: c["start"])
+        note = "" if picked else "No strong moments found in captions."
+        return {"moments": picked, "note": note}
+    if chapters:
+        picked = [{"start": round(float(c["start_time"]), 1),
+                   "end": round(min(duration or float(c["start_time"]) + win,
+                                    float(c.get("end_time") or float(c["start_time"]) + win),
+                                    float(c["start_time"]) + win), 1),
+                   "label": str(c.get("title") or "Chapter")[:60], "score": 1.0}
+                  for c in chapters[:6]]
+        return {"moments": picked, "note": "No captions found. Moments are from video chapters."}
+    return {"moments": [], "note": "No captions or chapters found for this video, so auto moments are not available. Pick a moment manually."}
+
 # ---------- trending (best effort, real data only) ----------
-TREND_CACHE = {"at": 0, "items": []}
+TREND_CACHE = {}
 @app.get("/api/trending")
-async def trending(game: str = "live gaming"):
-    if time.time() - TREND_CACHE["at"] < 600 and TREND_CACHE["items"]:
-        return {"items": TREND_CACHE["items"], "note": "Cached, refreshes every 10 min."}
+async def trending(game: str = "live gaming", platform: str = "youtube"):
+    platform = str(platform or "youtube").strip().lower()
+    game = str(game or "live gaming").strip()[:80] or "live gaming"
+    if platform != "youtube":
+        return {"items": [], "note": "Twitch/Kick trending not available yet — paste a link to clip."}
+    key = (game.lower(), platform)
+    hit = TREND_CACHE.get(key)
+    if hit and time.time() - hit[0] < 600 and hit[1]:
+        return {"items": hit[1], "note": "Cached, refreshes every 10 min."}
     try:
         import urllib.parse
         q = urllib.parse.quote_plus(game + " live")
@@ -462,13 +886,13 @@ async def trending(game: str = "live gaming"):
                               "url": d.get("url") or f"https://youtu.be/{d.get('id')}",
                               "thumbnail": (d.get("thumbnails") or [{}])[-1].get("url"),
                               "viewers": d.get("concurrent_view_count"), "platform": "YouTube"})
-        if items: TREND_CACHE.update(at=time.time(), items=items)
+        if items: TREND_CACHE[key] = (time.time(), items)
         return {"items": items, "note": "" if items else "No live streams found right now. Try again in a bit."}
     except Exception:
         return {"items": [], "note": "Trending is unavailable right now."}
 
 @app.get("/health")
-async def health(): return {"ok": True, "app": "clipkaro"}
+async def health(): return {"ok": True, "app": "clipkaro", "layouts": LAYOUTS, "styles": list(STYLES)}
 
 app.mount("/media", StaticFiles(directory=DATA), name="media")
 app.mount("/", StaticFiles(directory=ROOT / "static", html=True), name="static")
