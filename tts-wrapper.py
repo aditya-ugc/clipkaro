@@ -43,6 +43,19 @@ def pick_voice(voice_id: str, language: str) -> str:
     return VOICES[(lang, gender)]
 
 
+def alternate_voice(voice: str) -> str | None:
+    """Opposite-gender voice in the same language, if known.
+
+    hi-IN-MadhurNeural (male) dies with websocket close 1006 from
+    some datacenter IPs while hi-IN-SwaraNeural still answers, so a
+    failed primary retries once on the alternate before giving up.
+    """
+    for (lang, gender), name in VOICES.items():
+        if name == voice:
+            return VOICES[(lang, "female" if gender == "male" else "male")]
+    return None
+
+
 async def synth(text: str, voice: str, rate: str, output: str, timeout: float) -> None:
     import edge_tts
 
@@ -100,12 +113,35 @@ def main() -> int:
     pct = max(-50, min(100, pct))
     rate = f"{pct:+d}%"
     last_err: Exception | None = None
-    for _attempt in range(2):  # one retry for transient network errors
+    # Primary voice, then the alternate-gender voice in the same
+    # language (one voice can be dead from an IP while the other
+    # answers — Madhur close-1006 on Render). An empty/partial output
+    # file counts as failure, not success.
+    voices = [voice]
+    alt = alternate_voice(voice)
+    if alt and alt != voice:
+        voices.append(alt)
+    for attempt_voice in voices:
         try:
             asyncio.run(
-                synth(text, voice, rate, args.output, max(5.0, args.timeout_secs))
+                synth(
+                    text,
+                    attempt_voice,
+                    rate,
+                    args.output,
+                    max(5.0, args.timeout_secs),
+                )
             )
-            return 0
+            if os.path.exists(args.output) and os.path.getsize(args.output) >= 512:
+                if attempt_voice != voice:
+                    print(
+                        f"tts: {voice} failed, used alternate {attempt_voice}",
+                        file=sys.stderr,
+                    )
+                return 0
+            last_err = RuntimeError(
+                f"edge-tts produced no audio ({attempt_voice})"
+            )
         except Exception as e:  # noqa: BLE001 - report and exit nonzero
             last_err = e
     print(f"tts: edge-tts failed ({voice}): {last_err}", file=sys.stderr)
