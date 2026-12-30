@@ -46,6 +46,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
+import { createHash } from "node:crypto";
 import { dirname, join, normalize, resolve, sep } from "node:path";
 import { Actions } from "./server/src/actions";
 import { handlers } from "./server/src/privileged";
@@ -167,12 +168,17 @@ function makeBlobs(origin: string) {
           : bytes instanceof ArrayBuffer
             ? new Uint8Array(bytes)
             : bytes;
-      await Bun.write(path, data);
-      if (opts?.contentType)
-        await Bun.write(
-          `${path}.meta.json`,
-          JSON.stringify({ contentType: opts.contentType, public: !!opts.public }),
-        );
+      await Promise.all([
+        Bun.write(path, data),
+        ...(opts?.contentType
+          ? [
+              Bun.write(
+                `${path}.meta.json`,
+                JSON.stringify({ contentType: opts.contentType, public: !!opts.public }),
+              ),
+            ]
+          : []),
+      ]);
       return { key, size: data.byteLength };
     },
     async getUrl(key: string, _opts?: { public?: boolean }) {
@@ -219,7 +225,7 @@ async function googleTranslate(text: string, target: "hi" | "en"): Promise<strin
     "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto" +
     `&tl=${target}&dt=t&q=${encodeURIComponent(text)}`;
   const res = await fetch(url, {
-    signal: AbortSignal.timeout(8000),
+    signal: AbortSignal.timeout(5000),
     headers: { "user-agent": "Mozilla/5.0" },
   });
   if (!res.ok) throw new Error(`translate ${res.status}`);
@@ -245,7 +251,7 @@ async function myMemoryTranslate(
   const url =
     "https://api.mymemory.translated.net/get" +
     `?q=${encodeURIComponent(text.slice(0, 480))}&langpair=${source}|${target}`;
-  const res = await fetch(url, { signal: AbortSignal.timeout(8000) });
+  const res = await fetch(url, { signal: AbortSignal.timeout(5000) });
   if (!res.ok) throw new Error(`mymemory ${res.status}`);
   const data = (await res.json()) as {
     responseData?: { translatedText?: string };
@@ -471,12 +477,21 @@ const HEAVY_CONTRACTS = new Set([
   "renderClip", "previewSegment", "layoutFrame", "concatParts",
   "dubVoice", "downloadChunk", "filmstrip", "makeCover",
 ]);
-let heavyChain: Promise<unknown> = Promise.resolve();
+// Two lanes: ffmpeg-heavy work (render/preview/join/...) stays one
+// at a time on the 512MB host, but dubVoice is network-bound TTS
+// plus a small audio-only mix, so it runs parallel to a render
+// instead of queueing behind it (and vice versa).
+const heavyChains = new Map<string, Promise<unknown>>();
 function runHeavy<T>(name: string, fn: () => Promise<T>): Promise<T> {
-  const run = heavyChain.then(fn, fn);
-  heavyChain = run.then(
-    () => undefined,
-    () => undefined,
+  const lane = name === "dubVoice" ? "dub" : "render";
+  const prev = heavyChains.get(lane) ?? Promise.resolve();
+  const run = prev.then(fn, fn);
+  heavyChains.set(
+    lane,
+    run.then(
+      () => undefined,
+      () => undefined,
+    ),
   );
   return run;
 }
@@ -518,16 +533,17 @@ function makeCtx(origin: string) {
           if (timer) clearTimeout(timer);
         }
       };
-      // 512MB host: heavy ffmpeg/yt-dlp work runs ONE at a time,
-      // whoever asked (client lane, background driver, preview).
-      // Parallel renders OOM-restarted the instance mid-job.
+      // 512MB host: heavy ffmpeg work runs ONE at a time per lane
+      // (see runHeavy), whoever asked (client lane, background
+      // driver, preview). Parallel renders OOM-restarted the
+      // instance mid-job; dub TTS is the network-bound exception.
       if (!HEAVY_CONTRACTS.has(name)) return runOnce();
       return runHeavy(name, runOnce);
     },
   };
 }
 
-async function dispatch(
+async function dispatchRaw(
   action: string,
   rawArgs: unknown,
   origin: string,
@@ -536,6 +552,47 @@ async function dispatch(
   if (!def) throw Object.assign(new Error(`Unknown action: ${action}`), { status: 404 });
   const args = def.request.parse(rawArgs ?? {});
   return def.handler(makeCtx(origin), args);
+}
+
+// Per-job step lock: the client lane and the background driver both
+// drive processStep/joinClip for a job. Serializing steps per job
+// means they can never render the same part twice, and whichever
+// lane is awake chains the next unit immediately — no idle gap
+// waiting for a client poll between steps.
+const jobStepChains = new Map<number, Promise<unknown>>();
+function withJobStepLock<T>(jobId: number, fn: () => Promise<T>): Promise<T> {
+  const prev = jobStepChains.get(jobId) ?? Promise.resolve();
+  const run = prev.then(fn, fn);
+  const tail = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  jobStepChains.set(jobId, tail);
+  void tail.then(() => {
+    if (jobStepChains.get(jobId) === tail) jobStepChains.delete(jobId);
+  });
+  return run;
+}
+
+async function dispatch(
+  action: string,
+  rawArgs: unknown,
+  origin: string,
+): Promise<unknown> {
+  const a = (rawArgs ?? {}) as { jobId?: unknown; clipId?: unknown };
+  if (action === "processStep" && typeof a.jobId === "number")
+    return withJobStepLock(a.jobId, () => dispatchRaw(action, rawArgs, origin));
+  if (action === "joinClip" && typeof a.clipId === "number") {
+    const [clip] = await db
+      .select({ jobId: schema.clips.jobId })
+      .from(schema.clips)
+      .where(eq(schema.clips.id, a.clipId));
+    if (clip)
+      return withJobStepLock(clip.jobId, () =>
+        dispatchRaw(action, rawArgs, origin),
+      );
+  }
+  return dispatchRaw(action, rawArgs, origin);
 }
 
 // ---------- background render driver (ctx.agent.spawnTask) ----------
@@ -601,6 +658,7 @@ async function driveClipRender(clipId: number, jobId: number, accessToken: strin
       .set({ attempts: 3, updatedAt: new Date() })
       .where(eq(schema.clips.id, clipId));
 
+  const gracedDub = new Set<string>();
   let sourceBase64: string | undefined;
   if (job.platform === "upload") {
     const up = (await dispatch(
@@ -650,7 +708,11 @@ async function driveClipRender(clipId: number, jobId: number, accessToken: strin
       }
       break;
     }
-    await Bun.sleep(400);
+    // No sleep between steps: chain immediately. The only waits are
+    // for phone uploads actually landing (segment / dub lines).
+    if ((await waitForPhoneSegment(jobId, clipId)) === "giveup") break;
+    const fresh = await jobAndClips(jobId);
+    if (fresh) await dubPhoneGrace(fresh.job, fresh.clips, gracedDub);
   }
 
   const [finalClip] = await db.select().from(schema.clips).where(eq(schema.clips.id, clipId));
@@ -713,6 +775,387 @@ async function spawnTask(
   }
   console.log(`[spawnTask] unknown expectsAction=${opts?.expectsAction ?? "?"} ignored`);
   return { ok: true, note: "Ignored standalone." };
+}
+
+
+// ---------- continuous background job driver ----------
+//
+// The step machine used to advance only when the client lane called
+// processStep (HTTP round trip + phone glue between every unit) or
+// when a failure handed a clip to driveClipRender above. Now every
+// job-creating/stepping action also kicks this driver, which chains
+// processStep -> joinClip -> next clip server-side with NO sleep
+// between steps. The per-job step lock (dispatch) keeps the client
+// lane and this driver from ever doing the same unit twice; heavy
+// ffmpeg work still serializes in runHeavy. Upload jobs are left
+// to the client lane (their source bytes live on the phone).
+//
+// Two waits are NOT artificial sleeps and stay:
+//  - phone segment: rendering before the APK upload lands only
+//    fails ("not arrived from your phone"); the driver waits for
+//    the covering segment instead of burning steps/attempts, while
+//    the client lane (whose glue triggers the extraction) can still
+//    step in the meantime — the wait holds no lock.
+//  - phone TTS grace: after a dub script is stored, the phone needs
+//    a moment to synthesize/upload its lines; a short progress-
+//    aware grace keeps the gendered phone voice instead of racing
+//    straight to the gTTS fallback. No phone activity = no grace.
+
+const activeJobDrivers = new Set<number>();
+const jobDriverQueue: { jobId: number; deviceId: string; focusClipId?: number }[] = [];
+let runningJobDrivers = 0;
+const MAX_JOB_DRIVERS = 2; // renders serialize in runHeavy anyway
+
+function kickJobDriver(jobId: number, deviceId: string, focusClipId?: number) {
+  if (!jobId || !deviceId || activeJobDrivers.has(jobId)) return;
+  activeJobDrivers.add(jobId);
+  jobDriverQueue.push({ jobId, deviceId, focusClipId });
+  pumpJobDrivers();
+}
+
+function pumpJobDrivers() {
+  while (runningJobDrivers < MAX_JOB_DRIVERS && jobDriverQueue.length > 0) {
+    const next = jobDriverQueue.shift()!;
+    runningJobDrivers += 1;
+    driveJobContinuous(next.jobId, next.deviceId, next.focusClipId)
+      .catch((e) => console.error("[job-driver]", e))
+      .finally(() => {
+        runningJobDrivers -= 1;
+        activeJobDrivers.delete(next.jobId);
+        pumpJobDrivers();
+      });
+  }
+}
+
+function youtubeIdFromUrl(url: string): string | null {
+  return (
+    url.match(
+      /(?:youtu\.be\/|youtube\.com\/(?:watch\?[^#]*v=|shorts\/|live\/|embed\/|v\/))([A-Za-z0-9_-]{11})/,
+    )?.[1] ?? null
+  );
+}
+
+// Has this device ever uploaded phone-side material? Distinguishes
+// the APK (extraction/TTS coming) from a plain browser (never).
+function phoneActivity(deviceId: string): boolean {
+  try {
+    if (readPhoneSegMetas().some((m) => m.deviceId === deviceId)) return true;
+  } catch {
+    // fall through
+  }
+  try {
+    if (readdirSync(join(PHONE_TTS_DIR, deviceId)).length > 0) return true;
+  } catch {
+    // no tts dir yet
+  }
+  try {
+    if (
+      readdirSync(PHONE_CAPTIONS_DIR).some((n) => n.includes(`.${deviceId}.`))
+    )
+      return true;
+  } catch {
+    // no captions dir yet
+  }
+  return false;
+}
+
+type JobRowT = typeof schema.jobs.$inferSelect;
+type ClipRowT = typeof schema.clips.$inferSelect;
+
+async function jobAndClips(jobId: number) {
+  const [job] = await db.select().from(schema.jobs).where(eq(schema.jobs.id, jobId));
+  if (!job) return null;
+  const clips = (
+    await db.select().from(schema.clips).where(eq(schema.clips.jobId, jobId))
+  ).sort((a, b) => a.slotIndex - b.slotIndex);
+  return { job, clips };
+}
+
+function pendingTarget(clips: ClipRowT[], focusClipId?: number): ClipRowT | null {
+  const pending = clips.filter((c) => c.status !== "ready");
+  if (focusClipId) return pending.find((c) => c.id === focusClipId) ?? null;
+  return (
+    pending.find((c) => c.status === "processing" || c.status === "queued") ??
+    pending[0] ??
+    null
+  );
+}
+
+// True when the next step would render a YouTube range whose phone
+// segment (at render height, with sound) has not landed yet and no
+// server stream URL exists to fall back to. A pending dub step is
+// allowed through first: voice generation overlaps the extraction.
+function phoneSegmentWaitNeeded(
+  job: JobRowT,
+  clips: ClipRowT[],
+  focusClipId?: number,
+): boolean {
+  if (job.platform !== "youtube" || job.isLive || !job.analyzed) return false;
+  let urls: string[] = [];
+  try {
+    urls = JSON.parse(job.sourceUrls ?? "[]") as string[];
+  } catch {
+    urls = [];
+  }
+  if (urls.some((u) => u.startsWith("http"))) return false;
+  const target = pendingTarget(clips, focusClipId);
+  if (!target || target.status === "needs_attention" || target.status === "failed")
+    return false;
+  if (target.startSec === null || target.endSec === null || target.endSec <= target.startSec)
+    return false;
+  const mode = target.audioMode ?? job.audioMode;
+  const dubPending =
+    mode !== "original" &&
+    !target.dubAudioKey &&
+    !(target.dubNote ?? "").includes("No speech found");
+  if (dubPending) return false;
+  const vid = youtubeIdFromUrl(job.sourceUrl);
+  if (!vid || !job.deviceId) return false;
+  const wantHeight = job.quality === "hd" ? 1080 : 720;
+  const ready = readPhoneSegMetas().some(
+    (m) =>
+      m.videoId === vid &&
+      (!m.deviceId || m.deviceId === job.deviceId) &&
+      m.segStartSec <= target.startSec! + 0.6 &&
+      m.segEndSec >= target.endSec! - 0.6 &&
+      (m.height || 0) >= wantHeight &&
+      existsSync(join(PHONE_SEG_DIR, m.videoFile!)) &&
+      (!!m.muxed || (!!m.audioFile && existsSync(join(PHONE_SEG_DIR, m.audioFile)))),
+  );
+  if (ready) return false;
+  // Only wait when the phone is actually in play: a marker URL or
+  // prior phone uploads. Browsers step immediately and fail honestly.
+  return urls.some((u) => u.startsWith("phone://")) || phoneActivity(job.deviceId);
+}
+
+// Wait (lock-free) for the phone segment; "giveup" after the cap so
+// a dead extraction cannot pin a driver slot — the client lane /
+// next kick resumes driving.
+async function waitForPhoneSegment(
+  jobId: number,
+  focusClipId?: number,
+): Promise<"proceed" | "giveup"> {
+  const deadline = Date.now() + 120_000;
+  for (;;) {
+    const state = await jobAndClips(jobId);
+    if (!state) return "giveup";
+    if (!phoneSegmentWaitNeeded(state.job, state.clips, focusClipId))
+      return "proceed";
+    if (Date.now() >= deadline) {
+      console.log(`[job-driver] job ${jobId}: phone segment wait timed out`);
+      return "giveup";
+    }
+    await Bun.sleep(300);
+  }
+}
+
+// Short grace for phone-synthesized dub lines after a script lands.
+// Progress-aware: exits as soon as every line is present; if no
+// line appears within 3s (or no phone activity at all) the server
+// TTS fallbacks take over without further delay.
+async function dubPhoneGrace(
+  job: JobRowT,
+  clips: ClipRowT[],
+  graced: Set<string>,
+): Promise<void> {
+  if (!job.deviceId) return;
+  const target = clips.find((c) => {
+    const mode = c.audioMode ?? job.audioMode;
+    return (
+      c.status !== "ready" &&
+      mode !== "original" &&
+      !c.dubAudioKey &&
+      !!c.dubScript &&
+      !(c.dubNote ?? "").includes("No speech found")
+    );
+  });
+  if (!target?.dubScript) return;
+  const graceKey = `${target.id}|${target.dubScript.length}|${target.dubScript.slice(0, 64)}`;
+  if (graced.has(graceKey)) return;
+  graced.add(graceKey);
+  let lines: { text?: string }[] = [];
+  try {
+    lines = JSON.parse(target.dubScript) as { text?: string }[];
+  } catch {
+    return;
+  }
+  const mode = target.audioMode ?? job.audioMode;
+  const lang = mode === "hindi" ? "hi" : "en";
+  let gender = "male";
+  try {
+    const settings = JSON.parse(
+      target.audioSettings ?? job.audioSettings ?? "{}",
+    ) as { gender?: string };
+    if (settings.gender === "female") gender = "female";
+  } catch {
+    // default male
+  }
+  const hashes = lines
+    .map((l) => (l.text ?? "").replace(/\s+/g, " ").trim().slice(0, 320))
+    .filter(Boolean)
+    .map((text) =>
+      createHash("sha256").update(`${lang}|${gender}|${text}`, "utf8").digest("hex"),
+    );
+  if (hashes.length === 0) return;
+  const haveCount = () =>
+    hashes.filter((h) => phoneTtsStatus(job.deviceId!, h).have).length;
+  if (haveCount() >= hashes.length) return;
+  if (!phoneActivity(job.deviceId)) return;
+  const started = Date.now();
+  let lastCount = haveCount();
+  let lastProgressAt = started;
+  while (Date.now() - started < 20_000) {
+    await Bun.sleep(250);
+    const count = haveCount();
+    if (count >= hashes.length) return;
+    if (count > lastCount) {
+      lastCount = count;
+      lastProgressAt = Date.now();
+    }
+    // Nothing arriving (first line) or progress stalled: proceed
+    // to server TTS instead of holding the clip hostage.
+    if (lastCount === 0 && Date.now() - started > 3000) return;
+    if (lastCount > 0 && Date.now() - lastProgressAt > 6000) return;
+  }
+}
+
+// Before the analyze step of a captions/dub YouTube job, give the
+// phone caption track a brief chance to land so moment picking and
+// the source cache see real cues instead of caching an empty track.
+async function captionsGrace(
+  job: JobRowT,
+  state: { done: boolean },
+): Promise<void> {
+  if (state.done) return;
+  state.done = true;
+  if (
+    job.platform !== "youtube" ||
+    job.isLive ||
+    job.analyzed ||
+    !job.deviceId ||
+    (!job.captions && job.audioMode === "original")
+  )
+    return;
+  const vid = youtubeIdFromUrl(job.sourceUrl);
+  if (!vid) return;
+  if (phoneCaptionsStatus(vid, job.deviceId).have) return;
+  if (!phoneActivity(job.deviceId)) return;
+  const deadline = Date.now() + 3000;
+  while (Date.now() < deadline) {
+    await Bun.sleep(250);
+    if (phoneCaptionsStatus(vid, job.deviceId).have) return;
+  }
+}
+
+async function driveJobContinuous(
+  jobId: number,
+  deviceId: string,
+  focusClipId?: number,
+): Promise<void> {
+  const origin = PUBLIC_BASE_URL || `http://127.0.0.1:${PORT}`;
+  const initial = await jobAndClips(jobId);
+  if (!initial) return;
+  if (initial.job.deviceId !== deviceId) return;
+  if (initial.job.platform === "upload") return; // client lane owns uploads
+  const graced = new Set<string>();
+  const captionsState = { done: false };
+  let focus = focusClipId;
+  const startedAt = Date.now();
+  for (let stepNo = 0; stepNo < 400; stepNo++) {
+    const state = await jobAndClips(jobId);
+    if (!state) return;
+    const { job, clips } = state;
+    if (job.status === "failed" && (job.statusNote ?? "").startsWith("Cancelled"))
+      return;
+    const pending = clips.filter(
+      (c) => c.status === "queued" || c.status === "processing",
+    );
+    if (pending.length === 0) break;
+    await captionsGrace(job, captionsState);
+    if ((await waitForPhoneSegment(jobId, focus)) === "giveup") return;
+    const fresh = await jobAndClips(jobId);
+    if (fresh) await dubPhoneGrace(fresh.job, fresh.clips, graced);
+    const res = (await dispatch(
+      "processStep",
+      {
+        deviceId,
+        jobId,
+        ...(focus ? { clipId: focus, heldParts: [{ clipId: focus, count: 99 }] } : {}),
+      },
+      origin,
+    ).catch((e) => {
+      console.error(`[job-driver] job ${jobId} step failed:`, (e as Error).message);
+      return null;
+    })) as { done?: boolean; needsJoin?: boolean; clipId?: number; note?: string } | null;
+    if (!res) return;
+    if (res.needsJoin && res.clipId)
+      await dispatch(
+        "joinClip",
+        { deviceId, clipId: res.clipId, partsBase64: [] },
+        origin,
+      ).catch(() => undefined);
+    if (res.done) {
+      // A rerender may have queued new work while we drove; the
+      // loop-top pending check decides whether to keep chaining.
+      focus = undefined;
+      const after = await jobAndClips(jobId);
+      const stillPending = after?.clips.some(
+        (c) => c.status === "queued" || c.status === "processing",
+      );
+      if (!stillPending) break;
+    }
+    if ((res.note ?? "").startsWith("busy:")) await Bun.sleep(1000);
+    // No sleep between steps: chain the next unit immediately.
+  }
+  console.log(
+    `[job-driver] job ${jobId} drive finished in ${Math.round((Date.now() - startedAt) / 1000)}s`,
+  );
+}
+
+// Kick the continuous driver after actions that create/queue/step
+// work, so progress never waits on the next client poll.
+function maybeKickJobDriver(action: string, rawArgs: unknown, result: unknown) {
+  try {
+    const a = (rawArgs ?? {}) as {
+      jobId?: unknown;
+      clipId?: unknown;
+      deviceId?: unknown;
+    };
+    const r = (result ?? {}) as { ok?: unknown; jobId?: unknown; done?: unknown };
+    const deviceId = typeof a.deviceId === "string" ? a.deviceId : "";
+    if (!deviceId) return;
+    if (
+      (action === "createJob" || action === "duplicateJob") &&
+      r.ok === true &&
+      typeof r.jobId === "number"
+    )
+      kickJobDriver(r.jobId, deviceId);
+    else if (action === "retryJob" && typeof a.jobId === "number")
+      kickJobDriver(a.jobId, deviceId);
+    else if (action === "processStep" && typeof a.jobId === "number" && r.done !== true)
+      kickJobDriver(
+        a.jobId,
+        deviceId,
+        typeof a.clipId === "number" ? a.clipId : undefined,
+      );
+    else if (
+      (action === "rerenderClip" || action === "joinClip") &&
+      typeof a.clipId === "number" &&
+      (action === "rerenderClip" || r.done !== true)
+    ) {
+      const clipId = a.clipId;
+      void db
+        .select({ jobId: schema.clips.jobId })
+        .from(schema.clips)
+        .where(eq(schema.clips.id, clipId))
+        .then(([clip]) => {
+          if (clip) kickJobDriver(clip.jobId, deviceId, clipId);
+        })
+        .catch(() => undefined);
+    }
+  } catch {
+    // driver kick is best-effort; the client lane still drives
+  }
 }
 
 // ---------- HTTP server ----------
@@ -870,7 +1313,12 @@ const PHONE_SEG_DIR = join(CACHE_DIR, "phone-segments");
 const PHONE_SEG_MAX_BYTES = 60 * 1024 * 1024;
 const PHONE_SEG_TTL_MS = 24 * 60 * 60 * 1000;
 
+let lastPhoneSegCleanupAt = 0;
 function cleanupPhoneSegments() {
+  // Throttled: this used to readdir+stat the whole segment dir on
+  // every upload POST.
+  if (Date.now() - lastPhoneSegCleanupAt < 60_000) return;
+  lastPhoneSegCleanupAt = Date.now();
   try {
     mkdirSync(PHONE_SEG_DIR, { recursive: true });
     const now = Date.now();
@@ -902,9 +1350,24 @@ interface PhoneSegMeta {
   createdAt: number;
 }
 
+// Dir-mtime validated sidecar cache: have-checks (client glue calls
+// them before/after every extraction queue hop) and the job driver
+// stop re-reading every sidecar per call. Uploads land via rename
+// (dir mtime bumps) with the sidecar written synchronously after,
+// so a stale index is never observable.
+let phoneSegMetaCache: { mtimeMs: number; metas: PhoneSegMeta[] } | null = null;
 function readPhoneSegMetas(): PhoneSegMeta[] {
+  let mtimeMs = 0;
   try {
-    return readdirSync(PHONE_SEG_DIR)
+    mtimeMs = statSync(PHONE_SEG_DIR).mtimeMs;
+  } catch {
+    return [];
+  }
+  if (phoneSegMetaCache && phoneSegMetaCache.mtimeMs === mtimeMs)
+    return phoneSegMetaCache.metas;
+  let metas: PhoneSegMeta[] = [];
+  try {
+    metas = readdirSync(PHONE_SEG_DIR)
       .filter((n) => n.endsWith(".json"))
       .map((n) => {
         try {
@@ -917,8 +1380,10 @@ function readPhoneSegMetas(): PhoneSegMeta[] {
       })
       .filter((m): m is PhoneSegMeta => !!m && !!m.videoFile);
   } catch {
-    return [];
+    metas = [];
   }
+  phoneSegMetaCache = { mtimeMs, metas };
+  return metas;
 }
 
 async function handlePhoneSegment(req: Request, url: URL): Promise<Response> {
@@ -1400,6 +1865,26 @@ async function handlePhoneTts(req: Request, url: URL): Promise<Response> {
   const deviceId = q.get("deviceId") ?? "";
   const hash = q.get("hash") ?? "";
   if (req.method === "GET") {
+    // Batch have-check for a whole dub script in one round trip:
+    // GET ?deviceId=<id>&hashes=<sha256>,<sha256>,... (max 40)
+    // -> { ok, have: boolean[], results: { [hash]: boolean } }
+    const hashesParam = q.get("hashes");
+    if (hashesParam !== null) {
+      const hashes = hashesParam.split(",").map((h) => h.trim()).filter(Boolean);
+      if (
+        !DEVICE_ID_RE.test(deviceId) ||
+        hashes.length === 0 ||
+        hashes.length > 40 ||
+        !hashes.every((h) => PHONE_TTS_HASH_RE.test(h))
+      )
+        return json({ error: "Bad request." }, 400);
+      const have = hashes.map((h) => phoneTtsStatus(deviceId, h).have);
+      const results: Record<string, boolean> = {};
+      hashes.forEach((h, i) => {
+        results[h] = have[i]!;
+      });
+      return json({ ok: true, have, results });
+    }
     if (!DEVICE_ID_RE.test(deviceId) || !PHONE_TTS_HASH_RE.test(hash))
       return json({ error: "Bad request." }, 400);
     return json({ ok: true, ...phoneTtsStatus(deviceId, hash) });
@@ -1574,7 +2059,7 @@ const server = Bun.serve({
         return json({
           ok: true,
           service: "clipkaro",
-          version: "phone-segment-v10",
+          version: "phone-segment-v11",
           phoneCaptions: true,
           phoneTts: true,
           phoneDebugPersist: true,
@@ -1593,6 +2078,7 @@ const server = Bun.serve({
         const started = Date.now();
         try {
           const result = await dispatch(body.action, body.args ?? {}, requestOrigin(req));
+          maybeKickJobDriver(body.action, body.args ?? {}, result);
           const ms = Date.now() - started;
           console.log(`[action] ${body.action} ${ms}ms ok`);
           return json(result ?? null);
@@ -1641,7 +2127,6 @@ const server = Bun.serve({
 // disk wipe: the client's job watcher re-extracts on listClips.
 async function resumeStuckJobs(): Promise<void> {
   try {
-    const origin = PUBLIC_BASE_URL || `http://127.0.0.1:${PORT}`;
     const stuck = sqlite
       .query(
         "SELECT id, device_id FROM jobs WHERE status IN ('queued','processing') AND device_id IS NOT NULL ORDER BY id",
@@ -1649,33 +2134,15 @@ async function resumeStuckJobs(): Promise<void> {
       .all() as { id: number; device_id: string }[];
     if (stuck.length === 0) return;
     console.log(`[resume] ${stuck.length} stuck job(s) after boot: ${stuck.map((j) => j.id).join(",")}`);
-    for (const job of stuck) {
-      for (let stepNo = 0; stepNo < 120; stepNo++) {
-        const res = (await dispatch(
-          "processStep",
-          { deviceId: job.device_id, jobId: job.id, heldParts: [] },
-          origin,
-        ).catch((e) => {
-          console.error(`[resume] job ${job.id} step failed:`, (e as Error).message);
-          return null;
-        })) as { done?: boolean; needsJoin?: boolean; clipId?: number; note?: string } | null;
-        if (!res) break;
-        if (res.needsJoin && res.clipId)
-          await dispatch(
-            "joinClip",
-            { deviceId: job.device_id, clipId: res.clipId, partsBase64: [] },
-            origin,
-          ).catch(() => undefined);
-        if (res.done) break;
-        await Bun.sleep(500);
-      }
-      console.log(`[resume] job ${job.id} drive finished`);
-    }
+    // The continuous driver chains steps with no poll sleep and
+    // waits lock-free for phone uploads; upload jobs are skipped
+    // there (client lane owns their source bytes).
+    for (const job of stuck) kickJobDriver(job.id, job.device_id);
   } catch (e) {
     console.error("[resume] failed:", (e as Error).message);
   }
 }
-setTimeout(() => void resumeStuckJobs(), 3000);
+setTimeout(() => void resumeStuckJobs(), 250);
 
 console.log(
   `clipkaro hosted server on http://${HOST}:${server.port} ` +
