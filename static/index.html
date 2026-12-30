@@ -271,11 +271,20 @@ function ago(ts){if(!ts)return"";const d=(Date.now()/1000-(ts>1e12?ts/1000:ts));
 let toastTimer=null;
 function toast(msg,err){const t=$("#toast");t.textContent=msg;t.className="show"+(err?" err":"");
  clearTimeout(toastTimer);toastTimer=setTimeout(()=>t.className="",3400);}
-async function api(path,opts={}){const r=await fetch(path,{headers:{"Content-Type":"application/json"},...opts});
+function friendlyErr(e){
+ const m=(e&&e.message)||"";
+ if(e&&e.name==="AbortError")return "This is taking longer than usual. Check your internet and try again.";
+ if(/failed to fetch|networkerror|load failed/i.test(m))
+  return "Could not reach the server. Check your internet and try again in a minute.";
+ return m||"Something went wrong. Try again.";}
+async function api(path,opts={},timeoutMs=60000){
+ const ctl=new AbortController();const to=setTimeout(()=>ctl.abort(),timeoutMs);
+ let r;try{r=await fetch(path,{headers:{"Content-Type":"application/json"},signal:ctl.signal,...opts});}
+ catch(e){throw new Error(friendlyErr(e));}finally{clearTimeout(to);}
  let data=null;try{data=await r.json();}catch(e){}
  if(!r.ok)throw new Error((data&&(data.error||data.detail||data.message))||("Request failed ("+r.status+")"));
  return data;}
-const post=(p,b)=>api(p,{method:"POST",body:JSON.stringify(b)});
+const post=(p,b,t)=>api(p,{method:"POST",body:JSON.stringify(b)},t);
 function deviceId(){let d=localStorage.getItem("clipkaro-device");
  if(!d){d=(crypto.randomUUID?crypto.randomUUID():"dev-"+Date.now()+"-"+Math.random().toString(36).slice(2));localStorage.setItem("clipkaro-device",d);}return d;}
 const ICON={
@@ -397,7 +406,7 @@ function step1HTML(){
     ${stepRow(1,L.upload?"Uploading your video…":"Checking the link…",L.upload?"Sending the file from your phone":"Reading the stream's details",L.stage>=1?"done":"active")}
     ${stepRow(2,"Getting a frame from the stream…","So you can place the game and cam boxes",L.stage>=2?"done":L.stage>=1?"active":"")}
    </div>
-   <p class="sec-sub" style="margin-top:12px">Usually 10–30s. The options open as soon as your stream is ready.</p>
+   <p class="sec-sub" id="loadNote" style="margin-top:12px">Usually 10–30s. The options open as soon as your stream is ready.</p>
    <button class="btn ghost" id="cancelLoad" style="margin-top:16px">Cancel</button></div>`;}
  if(S.meta){const m=S.meta;return `<div class="card">
    <p class="sec-label">Your stream</p>
@@ -448,19 +457,22 @@ function bindStep1(){
 async function loadStream(url){
  S.url=url;S.loadError="";S.meta=null;
  const L={secs:0,stage:0,cancelled:false,upload:false};S.loading=L;render();
- const tick=setInterval(()=>{L.secs++;const b=$(".badge.teal");if(b&&S.loading===L)b.textContent=L.secs+"s";},1000);
+ const tick=setInterval(()=>{L.secs++;const b=$(".badge.teal");if(b&&S.loading===L)b.textContent=L.secs+"s";
+  const note=$("#loadNote");if(note&&S.loading===L){
+   note.textContent=L.secs<10?"Usually 10-30s. The options open as soon as your stream is ready."
+    :L.secs<25?"Still checking — YouTube is slow to answer this server. Hang on…"
+    :"Almost there — if YouTube keeps blocking, we will still show the video details.";}},1000);
  try{
-  const probeP=post("/api/probe",{url});
-  const frameP=post("/api/frame",{url,time:30}).catch(()=>null);
-  const meta=await probeP;if(L.cancelled)return;
+  const meta=await post("/api/probe",{url},120000);if(L.cancelled)return;
   L.stage=1;render();
-  let fr=await frameP;
-  if(!fr||!fr.frame){const t=meta.duration?Math.min(meta.duration/2,600):30;
-   fr=await post("/api/frame",{url,time:t}).catch(()=>null);}
+  let fr=null;
+  if(!meta.limited){
+   const t=meta.duration?Math.min(30,Math.max(1,meta.duration/2)):30;
+   fr=await post("/api/frame",{url,time:t},90000).catch(()=>null);}
   if(L.cancelled)return;
   L.stage=2;render();
   setMeta(meta,fr);
- }catch(e){if(!L.cancelled){S.loadError=e.message+" — check the link and try again.";}}
+ }catch(e){if(!L.cancelled){S.loadError=friendlyErr(e);}}
  finally{clearInterval(tick);if(S.loading===L){S.loading=null;render();}}
 }
 function setMeta(meta,fr){
