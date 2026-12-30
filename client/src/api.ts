@@ -69,6 +69,17 @@ declare global {
   }
 }
 
+function reportDebug(data: Record<string, unknown>): void {
+  try {
+    void fetch("./phone-debug", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ source: "api", ...data }),
+      keepalive: true,
+    }).catch(() => undefined);
+  } catch { /* diagnostics only */ }
+}
+
 function nativeBridge(): ClipkaroNative | null {
   try {
     return typeof window !== "undefined" && window.ClipkaroNative
@@ -121,6 +132,7 @@ function extractOnPhone(
 ): Promise<boolean> {
   const bridge = nativeBridge();
   const videoId = youtubeId(url);
+  reportDebug({ event: "extract-request", bridge: !!bridge, videoId, startSec, endSec, height });
   if (!bridge || !videoId || endSec <= startSec) return Promise.resolve(false);
   const start = Math.max(0, Math.floor(startSec));
   const end = Math.ceil(endSec);
@@ -141,7 +153,8 @@ function extractOnPhone(
         resolve(false);
       }, 240_000);
       window.__clipkaroNativeCb = window.__clipkaroNativeCb ?? {};
-      window.__clipkaroNativeCb[callbackId] = (ok) => {
+      window.__clipkaroNativeCb[callbackId] = (ok, error) => {
+        reportDebug({ event: "extract-result", videoId, start, end, height, ok, error: String(error ?? "").slice(0, 300) });
         clearTimeout(timer);
         delete window.__clipkaroNativeCb?.[callbackId];
         resolve(ok === true);
@@ -238,6 +251,12 @@ async function ensureJobSegments(
     // Glue must never break the step machine.
   }
 }
+
+// Report bridge presence once on load so a phone test is visible
+// server-side even if extraction is never reached.
+try {
+  setTimeout(() => reportDebug({ event: "bridge-check", bridge: !!nativeBridge(), ua: navigator.userAgent.slice(0, 120) }), 1500);
+} catch { /* diagnostics only */ }
 
 // Inject deviceId into every call so no call site can forget it.
 export const api = new Proxy(rawApi, {
