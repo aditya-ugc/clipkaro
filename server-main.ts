@@ -793,13 +793,20 @@ async function handlePhoneSegment(req: Request, url: URL): Promise<Response> {
     const videoId = q.get("videoId") ?? "";
     const start = Number(q.get("start"));
     const end = Number(q.get("end"));
+    // Height-aware: a 360p preview segment must NOT satisfy a 720p
+    // render request (that reuse made split-layout facecams blurry).
+    // No height param (old clients) keeps the previous behaviour.
+    const wantHeight = Number(q.get("height") ?? 0);
     if (!/^[A-Za-z0-9_-]{11}$/.test(videoId) || !Number.isFinite(start) || !Number.isFinite(end))
       return json({ error: "Bad request." }, 400);
+    const segDeviceId = q.get("deviceId") ?? "";
     const have = readPhoneSegMetas().some(
       (m) =>
         m.videoId === videoId &&
+        (!segDeviceId || !m.deviceId || m.deviceId === segDeviceId) &&
         m.segStartSec <= start + 0.6 &&
         m.segEndSec >= end - 0.6 &&
+        (wantHeight <= 0 || (m.height || 0) >= wantHeight) &&
         existsSync(join(PHONE_SEG_DIR, m.videoFile!)),
     );
     return json({ ok: true, have });
@@ -880,13 +887,20 @@ async function handlePhoneSegment(req: Request, url: URL): Promise<Response> {
 
 // ---------- phone-uploaded captions ----------
 // The APK races caption tracks on-device (phone IP is not bot-blocked)
-// and uploads the winning json3 here:
+// and uploads the winning track here:
 //   POST /phone-captions?videoId=<11>&deviceId=<id>&lang=<lang>
-//   raw body = json3 bytes (cap 5MB)
-// Stored raw at <cacheDir>/phone-captions/<videoId>.json (atomic
-// tmp+rename) for privileged.ts to read; lang/deviceId/bytes go in a
-// <videoId>.meta.json sidecar so the caption file stays byte-identical
-// to what the phone sent. GET ?videoId= -> { ok, have, lang?, bytes }.
+//   raw body = caption bytes (cap 5MB)
+// The APK asks YouTube for fmt=json3, but some clients' caption
+// baseUrls already carry fmt=srv3 and YouTube honours the FIRST fmt,
+// so the phone can legitimately upload srv3 XML (the 2026-12-30 phone
+// test: 241845 bytes of hi ASR rejected 400 "not valid JSON", so no
+// captions/voice ever unlocked). Accept json3, srv3 XML, srv1 XML and
+// WebVTT; non-json3 payloads are normalised to json3 events before
+// storing. Stored at <cacheDir>/phone-captions/<videoId>.json (atomic
+// tmp+rename) for privileged.ts to read; lang/deviceId/bytes/format/
+// cue count go in a <videoId>.meta.json sidecar. A payload with zero
+// readable cues is rejected WITHOUT overwriting captions already
+// stored. GET ?videoId= -> { ok, have, lang?, bytes }.
 
 const PHONE_CAPTIONS_DIR = join(CACHE_DIR, "phone-captions");
 const PHONE_CAPTIONS_MAX_BYTES = 5 * 1024 * 1024;
@@ -941,25 +955,171 @@ interface PhoneCaptionsMeta {
   deviceId: string;
   lang: string | null;
   bytes: number;
+  format?: string;
+  cues?: number;
   updatedAt: number;
 }
 
-function phoneCaptionsStatus(videoId: string): {
+// ---- caption payload normalisation (json3 / srv3 / srv1 / vtt) ----
+
+interface CaptionEvent {
+  tStartMs: number;
+  dDurationMs: number;
+  segs: { utf8: string }[];
+}
+
+function decodeXmlEntities(s: string): string {
+  return s
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, h: string) =>
+      String.fromCodePoint(parseInt(h, 16)),
+    )
+    .replace(/&#(\d+);/g, (_, d: string) => String.fromCodePoint(Number(d)))
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&");
+}
+
+function captionEventsToJson3(events: CaptionEvent[]): Buffer {
+  return Buffer.from(JSON.stringify({ wireMagic: "pb3", events }), "utf8");
+}
+
+// srv3: <timedtext format="3"><body><p t="ms" d="ms"><s t="off">w </s>…
+// srv1: <transcript><text start="sec" dur="sec">…</text>…
+function parseTimedtextXml(raw: string): CaptionEvent[] {
+  const events: CaptionEvent[] = [];
+  const pRe = /<p\b([^>]*)>([\s\S]*?)<\/p>/g;
+  let m: RegExpExecArray | null;
+  while ((m = pRe.exec(raw)) !== null) {
+    const attrs = m[1]!;
+    const t = Number(attrs.match(/\bt="(\d+)"/)?.[1] ?? NaN);
+    if (!Number.isFinite(t)) continue;
+    const d = Number(attrs.match(/\bd="(\d+)"/)?.[1] ?? 2000);
+    const text = decodeXmlEntities(
+      m[2]!.replace(/<br\s*\/?>/gi, " ").replace(/<[^>]+>/g, ""),
+    )
+      .replace(/\s+/g, " ")
+      .trim();
+    if (text)
+      events.push({
+        tStartMs: t,
+        dDurationMs: Math.max(400, Number.isFinite(d) ? d : 2000),
+        segs: [{ utf8: text }],
+      });
+  }
+  if (events.length > 0) return events;
+  const textRe = /<text\b([^>]*)>([\s\S]*?)<\/text>/g;
+  while ((m = textRe.exec(raw)) !== null) {
+    const attrs = m[1]!;
+    const start = Number(attrs.match(/\bstart="([\d.]+)"/)?.[1] ?? NaN);
+    if (!Number.isFinite(start)) continue;
+    const dur = Number(attrs.match(/\bdur="([\d.]+)"/)?.[1] ?? 2);
+    const text = decodeXmlEntities(m[2]!.replace(/<[^>]+>/g, ""))
+      .replace(/\s+/g, " ")
+      .trim();
+    if (text)
+      events.push({
+        tStartMs: Math.round(start * 1000),
+        dDurationMs: Math.max(400, Math.round((Number.isFinite(dur) ? dur : 2) * 1000)),
+        segs: [{ utf8: text }],
+      });
+  }
+  return events;
+}
+
+function parseWebVtt(raw: string): CaptionEvent[] {
+  const events: CaptionEvent[] = [];
+  const timeRe =
+    /(\d+):(\d+):(\d+)[.,](\d+)\s*-->\s*(\d+):(\d+):(\d+)[.,](\d+)/;
+  for (const block of raw.split(/\n\n+/)) {
+    const m = block.match(timeRe);
+    if (!m) continue;
+    const start =
+      Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]) + Number(m[4]) / 1000;
+    const end =
+      Number(m[5]) * 3600 + Number(m[6]) * 60 + Number(m[7]) + Number(m[8]) / 1000;
+    const text = decodeXmlEntities(
+      block
+        .split("\n")
+        .filter((line) => !line.includes("-->") && !/^\d+$/.test(line.trim()))
+        .join(" ")
+        .replace(/<[^>]+>/g, ""),
+    )
+      .replace(/\s+/g, " ")
+      .trim();
+    if (text && end > start)
+      events.push({
+        tStartMs: Math.round(start * 1000),
+        dDurationMs: Math.max(400, Math.round((end - start) * 1000)),
+        segs: [{ utf8: text }],
+      });
+  }
+  return events;
+}
+
+// Returns the bytes to store (original json3 untouched, everything else
+// normalised to json3) plus format + cue count, or null when the
+// payload carries no readable cues at all.
+function normalizeCaptionPayload(
+  bytes: Buffer,
+): { stored: Buffer; format: string; cues: number } | null {
+  const raw = bytes.toString("utf8").replace(/^\uFEFF/, "");
+  const head = raw.trimStart();
+  if (head.startsWith("{")) {
+    try {
+      const data = JSON.parse(raw) as {
+        events?: { tStartMs?: number; segs?: { utf8?: string }[] }[];
+      };
+      const cues = (data.events ?? []).filter(
+        (ev) =>
+          typeof ev.tStartMs === "number" &&
+          (ev.segs ?? []).some((s) => (s.utf8 ?? "").trim()),
+      ).length;
+      return cues > 0 ? { stored: bytes, format: "json3", cues } : null;
+    } catch {
+      return null;
+    }
+  }
+  if (head.startsWith("<")) {
+    const events = parseTimedtextXml(raw);
+    if (events.length === 0) return null;
+    return {
+      stored: captionEventsToJson3(events),
+      format: /<transcript[\s>]/.test(raw) ? "srv1" : "srv3",
+      cues: events.length,
+    };
+  }
+  if (head.startsWith("WEBVTT")) {
+    const events = parseWebVtt(raw);
+    if (events.length === 0) return null;
+    return { stored: captionEventsToJson3(events), format: "vtt", cues: events.length };
+  }
+  return null;
+}
+
+function phoneCaptionsStatus(
+  videoId: string,
+  deviceId?: string | null,
+): {
   have: boolean;
   lang?: string;
   bytes: number;
 } {
-  // Prefer the .json we write; a .json3 dropped by another lane counts
-  // as present too (privileged.ts reads either).
+  // Per-device isolation: captions live in <videoId>.<deviceId>.json
+  // and only that device sees/uses them. Legacy unscoped files count
+  // only when no device is given.
+  const bases = deviceId ? [`${videoId}.${deviceId}`] : [videoId];
+  for (const base of bases)
   for (const ext of ["json", "json3"]) {
-    const path = join(PHONE_CAPTIONS_DIR, `${videoId}.${ext}`);
+    const path = join(PHONE_CAPTIONS_DIR, `${base}.${ext}`);
     try {
       const st = statSync(path);
       if (!st.isFile() || st.size === 0) continue;
       let lang: string | undefined;
       try {
         const meta = JSON.parse(
-          readFileSync(join(PHONE_CAPTIONS_DIR, `${videoId}.meta.json`), "utf8"),
+          readFileSync(join(PHONE_CAPTIONS_DIR, `${base}.meta.json`), "utf8"),
         ) as PhoneCaptionsMeta;
         if (typeof meta.lang === "string" && meta.lang) lang = meta.lang;
       } catch {
@@ -980,16 +1140,18 @@ async function handlePhoneCaptions(req: Request, url: URL): Promise<Response> {
     const deviceId = q.get("deviceId");
     if (!VIDEO_ID_RE.test(videoId) || (deviceId !== null && !DEVICE_ID_RE.test(deviceId)))
       return json({ error: "Bad request." }, 400);
-    return json({ ok: true, ...phoneCaptionsStatus(videoId) });
+    return json({ ok: true, ...phoneCaptionsStatus(videoId, deviceId) });
   }
   if (req.method !== "POST") return json({ error: "Not found." }, 404);
 
   const deviceId = q.get("deviceId") ?? "";
   const langRaw = q.get("lang") ?? "";
+  // languageCode can be "hi", "hi-IN", "a.hi" (ASR vssId style),
+  // "hi_IN" or a long BCP-47 tag: accept all, it is only a label.
   if (
     !VIDEO_ID_RE.test(videoId) ||
     !DEVICE_ID_RE.test(deviceId) ||
-    (langRaw !== "" && !/^[A-Za-z0-9-]{1,16}$/.test(langRaw))
+    (langRaw !== "" && !/^[A-Za-z0-9._-]{1,35}$/.test(langRaw))
   )
     return json({ error: "Bad captions request." }, 400);
   const lang = langRaw || null;
@@ -997,34 +1159,43 @@ async function handlePhoneCaptions(req: Request, url: URL): Promise<Response> {
   const bytes = await readBodyCapped(req, PHONE_CAPTIONS_MAX_BYTES);
   if (bytes === null) return json({ error: "Captions are too large." }, 413);
   if (bytes.length === 0) return json({ error: "Captions were empty." }, 400);
-  // json3 is JSON: reject garbage now instead of poisoning the cache
-  // for the privileged reader. Shape is the reader's business.
-  try {
-    JSON.parse(bytes.toString("utf8"));
-  } catch {
-    return json({ error: "Captions were not valid JSON (json3)." }, 400);
-  }
+  // Accept json3 / srv3 / srv1 / vtt (see normalizeCaptionPayload).
+  // Zero readable cues -> 400 and, crucially, keep any captions
+  // already stored instead of poisoning the cache with an empty file.
+  const normalized = normalizeCaptionPayload(bytes);
+  if (!normalized)
+    return json(
+      { error: "Captions had no readable lines (expected json3/srv3/vtt)." },
+      400,
+    );
 
-  atomicWriteFile(join(PHONE_CAPTIONS_DIR, `${videoId}.json`), bytes);
+  atomicWriteFile(
+    join(PHONE_CAPTIONS_DIR, `${videoId}.${deviceId}.json`),
+    normalized.stored,
+  );
   const meta: PhoneCaptionsMeta = {
     videoId,
     deviceId,
     lang,
-    bytes: bytes.length,
+    bytes: normalized.stored.length,
+    format: normalized.format,
+    cues: normalized.cues,
     updatedAt: Date.now(),
   };
   atomicWriteFile(
-    join(PHONE_CAPTIONS_DIR, `${videoId}.meta.json`),
+    join(PHONE_CAPTIONS_DIR, `${videoId}.${deviceId}.meta.json`),
     JSON.stringify(meta),
   );
   console.log(
-    `[phone-captions] ${videoId} lang=${lang ?? "?"} ${bytes.length}B stored`,
+    `[phone-captions] ${videoId} lang=${lang ?? "?"} format=${normalized.format} cues=${normalized.cues} ${bytes.length}B stored`,
   );
   return json({
     ok: true,
     have: true,
     ...(lang ? { lang } : {}),
-    bytes: bytes.length,
+    bytes: normalized.stored.length,
+    format: normalized.format,
+    cues: normalized.cues,
   });
 }
 
@@ -1137,7 +1308,7 @@ const server = Bun.serve({
         return json({
           ok: true,
           service: "clipkaro",
-          version: "phone-segment-v3",
+          version: "phone-segment-v4",
           phoneCaptions: true,
           phoneDebugPersist: true,
           actions: Object.keys(actionMap).length,
