@@ -15,6 +15,7 @@
 
 import { definePrivilegedContracts, definePrivilegedHandlers, z } from "@hatch/space-sdk";
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -163,6 +164,10 @@ export const clipEngine = definePrivilegedContracts({
       speed: z.number(),
       durationSec: z.number(),
       cacheDir: z.string(),
+      // Optional (backward compatible): when present, dubVoice first
+      // looks for phone-synthesized line audio uploaded to
+      // POST /phone-tts under <cacheDir>/phone-tts/<deviceId>/.
+      deviceId: z.string().optional(),
     }),
     response: z.object({
       ok: z.boolean(),
@@ -4239,6 +4244,209 @@ const TRENDING_SEED: LiveStreamRow[] = [
   }
 ];
 
+// ---------- dub voice line synthesis (phone TTS + fallbacks) ----------
+// edge-tts hi-IN-MadhurNeural dies with websocket close 1006 from
+// Render, which used to terminally fail the whole clip. Per line the
+// order is now:
+//   1. phone-synthesized audio uploaded to POST /phone-tts
+//      (<cacheDir>/phone-tts/<deviceId>/<hash>.wav|mp3, sibling of
+//      phone-segments/ under the same cacheDir actions.ts hands us)
+//   2. gTTS (translate.google.com translate_tts, chunked <=180 chars)
+//   3. edge-tts wrapper, primary Neural voice then alternate-gender
+//      Neural voice (the wrapper itself also retries the alternate)
+// Each server fallback gets 2 attempts with backoff; a line only
+// fails after every source has failed. Hash contract with the APK:
+// sha256(`${lang}|${gender}|${text}`), lang hi|en, gender
+// male|female, text = line whitespace-collapsed + trimmed, max 320
+// chars (exactly dubVoice's line normalisation), UTF-8 hex.
+
+const EDGE_VOICES = {
+  hi: { male: "hi-IN-MadhurNeural", female: "hi-IN-SwaraNeural" },
+  en: { male: "en-IN-PrabhatNeural", female: "en-IN-NeerjaNeural" },
+} as const;
+
+function dubLineHash(
+  lang: "hi" | "en",
+  gender: "male" | "female",
+  text: string,
+): string {
+  return createHash("sha256")
+    .update(`${lang}|${gender}|${text}`, "utf8")
+    .digest("hex");
+}
+
+function findPhoneTtsLine(
+  cacheDir: string,
+  deviceId: string | undefined,
+  lang: "hi" | "en",
+  gender: "male" | "female",
+  text: string,
+): string | null {
+  if (!deviceId || !/^[A-Za-z0-9-]{8,80}$/.test(deviceId)) return null;
+  const hash = dubLineHash(lang, gender, text);
+  for (const ext of ["wav", "mp3"]) {
+    const p = join(cacheDir, "phone-tts", deviceId, `${hash}.${ext}`);
+    try {
+      if (existsSync(p) && statSync(p).size >= 512) return p;
+    } catch {
+      // unreadable candidate: keep looking / fall through
+    }
+  }
+  return null;
+}
+
+const sleepMs = (ms: number) =>
+  new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+// Split into <=180-char chunks on sentence/space boundaries (gTTS
+// rejects longer q values). Hard-splits a single over-long word.
+function chunkTtsText(text: string, max = 180): string[] {
+  const chunks: string[] = [];
+  let rest = text.trim();
+  while (rest.length > max) {
+    const window = rest.slice(0, max + 1);
+    let cut = Math.max(
+      window.lastIndexOf(". "),
+      window.lastIndexOf("। "),
+      window.lastIndexOf("! "),
+      window.lastIndexOf("? "),
+      window.lastIndexOf(", "),
+    );
+    if (cut < max * 0.4) cut = window.lastIndexOf(" ");
+    if (cut <= 0) cut = max;
+    else cut += 1; // keep the punctuation with its chunk
+    chunks.push(rest.slice(0, cut).trim());
+    rest = rest.slice(cut).trim();
+  }
+  if (rest) chunks.push(rest);
+  return chunks.filter(Boolean);
+}
+
+function looksLikeMp3(bytes: Buffer): boolean {
+  if (bytes.length < 512) return false;
+  if (bytes.toString("ascii", 0, 3) === "ID3") return true;
+  return (
+    bytes[0] === 0xff && (bytes[1]! & 0xe0) === 0xe0 && (bytes[1]! & 0x06) !== 0
+  );
+}
+
+// One gTTS attempt: fetch every chunk, concat the mp3 frames (ffmpeg
+// reads the concatenated stream fine). Gender is not selectable on
+// gTTS — it is a reliability fallback, phone TTS keeps the gender.
+async function gttsLineOnce(
+  text: string,
+  lang: "hi" | "en",
+  out: string,
+): Promise<string | null> {
+  if (process.env.CLIPKARO_GTTS_DISABLED === "1")
+    return "gTTS disabled (CLIPKARO_GTTS_DISABLED=1)";
+  const parts: Buffer[] = [];
+  for (const chunk of chunkTtsText(text)) {
+    const url =
+      `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob` +
+      `&tl=${lang}&q=${encodeURIComponent(chunk)}`;
+    let res: Response;
+    try {
+      res = await fetch(url, {
+        headers: {
+          "user-agent":
+            "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 " +
+            "(KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36",
+          referer: "https://translate.google.com/",
+        },
+        signal: AbortSignal.timeout(12000),
+      });
+    } catch (e) {
+      return `gTTS fetch failed: ${e instanceof Error ? e.message : String(e)}`;
+    }
+    if (!res.ok) return `gTTS HTTP ${res.status}`;
+    const bytes = Buffer.from(await res.arrayBuffer());
+    if (!looksLikeMp3(bytes))
+      return `gTTS returned non-audio (${bytes.length}B)`;
+    parts.push(bytes);
+  }
+  if (parts.length === 0) return "gTTS produced no audio";
+  writeFileSync(out, Buffer.concat(parts));
+  return null;
+}
+
+// One edge-tts wrapper attempt with an explicit Neural voice id (the
+// wrapper passes *Neural ids through and retries the alternate
+// gender internally before giving up).
+async function edgeLineOnce(
+  text: string,
+  lang: "hi" | "en",
+  neuralVoice: string,
+  speedPct: number,
+  out: string,
+): Promise<string | null> {
+  const res = await run(
+    process.env.CLIPKARO_TTS_BIN ?? "/opt/hatch/bin/tts",
+    [
+      "speak",
+      "--output", out,
+      "--voice", neuralVoice,
+      "--language", lang,
+      "--speed", String(speedPct),
+      "--timeout-secs", "15",
+      "--text", text,
+    ],
+    { timeoutMs: 35000 },
+  );
+  if (res.code === 0 && existsSync(out) && statSync(out).size >= 512)
+    return null;
+  return (
+    res.stderr.trim().split("\n").filter(Boolean).pop()?.slice(0, 160) ??
+    `edge-tts exit ${res.code}`
+  );
+}
+
+// Synthesize one dub line to `out` (mp3 path; a phone wav is returned
+// as its own path instead). Returns the audio path, or an error
+// string after phone + gTTS x2 + edge(primary, alternate) all fail.
+async function synthDubLine(opts: {
+  cacheDir: string;
+  deviceId?: string;
+  lang: "hi" | "en";
+  gender: "male" | "female";
+  speedPct: number;
+  text: string;
+  out: string;
+}): Promise<{ path: string } | { error: string }> {
+  const phone = findPhoneTtsLine(
+    opts.cacheDir,
+    opts.deviceId,
+    opts.lang,
+    opts.gender,
+    opts.text,
+  );
+  if (phone) return { path: phone };
+  const speakText = opts.text.startsWith("-") ? ` ${opts.text}` : opts.text;
+  const errors: string[] = [];
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (attempt > 0) await sleepMs(700 * attempt);
+    const err = await gttsLineOnce(speakText, opts.lang, opts.out);
+    if (!err) return { path: opts.out };
+    errors.push(err);
+  }
+  const primary = EDGE_VOICES[opts.lang][opts.gender];
+  const alternate =
+    EDGE_VOICES[opts.lang][opts.gender === "male" ? "female" : "male"];
+  for (const [attempt, voice] of [primary, alternate].entries()) {
+    if (attempt > 0) await sleepMs(700);
+    const err = await edgeLineOnce(
+      speakText,
+      opts.lang,
+      voice,
+      opts.speedPct,
+      opts.out,
+    );
+    if (!err) return { path: opts.out };
+    errors.push(`edge ${voice}: ${err}`);
+  }
+  return { error: errors.join(" | ").slice(0, 400) };
+}
+
 export const handlers = definePrivilegedHandlers(clipEngine, {
   async analyzeSource(args) {
     const empty = {
@@ -5103,14 +5311,6 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
         .slice(0, 40);
       if (lines.length === 0)
         return fail("No spoken lines were found in this clip, so no voice could be made.");
-      const voiceId =
-        args.lang === "hi"
-          ? args.gender === "female"
-            ? "avocado_v2:MAI_01_hi_in_1021f742"
-            : "avocado_v2:MAI_03_hi_in_c8f8aaaf"
-          : args.gender === "female"
-            ? "avocado_v2:MAI_01"
-            : "avocado_v2:MAI_03";
       const speedPct = Math.round(
         Math.min(1.2, Math.max(0.8, args.speed || 1)) * 100,
       );
@@ -5118,37 +5318,33 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
       const linePaths: (string | null)[] = lines.map(() => null);
       let firstError: string | null = null;
       // Speak lines in parallel (each line is a few seconds of TTS);
-      // 4 at a time keeps a 30s clip's voice inside one action step.
+      // 2 at a time keeps a 30s clip's voice inside one action step.
+      // Per line: phone-uploaded TTS first, then gTTS, then edge-tts
+      // primary/alternate Neural voices (see synthDubLine) — one
+      // provider dying (edge close 1006 on Render) no longer kills
+      // the clip.
       let next = 0;
       const worker = async () => {
         while (next < lines.length && !firstError) {
           const i = next++;
           const line = lines[i]!;
           const out = join(args.cacheDir, `dubline-${stamp}-${i}.mp3`);
-          const text = line.text.startsWith("-") ? ` ${line.text}` : line.text;
-          const res = await run(
-            // Hosted port: edge-tts wrapper (tts-wrapper.py), installed
-            // at /opt/hatch/bin/tts in Docker or via CLIPKARO_TTS_BIN.
-            process.env.CLIPKARO_TTS_BIN ?? "/opt/hatch/bin/tts",
-            [
-              "speak",
-              "--output", out,
-              "--voice", voiceId,
-              "--language", args.lang,
-              "--speed", String(speedPct),
-              "--timeout-secs", "25",
-              "--text", text,
-            ],
-            { timeoutMs: 40000 },
-          );
-          if (res.code !== 0 || !existsSync(out) || statSync(out).size < 512) {
+          const res = await synthDubLine({
+            cacheDir: args.cacheDir,
+            deviceId: args.deviceId,
+            lang: args.lang,
+            gender: args.gender,
+            speedPct,
+            text: line.text,
+            out,
+          });
+          if ("error" in res) {
             firstError =
               `The ${args.lang === "hi" ? "Hindi" : "English"} voice could not be generated for line ${i + 1}. ` +
-              (res.stderr.trim().split("\n").filter(Boolean).pop()?.slice(0, 160) ??
-                "Voice service error.");
+              res.error;
             return;
           }
-          linePaths[i] = out;
+          linePaths[i] = res.path;
         }
       };
       await Promise.all([worker(), worker()]);
