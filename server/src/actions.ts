@@ -2493,7 +2493,8 @@ async function clipStep(
     // Resilient retries: refresh stream URLs / live manifest and try the
     // same part again up to 3 times before showing a terminal error.
     // A clip must never die on the first 403, throttle or dropped segment.
-    if (job.platform !== "upload" && clip.attempts < 7) {
+    const blockedErr = /blocking|not arrived from your phone|bot/i.test(err);
+    if (job.platform !== "upload" && clip.attempts < (blockedErr ? 1 : 7)) {
       await db
         .update(schema.jobs)
         .set({ analyzed: false, updatedAt: new Date() })
@@ -2512,7 +2513,7 @@ async function clipStep(
       return step({ ok: true, done: false, note: `Retrying automatically. (${friendlyError(err)})` });
     }
     // Fast engine exhausted its retries: background render finishes it.
-    if (job.platform !== "upload") {
+    if (job.platform !== "upload" && !blockedErr) {
       const bg = await spawnAgentRenderInternal(ctx, clip.id);
       if (bg.ok)
         return step({
