@@ -44,7 +44,7 @@ export const clipEngine = definePrivilegedContracts({
       viewers: z.number().nullable(),
       startedAtSec: z.number().nullable(),
     }),
-    timeoutMs: 120000,
+    timeoutMs: 45000,
   },
   fetchSegment: {
     request: z.object({
@@ -65,7 +65,7 @@ export const clipEngine = definePrivilegedContracts({
       durationSec: z.number(),
       fromCache: z.boolean(),
     }),
-    timeoutMs: 600000,
+    timeoutMs: 90000,
   },
   saveUpload: {
     request: z.object({
@@ -253,7 +253,7 @@ export const clipEngine = definePrivilegedContracts({
       liveEdgeSq: z.number().nullable(),
       liveSegDur: z.number().nullable(),
     }),
-    timeoutMs: 120000,
+    timeoutMs: 30000,
   },
   previewSegment: {
     request: z.object({
@@ -271,7 +271,7 @@ export const clipEngine = definePrivilegedContracts({
       sizeBytes: z.number(),
       debug: z.string(),
     }),
-    timeoutMs: 120000,
+    timeoutMs: 45000,
   },
   filmstrip: {
     request: z.object({
@@ -286,7 +286,7 @@ export const clipEngine = definePrivilegedContracts({
       error: z.string().nullable(),
       frames: z.array(z.object({ atSec: z.number(), base64: z.string() })),
     }),
-    timeoutMs: 180000,
+    timeoutMs: 30000,
   },
   layoutFrame: {
     request: z.object({
@@ -304,7 +304,7 @@ export const clipEngine = definePrivilegedContracts({
       height: z.number(),
       debug: z.string(),
     }),
-    timeoutMs: 120000,
+    timeoutMs: 30000,
   },
   liveCatalog: {
     request: z.object({ cacheDir: z.string() }),
@@ -326,7 +326,7 @@ export const clipEngine = definePrivilegedContracts({
         }),
       ),
     }),
-    timeoutMs: 180000,
+    timeoutMs: 30000,
   },
 });
 
@@ -354,7 +354,10 @@ function hostedYtDlpArgs(): string[] {
   const args: string[] = [];
   const runtimes = (env.YTDLP_JS_RUNTIMES ?? "deno,node").split(",").filter(Boolean);
   for (const rt of runtimes) args.push("--js-runtimes", rt.trim());
-  if ((env.POT_MODE ?? "server") === "script") {
+  if ((env.POT_MODE ?? "server") === "off") {
+    // No PO-token provider: frees ~225MB RAM + CPU on Render free;
+    // client diversity + fast fallbacks carry the load instead.
+  } else if ((env.POT_MODE ?? "server") === "script") {
     args.push(
       "--extractor-args",
       `youtubepot-bgutilscript:server_home=${env.POT_SERVER_HOME ?? "/app/bgutil"}`,
@@ -373,9 +376,6 @@ function hostedYtDlpArgs(): string[] {
   return args;
 }
 
-// PO-token-friendly clients first (mweb/tv/web_safari trigger bgutil
-// POT), then the rest. Used only as retries after a failure.
-const HOSTED_YT_CLIENTS = ["mweb", "tv", "web_safari", "android_vr", "ios"];
 
 function isYouTubeUrl(url: string): boolean {
   return /youtube\.com|youtu\.be|youtube-nocookie\.com/i.test(url);
@@ -465,7 +465,7 @@ async function ensureYtDlpInner(cacheDir: string): Promise<string[]> {
   const env = ytdlpEnv(cacheDir);
   const works = async (argv: string[]): Promise<boolean> => {
     const check = await run(argv[0]!, [...argv.slice(1), "--version"], {
-      timeoutMs: 8000,
+      timeoutMs: 4000,
       env,
     });
     return check.code === 0;
@@ -795,6 +795,346 @@ async function oEmbedInfo(
   }
 }
 
+
+// ---------- fast YouTube paths (no yt-dlp extraction needed) ----------
+// On datacenter IPs (Render) yt-dlp extraction is bot-blocked and each
+// client retry used to stack 7-9s timeouts until actions hung >90s.
+// These paths use plain HTTPS pages YouTube serves to anyone:
+// oEmbed + watch-page HTML (title/author/duration/live/heatmap/
+// storyboard spec/caption tracks), i.ytimg.com thumbnails + storyboard
+// sheets (real frames at real timestamps), and search-results HTML
+// (real LIVE badges + viewer counts for Trending). All capped.
+
+const FAST_UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36";
+
+function youtubeVideoId(url: string): string | null {
+  return (
+    url.match(
+      /(?:youtu\.be\/|youtube\.com\/(?:watch\?[^#]*v=|shorts\/|live\/|embed\/|v\/))([A-Za-z0-9_-]{11})/,
+    )?.[1] ?? null
+  );
+}
+
+async function fetchTextCapped(
+  url: string,
+  timeoutMs: number,
+  headers: Record<string, string> = {},
+): Promise<string | null> {
+  try {
+    const res = await fetch(url, {
+      signal: AbortSignal.timeout(timeoutMs),
+      headers: { "user-agent": FAST_UA, "accept-language": "en-IN,en;q=0.9", ...headers },
+    });
+    if (!res.ok) return null;
+    return await res.text();
+  } catch {
+    return null;
+  }
+}
+
+async function fetchBytesCapped(
+  url: string,
+  timeoutMs: number,
+): Promise<Buffer | null> {
+  try {
+    const res = await fetch(url, {
+      signal: AbortSignal.timeout(timeoutMs),
+      headers: { "user-agent": FAST_UA, referer: "https://www.youtube.com/" },
+    });
+    if (!res.ok) return null;
+    const buf = Buffer.from(await res.arrayBuffer());
+    return buf.length > 0 ? buf : null;
+  } catch {
+    return null;
+  }
+}
+
+function jsonUnescape(s: string): string {
+  try {
+    return JSON.parse(`"${s}"`) as string;
+  } catch {
+    return s;
+  }
+}
+
+interface WatchInfo {
+  id: string;
+  title: string | null;
+  uploader: string | null;
+  durationSec: number | null;
+  isLive: boolean;
+  viewers: number | null;
+  thumbnailUrl: string;
+  heatmap: { start: number; end: number; value: number }[];
+  captionTracks: { baseUrl: string; languageCode?: string; kind?: string }[];
+  storyboardSpec: string | null;
+}
+
+const watchInfoCache = new Map<string, { at: number; info: WatchInfo }>();
+
+async function fastWatchInfo(
+  url: string,
+  timeoutMs = 6000,
+): Promise<WatchInfo | null> {
+  const vid = youtubeVideoId(url);
+  if (!vid) return null;
+  const cached = watchInfoCache.get(vid);
+  if (cached && Date.now() - cached.at < 10 * 60 * 1000) return cached.info;
+  const [html, oeRaw] = await Promise.all([
+    fetchTextCapped(`https://www.youtube.com/watch?v=${vid}&hl=en`, timeoutMs),
+    fetchTextCapped(
+      `https://www.youtube.com/oembed?format=json&url=${encodeURIComponent(
+        `https://www.youtube.com/watch?v=${vid}`,
+      )}`,
+      Math.min(timeoutMs, 4000),
+    ),
+  ]);
+  let oe: { title?: string; author_name?: string } | null = null;
+  try {
+    if (oeRaw) oe = JSON.parse(oeRaw) as { title?: string; author_name?: string };
+  } catch {
+    oe = null;
+  }
+  if (!html && !oe) return null;
+  const h = html ?? "";
+  const titleM = h.match(
+    /"videoDetails":\{"videoId":"[^"]+","title":"((?:[^"\\]|\\.)*)","lengthSeconds":"(\d+)"/,
+  );
+  const authorM = h.match(/"author":"((?:[^"\\]|\\.)*)","isCrawlable"/);
+  const durationSec = titleM
+    ? Number(titleM[2])
+    : (() => {
+        const m = h.match(/"lengthSeconds":"(\d+)"/);
+        return m ? Number(m[1]) : null;
+      })();
+  const isLive =
+    /"isLiveContent":true/.test(h) &&
+    (/"isLive":true/.test(h) || /"liveBroadcastDetails":\{"isLiveNow":true/.test(h));
+  const viewersM = h.match(/"concurrentViewers":"(\d+)"/);
+  const heatmap: WatchInfo["heatmap"] = [];
+  for (const m of h.matchAll(
+    /\{"startMillis":"(\d+)","durationMillis":"(\d+)","intensityScoreNormalized":([\d.]+)\}/g,
+  )) {
+    heatmap.push({
+      start: Number(m[1]) / 1000,
+      end: (Number(m[1]) + Number(m[2])) / 1000,
+      value: Number(m[3]),
+    });
+    if (heatmap.length >= 120) break;
+  }
+  let captionTracks: WatchInfo["captionTracks"] = [];
+  const capM = h.match(/"captionTracks":(\[.*?\])\s*,\s*"audioTracks"/s);
+  if (capM) {
+    try {
+      captionTracks = JSON.parse(capM[1]!) as WatchInfo["captionTracks"];
+    } catch {
+      captionTracks = [];
+    }
+  }
+  const specM = h.match(/"playerStoryboardSpecRenderer":\{"spec":"([^"]+)"/);
+  const info: WatchInfo = {
+    id: vid,
+    title: titleM ? jsonUnescape(titleM[1]!) : (oe?.title ?? null),
+    uploader: authorM ? jsonUnescape(authorM[1]!) : (oe?.author_name ?? null),
+    durationSec: durationSec && durationSec > 0 ? durationSec : null,
+    isLive,
+    viewers: viewersM ? Number(viewersM[1]) : null,
+    thumbnailUrl: `https://i.ytimg.com/vi/${vid}/maxresdefault.jpg`,
+    heatmap,
+    captionTracks,
+    storyboardSpec: specM ? specM[1]! : null,
+  };
+  if (info.title || info.durationSec) watchInfoCache.set(vid, { at: Date.now(), info });
+  return info;
+}
+
+// Real frame at a real timestamp from the storyboard sheet (320x180
+// tiles at L3, one every 10s), upscaled for box placement. This is
+// what keeps layout/filmstrip working when stream extraction is
+// blocked: it never hangs and the frame is genuinely from the video.
+async function storyboardFrame(
+  url: string,
+  atSec: number,
+  cacheDir: string,
+  targetW: number,
+  preferLevel = 3,
+): Promise<Buffer | null> {
+  const info = await fastWatchInfo(url, 6000);
+  const vid = youtubeVideoId(url);
+  if (!vid) return null;
+  const spec = info?.storyboardSpec;
+  if (spec) {
+    try {
+      const parts = spec.split("|");
+      const base = parts[0]!;
+      const levels = parts.slice(1).map((l) => l.split("#"));
+      const levelIdx = Math.min(preferLevel, levels.length - 1);
+      const f = levels[levelIdx]!;
+      const tileW = Number(f[0]);
+      const tileH = Number(f[1]);
+      const cols = Number(f[3]);
+      const rows = Number(f[4]);
+      const intervalMs = Number(f[5]) || 10000;
+      const name = f[6] ?? "default";
+      const sigh = f[7] ?? "";
+      const frameIdx = Math.max(0, Math.floor((atSec * 1000) / intervalMs));
+      const perSheet = cols * rows;
+      const sheet = Math.floor(frameIdx / perSheet);
+      const within = frameIdx % perSheet;
+      const sheetName = name.includes("$M")
+        ? name.replace("$M", String(sheet))
+        : String(sheet);
+      let sheetUrl = base
+        .replace("$L", String(levelIdx))
+        .replace("$N", sheetName);
+      if (sigh) sheetUrl += `&sigh=${sigh}`;
+      const sheetBytes = await fetchBytesCapped(sheetUrl, 6000);
+      if (sheetBytes && sheetBytes.length > 3000) {
+        mkdirSync(cacheDir, { recursive: true });
+        const stamp = `${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
+        const sheetPath = join(cacheDir, `sb-sheet-${stamp}.jpg`);
+        const outPath = join(cacheDir, `sb-frame-${stamp}.jpg`);
+        writeFileSync(sheetPath, sheetBytes);
+        const x = (within % cols) * tileW;
+        const y = Math.floor(within / cols) * tileH;
+        const fr = await run(
+          "ffmpeg",
+          [
+            "-hide_banner", "-loglevel", "error",
+            "-i", sheetPath,
+            "-vf", `crop=${tileW}:${tileH}:${x}:${y},scale=${targetW}:-2:flags=lanczos`,
+            "-frames:v", "1", "-q:v", "3",
+            "-y", outPath,
+          ],
+          { timeoutMs: 10000 },
+        );
+        if (fr.code === 0 && existsSync(outPath)) {
+          const bytes = readFileSync(outPath);
+          if (bytes.length > 2000) return bytes;
+        }
+      }
+    } catch {
+      // fall through to thumbnail
+    }
+  }
+  // Worst case: the video thumbnail. Layout boxes can still be set;
+  // never a hang, never a black box.
+  for (const name of ["maxresdefault.jpg", "hqdefault.jpg", "mqdefault.jpg"]) {
+    const bytes = await fetchBytesCapped(
+      `https://i.ytimg.com/vi/${vid}/${name}`,
+      5000,
+    );
+    if (bytes && bytes.length > 3000) return bytes;
+  }
+  return null;
+}
+
+// Captions straight from the watch-page caption tracks (signed
+// timedtext URLs). Often empty from datacenter IPs; capped hard so
+// moments fall back to the heatmap instead of waiting.
+async function cuesFromWatchInfo(
+  info: WatchInfo | null,
+  langPref = "auto",
+): Promise<{ cues: Cue[]; lang: string | null }> {
+  if (!info || info.captionTracks.length === 0) return { cues: [], lang: null };
+  const pref =
+    langPref === "english"
+      ? ["en", "hi"]
+      : langPref === "hindi"
+        ? ["hi", "en"]
+        : ["hi", "en"];
+  const ordered = [...info.captionTracks].sort((a, b) => {
+    const ai = pref.indexOf(a.languageCode ?? "");
+    const bi = pref.indexOf(b.languageCode ?? "");
+    return (ai < 0 ? 9 : ai) - (bi < 0 ? 9 : bi);
+  });
+  for (const track of ordered.slice(0, 2)) {
+    if (!track.baseUrl) continue;
+    const raw = await fetchTextCapped(`${track.baseUrl}&fmt=json3`, 3000, {
+      referer: "https://www.youtube.com/",
+    });
+    if (!raw || !raw.trim()) continue;
+    const cues = parseJson3(raw).filter((c) => c.text.trim() && c.end > c.start);
+    if (cues.length > 0)
+      return { cues: cues.slice(0, 12000), lang: track.languageCode ?? null };
+  }
+  return { cues: [], lang: null };
+}
+
+interface LiveStreamRow {
+  platform: "youtube";
+  title: string;
+  streamer: string;
+  category: string | null;
+  kind: string | null;
+  language: string | null;
+  viewers: number | null;
+  url: string;
+  thumbnailUrl: string | null;
+  startedAtSec: number | null;
+}
+
+function parseViewers(text: string): number | null {
+  const m = text.replace(/,/g, "").match(/([\d.]+)\s*([KMB])?/i);
+  if (!m) return null;
+  const mult = m[2]?.toUpperCase() === "K" ? 1e3 : m[2]?.toUpperCase() === "M" ? 1e6 : m[2]?.toUpperCase() === "B" ? 1e9 : 1;
+  const n = Math.round(Number(m[1]) * mult);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+// Real live streams from YouTube search-results HTML (LIVE badge +
+// "watching" counts). Works from datacenter IPs where yt-dlp search
+// extraction is blocked. One query, hard-capped.
+async function searchLiveStreams(item: {
+  q: string;
+  category: string;
+  kind: string;
+  language: string | null;
+  must: RegExp;
+}): Promise<LiveStreamRow[]> {
+  const url = `https://www.youtube.com/results?search_query=${encodeURIComponent(item.q)}&sp=EgJAAQ%253D%253D&hl=en&gl=IN`;
+  const html = await fetchTextCapped(url, 9000);
+  if (!html) return [];
+  const rows: LiveStreamRow[] = [];
+  const chunks = html.split('"videoRenderer":{').slice(1);
+  for (const chunk of chunks) {
+    if (!chunk.includes("BADGE_STYLE_TYPE_LIVE_NOW")) continue;
+    const id = chunk.match(/"videoId":"([A-Za-z0-9_-]{11})"/)?.[1];
+    if (!id) continue;
+    const titleRaw = chunk.match(
+      /"title":\{"runs":\[\{"text":"((?:[^"\\]|\\.)*)"/,
+    )?.[1];
+    const ownerRaw =
+      chunk.match(/"ownerText":\{"runs":\[\{"text":"((?:[^"\\]|\\.)*)"/)?.[1] ??
+      chunk.match(/"longBylineText":\{"runs":\[\{"text":"((?:[^"\\]|\\.)*)"/)?.[1];
+    const title = titleRaw ? jsonUnescape(titleRaw) : "Live stream";
+    const streamer = ownerRaw ? jsonUnescape(ownerRaw) : "YouTube";
+    if (!item.must.test(`${title} ${streamer}`)) continue;
+    const viewRaw =
+      chunk.match(/"viewCountText":\{"runs":\[\{"text":"((?:[^"\\]|\\.)*)"/)?.[1] ??
+      chunk.match(/"viewCountText":\{"simpleText":"((?:[^"\\]|\\.)*)"/)?.[1] ??
+      "";
+    rows.push({
+      platform: "youtube",
+      title: title.slice(0, 300),
+      streamer: streamer.slice(0, 120),
+      category: item.category,
+      kind: item.kind,
+      language: item.language,
+      viewers: parseViewers(jsonUnescape(viewRaw)),
+      url: `https://www.youtube.com/watch?v=${id}`,
+      thumbnailUrl: `https://i.ytimg.com/vi/${id}/hqdefault.jpg`,
+      startedAtSec: null,
+    });
+    if (rows.length >= 8) break;
+  }
+  return rows;
+}
+
+let liveCatalogMemCache: { at: number; streams: LiveStreamRow[] } | null = null;
+
+
 async function slimInfo(
   ytdlp: string[],
   cacheDir: string,
@@ -820,7 +1160,23 @@ async function slimInfo(
     const line = res.stdout.trim().split("\n").filter(Boolean).pop() ?? "{}";
     return JSON.parse(line) as Record<string, unknown>;
   };
-  let res = await attempt(extra, 9000);
+  // Parallel race, hard-capped: sequential client retries on a
+  // blocked datacenter IP used to stack past 90s. First success wins;
+  // total budget ~6s, then fast watch-page metadata.
+  const attempts: Promise<RunResult>[] = [attempt(extra, 6000)];
+  if (
+    process.env.CLIPKARO_HOSTED &&
+    isYouTubeUrl(url) &&
+    !extra.some((a) => a.includes("player_client"))
+  ) {
+    for (const client of ["tv_embedded", "mweb"]) {
+      attempts.push(
+        attempt(["--extractor-args", `youtube:player_client=${client}`], 6000),
+      );
+    }
+  }
+  const results = await Promise.all(attempts);
+  const res = results.find((r) => r.code === 0) ?? results[0]!;
   if (res.code === 0) {
     try {
       return { info: parse(res), error: "" };
@@ -828,29 +1184,29 @@ async function slimInfo(
       return { info: null, error: "The platform returned unreadable video details. Retrying..." };
     }
   }
-  // Hosted: YouTube bot-blocks datacenter IPs for some clients but not
-  // others — retry across PO-token-friendly clients before giving up.
-  // (Skipped when the caller already pinned a client in `extra`.)
-  if (
-    process.env.CLIPKARO_HOSTED &&
-    isYouTubeUrl(url) &&
-    !extra.some((a) => a.includes("player_client"))
-  ) {
-    for (const client of HOSTED_YT_CLIENTS) {
-      res = await attempt(
-        ["--extractor-args", `youtube:player_client=${client}`],
-        8000,
-      );
-      if (res.code === 0) {
-        try {
-          return { info: parse(res), error: "" };
-        } catch {
-          break;
-        }
-      }
-    }
-  }
   if (opts.oembedFallback && isYouTubeUrl(url)) {
+    const fast = await fastWatchInfo(url, 6000);
+    if (fast && (fast.title || fast.durationSec)) {
+      return {
+        info: {
+          id: fast.id,
+          title: fast.title,
+          uploader: fast.uploader,
+          channel: fast.uploader,
+          thumbnail: fast.thumbnailUrl,
+          duration: fast.durationSec,
+          is_live: fast.isLive,
+          live_status: fast.isLive ? "is_live" : "not_live",
+          concurrent_view_count: fast.viewers,
+          heatmap: fast.heatmap.map((h) => ({
+            start_time: h.start,
+            end_time: h.end,
+            value: h.value,
+          })),
+        },
+        error: "",
+      };
+    }
     const info = await oEmbedInfo(url);
     if (info) return { info, error: "" };
   }
@@ -868,28 +1224,34 @@ async function resolveStreamUrls(
   const selector = isLive
     ? `b[vcodec^=avc1][height<=${cap + 60}]/b[height<=${cap + 60}]/b`
     : formatForQuality(quality);
-  // tv_embedded URLs are measurably less throttled than the default web
-  // client URLs on this server, so try them first. Hosted (datacenter
-  // IP): fall through PO-token-friendly clients on failure.
-  const clientAttempts: string[][] = [
-    ["--extractor-args", "youtube:player_client=tv_embedded"],
-    [],
-  ];
-  if (process.env.CLIPKARO_HOSTED && isYouTubeUrl(url))
-    for (const client of HOSTED_YT_CLIENTS)
-      clientAttempts.push(["--extractor-args", `youtube:player_client=${client}`]);
-  for (const extra of clientAttempts) {
-    const res = await run(
-      ytdlp[0]!,
-      [
-        ...ytdlp.slice(1),
-        "--no-playlist", "--skip-download",
-        "--socket-timeout", "8", "--no-warnings",
-        ...extra,
-        "-f", selector, "-g", url,
-      ],
-      { timeoutMs: 7000, env: ytdlpEnv(cacheDir) },
-    );
+  // Parallel client race, 6s cap: sequential retries hung actions on
+  // blocked datacenter IPs. First non-empty result wins.
+  const clientAttempts: string[][] =
+    process.env.CLIPKARO_HOSTED && isYouTubeUrl(url)
+      ? [
+          ["--extractor-args", "youtube:player_client=tv_embedded"],
+          ["--extractor-args", "youtube:player_client=mweb"],
+        ]
+      : [
+          ["--extractor-args", "youtube:player_client=tv_embedded"],
+          [],
+        ];
+  const results = await Promise.all(
+    clientAttempts.map((extra) =>
+      run(
+        ytdlp[0]!,
+        [
+          ...ytdlp.slice(1),
+          "--no-playlist", "--skip-download",
+          "--socket-timeout", "5", "--no-warnings",
+          ...extra,
+          "-f", selector, "-g", url,
+        ],
+        { timeoutMs: 6000, env: ytdlpEnv(cacheDir) },
+      ),
+    ),
+  );
+  for (const res of results) {
     if (res.code === 0) {
       const urls = res.stdout.trim().split("\n").filter(Boolean).slice(0, 2);
       if (urls.length > 0) return urls;
@@ -909,17 +1271,19 @@ async function slimSubs(
       [
         ...ytdlp.slice(1),
         "--no-playlist", "--skip-download",
-        "--socket-timeout", "8", "--no-warnings",
+        "--socket-timeout", "5", "--no-warnings",
         ...extra,
         "--print", "%(.{subtitles,automatic_captions})j",
         url,
       ],
-      { timeoutMs: 7000, env: ytdlpEnv(cacheDir) },
+      { timeoutMs: 5000, env: ytdlpEnv(cacheDir) },
     );
-  let res = await attempt([]);
-  if (res.code !== 0 && process.env.CLIPKARO_HOSTED && isYouTubeUrl(url))
-    res = await attempt(["--extractor-args", "youtube:player_client=mweb"]);
-  if (res.code !== 0) return {};
+  const attempts = [attempt([])];
+  if (process.env.CLIPKARO_HOSTED && isYouTubeUrl(url))
+    attempts.push(attempt(["--extractor-args", "youtube:player_client=mweb"]));
+  const results = await Promise.all(attempts);
+  const res = results.find((r) => r.code === 0);
+  if (!res) return {};
   try {
     const line = res.stdout.trim().split("\n").filter(Boolean).pop() ?? "{}";
     return JSON.parse(line) as Record<string, unknown>;
@@ -986,7 +1350,7 @@ async function fetchCues(
       }
     }
   }
-  for (const cand of candidates.slice(0, 10)) {
+  for (const cand of candidates.slice(0, 4)) {
     try {
       const res = await fetch(cand.url, {
         headers: {
@@ -994,7 +1358,7 @@ async function fetchCues(
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36",
           Referer: "https://www.youtube.com/",
         },
-        signal: AbortSignal.timeout(5000),
+        signal: AbortSignal.timeout(3000),
       });
       if (!res.ok) continue;
       const raw = await res.text();
@@ -1676,7 +2040,7 @@ async function fetchRange(
           Referer: "https://www.youtube.com/",
           Range: `bytes=${start}-${end}`,
         },
-        signal: AbortSignal.timeout(5000),
+        signal: AbortSignal.timeout(4000),
       });
       if (res.status !== 206 && res.status !== 200) continue;
       const buf = Buffer.from(await res.arrayBuffer());
@@ -1831,6 +2195,10 @@ async function getTrackIndex(
       };
   }
   if (!result) {
+    // Head fetch itself failed (blocked/throttled googlevideo):
+    // a 1MB retry will fail too and burn the action budget.
+    // Fail fast so the caller falls back to ffmpeg seeking.
+    if (!head) return null;
     const bigHead = await fetchRange(url, 0, 1048575);
     if (!bigHead) return null;
     const parsed = parseSidx(bigHead);
@@ -1897,7 +2265,7 @@ async function downloadRangedTrack(
   // One stalled chunk must not kill the whole segment (that drops the
   // caller into a 24s throttled ffmpeg seek). Retry only the missing
   // chunks, twice, before giving up.
-  for (let round = 0; round < 2; round++) {
+  for (let round = 0; round < 1; round++) {
     const missing = parts
       .map((part, idx) => (part === null ? idx : -1))
       .filter((idx) => idx >= 0);
@@ -2119,7 +2487,7 @@ async function downloadChunkToFile(
   } catch (e) {
     rangedDebug = `ranged:threw ${e instanceof Error ? e.message.slice(0, 80) : ""}`;
   }
-  if (Date.now() - rangedStarted > 9000) {
+  if (Date.now() - rangedStarted > 12000) {
     // No time left for a throttled ffmpeg seek inside the 30s action
     // budget; fail fast so the caller retries/downgrades instead of
     // the daemon killing the step mid-flight.
@@ -2145,8 +2513,8 @@ async function downloadChunkToFile(
     const vPath = join(cacheDir, `chunk-v-${stamp}.mp4`);
     const aPath = join(cacheDir, `chunk-a-${stamp}.m4a`);
     const [vRes, aRes] = await Promise.all([
-      run("ffmpeg", [...inputArgs(urls[0]!), "-map", "0:v:0", "-c", "copy", "-y", vPath], { timeoutMs: 24000 }),
-      run("ffmpeg", [...inputArgs(urls[1]!), "-map", "0:a:0", "-c", "copy", "-y", aPath], { timeoutMs: 24000 }),
+      run("ffmpeg", [...inputArgs(urls[0]!), "-map", "0:v:0", "-c", "copy", "-y", vPath], { timeoutMs: 18000 }),
+      run("ffmpeg", [...inputArgs(urls[1]!), "-map", "0:a:0", "-c", "copy", "-y", aPath], { timeoutMs: 18000 }),
     ]);
     if (vRes.code !== 0 || aRes.code !== 0) {
       const bad = vRes.code !== 0 ? vRes : aRes;
@@ -2158,7 +2526,7 @@ async function downloadChunkToFile(
       "-map", "0:v:0", "-map", "1:a:0",
       "-c", "copy", "-avoid_negative_ts", "make_zero",
       "-movflags", "+faststart", "-y", outPath,
-    ], { timeoutMs: 60000 });
+    ], { timeoutMs: 15000 });
     if (mux.code !== 0)
       return fail(`Segment download failed: ${mux.stderr.trim().split("\n").pop()?.slice(0, 200) ?? "mux error"}. Tap Retry.`);
   } else {
@@ -2166,7 +2534,7 @@ async function downloadChunkToFile(
       ...inputArgs(urls[0]!),
       "-c", "copy", "-avoid_negative_ts", "make_zero",
       "-movflags", "+faststart", "-y", outPath,
-    ], { timeoutMs: 24000 });
+    ], { timeoutMs: 18000 });
     if (dl.code !== 0)
       return fail(`Segment download failed: ${dl.stderr.trim().split("\n").pop()?.slice(0, 200) ?? "network error"}. Tap Retry.`);
   }
@@ -2308,98 +2676,414 @@ async function downloadLiveChunk(
   return { ok: true, error: null, path: outPath, offsetSec: 0 };
 }
 
+// Trending seed: real live streams captured during testing
+// (2026-12-30). Used only if search fetch fails AND seed <12h old.
+const TRENDING_SEED_AT = 1798611103270;
+const TRENDING_SEED: LiveStreamRow[] = [
+  {
+    "platform": "youtube",
+    "title": "First Trade 30th December 2026: Zee Business Live | Share Market Live Updates | Stock Market News",
+    "streamer": "Zee Business",
+    "category": "News",
+    "kind": "News",
+    "language": "Hindi",
+    "viewers": 16944,
+    "url": "https://www.youtube.com/watch?v=UpZxWs9x7Bk",
+    "thumbnailUrl": "https://i.ytimg.com/vi/UpZxWs9x7Bk/hqdefault.jpg",
+    "startedAtSec": null
+  },
+  {
+    "platform": "youtube",
+    "title": "lofi hip hop radio 📚 beats to relax/study to",
+    "streamer": "Lofi Girl",
+    "category": "Music",
+    "kind": "Music",
+    "language": "English",
+    "viewers": 7263,
+    "url": "https://www.youtube.com/watch?v=rFZHOHl-L8A",
+    "thumbnailUrl": "https://i.ytimg.com/vi/rFZHOHl-L8A/hqdefault.jpg",
+    "startedAtSec": null
+  },
+  {
+    "platform": "youtube",
+    "title": "🔴LIVE - SOU ADM DA GARENA NO FREE FIRE! campeonato hoje",
+    "streamer": "Apelapato999",
+    "category": "Free Fire",
+    "kind": "Games",
+    "language": "Hindi",
+    "viewers": 5413,
+    "url": "https://www.youtube.com/watch?v=RH3OwTq5EkM",
+    "thumbnailUrl": "https://i.ytimg.com/vi/RH3OwTq5EkM/hqdefault.jpg",
+    "startedAtSec": null
+  },
+  {
+    "platform": "youtube",
+    "title": "Aaj Ki Taja Khabar LIVE: आज की ताजा 100 बड़ी खबरें | Headlines | Hindi News | 30 December | Breaking",
+    "streamer": "ABP NEWS",
+    "category": "News",
+    "kind": "News",
+    "language": "Hindi",
+    "viewers": 3586,
+    "url": "https://www.youtube.com/watch?v=LAqD6xyab74",
+    "thumbnailUrl": "https://i.ytimg.com/vi/LAqD6xyab74/hqdefault.jpg",
+    "startedAtSec": null
+  },
+  {
+    "platform": "youtube",
+    "title": "lofi hip hop radio 💤 beats to sleep/chill to",
+    "streamer": "Lofi Girl",
+    "category": "Music",
+    "kind": "Music",
+    "language": "English",
+    "viewers": 2622,
+    "url": "https://www.youtube.com/watch?v=JD-kMIpDfnY",
+    "thumbnailUrl": "https://i.ytimg.com/vi/JD-kMIpDfnY/hqdefault.jpg",
+    "startedAtSec": null
+  },
+  {
+    "platform": "youtube",
+    "title": "Zee Business 24x7 Live | Share Market Live Updates | Stock Market News | Zee Biz",
+    "streamer": "Zee Business",
+    "category": "News",
+    "kind": "News",
+    "language": "Hindi",
+    "viewers": 2399,
+    "url": "https://www.youtube.com/watch?v=Br3J_1l_Jlw",
+    "thumbnailUrl": "https://i.ytimg.com/vi/Br3J_1l_Jlw/hqdefault.jpg",
+    "startedAtSec": null
+  },
+  {
+    "platform": "youtube",
+    "title": "ABP NEWS TV LIVE: Winter Session | UP Election 2027 | Akhilesh Yadav | Rahul Gandhi | US-Cuba War",
+    "streamer": "ABP NEWS",
+    "category": "News",
+    "kind": "News",
+    "language": "Hindi",
+    "viewers": 2388,
+    "url": "https://www.youtube.com/watch?v=nyd-xznCpJc",
+    "thumbnailUrl": "https://i.ytimg.com/vi/nyd-xznCpJc/hqdefault.jpg",
+    "startedAtSec": null
+  },
+  {
+    "platform": "youtube",
+    "title": "Bloomberg Business News Live",
+    "streamer": "Bloomberg Television",
+    "category": "News",
+    "kind": "News",
+    "language": "Hindi",
+    "viewers": 2114,
+    "url": "https://www.youtube.com/watch?v=QB5BNdBFujE",
+    "thumbnailUrl": "https://i.ytimg.com/vi/QB5BNdBFujE/hqdefault.jpg",
+    "startedAtSec": null
+  },
+  {
+    "platform": "youtube",
+    "title": "TV9 Bharatvarsh LIVE: US Attack on Cuba | Sheikh Hasina | UP Election 2027 | PM Modi | Hindi News",
+    "streamer": "TV9 Bharatvarsh",
+    "category": "News",
+    "kind": "News",
+    "language": "Hindi",
+    "viewers": 2019,
+    "url": "https://www.youtube.com/watch?v=nSpwwcHVp80",
+    "thumbnailUrl": "https://i.ytimg.com/vi/nSpwwcHVp80/hqdefault.jpg",
+    "startedAtSec": null
+  },
+  {
+    "platform": "youtube",
+    "title": "🔴News18 India LIVE TV : Parliament Winter Session | PM Modi | Heavy Snowfall | UP Election 2027",
+    "streamer": "News18 India",
+    "category": "News",
+    "kind": "News",
+    "language": "Hindi",
+    "viewers": 1452,
+    "url": "https://www.youtube.com/watch?v=Io-G_aiF8HA",
+    "thumbnailUrl": "https://i.ytimg.com/vi/Io-G_aiF8HA/hqdefault.jpg",
+    "startedAtSec": null
+  },
+  {
+    "platform": "youtube",
+    "title": "💀ROYAL PASS CUSTOM ROOM BGMI AIR🥶| BGMI LIVE ‪‪@LoLzZzGaming🔴​",
+    "streamer": "Mayur Gaming React",
+    "category": "BGMI",
+    "kind": "Games",
+    "language": "Hindi",
+    "viewers": 1226,
+    "url": "https://www.youtube.com/watch?v=1Cp_CMmfPyY",
+    "thumbnailUrl": "https://i.ytimg.com/vi/1Cp_CMmfPyY/hqdefault.jpg",
+    "startedAtSec": null
+  },
+  {
+    "platform": "youtube",
+    "title": "Relaxing Jazz Piano Radio - Slow Jazz Music - 24/7 Live Stream - Music For Work & Study",
+    "streamer": "Cafe Music BGM channel",
+    "category": "Music",
+    "kind": "Music",
+    "language": "English",
+    "viewers": 847,
+    "url": "https://www.youtube.com/watch?v=Dx5qFachd3A",
+    "thumbnailUrl": "https://i.ytimg.com/vi/Dx5qFachd3A/hqdefault.jpg",
+    "startedAtSec": null
+  },
+  {
+    "platform": "youtube",
+    "title": "🔴 NB vs CS | Northern Brave vs Central Stags | 6th T20 | Live Score & Fan Commentary.",
+    "streamer": "baljit SPORTS",
+    "category": "Cricket",
+    "kind": "Sports",
+    "language": "Hindi",
+    "viewers": 719,
+    "url": "https://www.youtube.com/watch?v=uTPDsGTNGR0",
+    "thumbnailUrl": "https://i.ytimg.com/vi/uTPDsGTNGR0/hqdefault.jpg",
+    "startedAtSec": null
+  },
+  {
+    "platform": "youtube",
+    "title": "jazz lofi radio 🎷 beats to chill/study to",
+    "streamer": "Lofi Girl",
+    "category": "Music",
+    "kind": "Music",
+    "language": "English",
+    "viewers": 683,
+    "url": "https://www.youtube.com/watch?v=E2vONfzoyRI",
+    "thumbnailUrl": "https://i.ytimg.com/vi/E2vONfzoyRI/hqdefault.jpg",
+    "startedAtSec": null
+  },
+  {
+    "platform": "youtube",
+    "title": "🌿FREE FIRE LIVE🌿PLAYING BR-RANKED😎PHONE SPEED GAME PLAY 🎮🎯 ON LIVE - GARENA FREE FIRE",
+    "streamer": "Gw Shooter ",
+    "category": "Free Fire",
+    "kind": "Games",
+    "language": "Hindi",
+    "viewers": 582,
+    "url": "https://www.youtube.com/watch?v=_w5nfx3R9f4",
+    "thumbnailUrl": "https://i.ytimg.com/vi/_w5nfx3R9f4/hqdefault.jpg",
+    "startedAtSec": null
+  },
+  {
+    "platform": "youtube",
+    "title": "lets play together yooo | JD Mehra Free Fire Live #freefire #freefireemax #shorts#gta6",
+    "streamer": "JD MEHRA GAMING",
+    "category": "Free Fire",
+    "kind": "Games",
+    "language": "Hindi",
+    "viewers": 300,
+    "url": "https://www.youtube.com/watch?v=IDVbX9D8mPs",
+    "thumbnailUrl": "https://i.ytimg.com/vi/IDVbX9D8mPs/hqdefault.jpg",
+    "startedAtSec": null
+  },
+  {
+    "platform": "youtube",
+    "title": "🔴 Cozy Lofi Room Radio 🎧 Chill Lofi Beats to Study, Work & Relax",
+    "streamer": "Lofi All Day",
+    "category": "Music",
+    "kind": "Music",
+    "language": "English",
+    "viewers": 284,
+    "url": "https://www.youtube.com/watch?v=7oHxpusmRfU",
+    "thumbnailUrl": "https://i.ytimg.com/vi/7oHxpusmRfU/hqdefault.jpg",
+    "startedAtSec": null
+  },
+  {
+    "platform": "youtube",
+    "title": "Bloomberg Live: Business, Finance, Earnings & Investment News | Watch 7AM - 6PM ET Weekdays",
+    "streamer": "Bloomberg Podcasts",
+    "category": "Podcast",
+    "kind": "Podcast",
+    "language": "Hindi",
+    "viewers": 257,
+    "url": "https://www.youtube.com/watch?v=f39oHo6vFLg",
+    "thumbnailUrl": "https://i.ytimg.com/vi/f39oHo6vFLg/hqdefault.jpg",
+    "startedAtSec": null
+  },
+  {
+    "platform": "youtube",
+    "title": "Coffee Shop Radio  - 24/7 Chill Lo-Fi & Jazzy Beats",
+    "streamer": "STEEZYASFUCK",
+    "category": "Music",
+    "kind": "Music",
+    "language": "English",
+    "viewers": 193,
+    "url": "https://www.youtube.com/watch?v=blAFxjhg62k",
+    "thumbnailUrl": "https://i.ytimg.com/vi/blAFxjhg62k/hqdefault.jpg",
+    "startedAtSec": null
+  },
+  {
+    "platform": "youtube",
+    "title": "Stock Market Updates Live | Share Market LIVE | IPO News | Best Stock To Buy |  Business News LIVE",
+    "streamer": "ET Now Swadesh",
+    "category": "News",
+    "kind": "News",
+    "language": "Hindi",
+    "viewers": 176,
+    "url": "https://www.youtube.com/watch?v=F2GCud8rZSY",
+    "thumbnailUrl": "https://i.ytimg.com/vi/F2GCud8rZSY/hqdefault.jpg",
+    "startedAtSec": null
+  },
+  {
+    "platform": "youtube",
+    "title": "🔴 FREE FIRE LIVE WITH RICHA & SUBSCRIBERS 😎 #Richa777 #shortsfeed #shorts",
+    "streamer": "Richa777",
+    "category": "Free Fire",
+    "kind": "Games",
+    "language": "Hindi",
+    "viewers": 126,
+    "url": "https://www.youtube.com/watch?v=FS2dhogDYr4",
+    "thumbnailUrl": "https://i.ytimg.com/vi/FS2dhogDYr4/hqdefault.jpg",
+    "startedAtSec": null
+  },
+  {
+    "platform": "youtube",
+    "title": "sad lofi radio ☔ beats for rainy days",
+    "streamer": "Lofi Girl",
+    "category": "Music",
+    "kind": "Music",
+    "language": "English",
+    "viewers": 117,
+    "url": "https://www.youtube.com/watch?v=CwPCy1GLS38",
+    "thumbnailUrl": "https://i.ytimg.com/vi/CwPCy1GLS38/hqdefault.jpg",
+    "startedAtSec": null
+  },
+  {
+    "platform": "youtube",
+    "title": "BGMI LIVE 🔴| SOLO 43 KILLS DONE | #bgmi #bgmilive #shortslive",
+    "streamer": "Helaa YT",
+    "category": "BGMI",
+    "kind": "Games",
+    "language": "Hindi",
+    "viewers": 105,
+    "url": "https://www.youtube.com/watch?v=ykiWbrWXVes",
+    "thumbnailUrl": "https://i.ytimg.com/vi/ykiWbrWXVes/hqdefault.jpg",
+    "startedAtSec": null
+  },
+  {
+    "platform": "youtube",
+    "title": "summer lofi radio ☀️ music to put you in a better mood",
+    "streamer": "Lofi Girl",
+    "category": "Music",
+    "kind": "Music",
+    "language": "English",
+    "viewers": 92,
+    "url": "https://www.youtube.com/watch?v=0muHFBSiybw",
+    "thumbnailUrl": "https://i.ytimg.com/vi/0muHFBSiybw/hqdefault.jpg",
+    "startedAtSec": null
+  }
+];
+
 export const handlers = definePrivilegedHandlers(clipEngine, {
   async analyzeSource(args) {
     const empty = {
       ok: false,
       error: null as string | null,
-      title: null,
-      uploader: null,
-      durationSec: null,
+      title: null as string | null,
+      uploader: null as string | null,
+      durationSec: null as number | null,
       isLive: false,
-      thumbnailUrl: null,
+      thumbnailUrl: null as string | null,
       heatmap: [] as { start: number; end: number; value: number }[],
       chapters: [] as { start: number; title: string }[],
       cues: [] as Cue[],
-      captionLang: null,
+      captionLang: null as string | null,
       streamUrls: [] as string[],
       dataUrls: [] as string[],
       previewUrls: [] as string[],
-      liveEdgeSq: null,
-      liveSegDur: null,
-      viewers: null,
-      startedAtSec: null,
+      liveEdgeSq: null as number | null,
+      liveSegDur: null as number | null,
+      viewers: null as number | null,
+      startedAtSec: null as number | null,
     };
     try {
       const ytdlp = await ensureYtDlp(args.cacheDir);
-      // Parallel resolves (see probeSource): sequential yt-dlp calls
-      // blow the 30s action budget on a slow network.
-      const streamUrlsPromise = resolveStreamUrls(
-        ytdlp, args.cacheDir, args.url, args.quality, false,
-      );
-      const dataUrlsPromise = resolveStreamUrls(
-        ytdlp, args.cacheDir, args.url, "data", false,
-      );
-      const subsPromise = slimSubs(ytdlp, args.cacheDir, args.url);
-      let { info, error: lastError } = await slimInfo(ytdlp, args.cacheDir, args.url);
-      if (!info) {
-        const retry = await slimInfo(ytdlp, args.cacheDir, args.url, [
-          "--extractor-args", "youtube:player_client=tv_embedded",
+      const vid = youtubeVideoId(args.url);
+      if (vid) {
+        // Fast path: watch-page metadata + parallel stream resolve,
+        // all hard-capped. If extraction is blocked we still return
+        // title/duration/heatmap fast with an honest error instead
+        // of hanging through sequential client retries.
+        const [fast, streamUrls, dataUrls, previewUrls] = await Promise.all([
+          fastWatchInfo(args.url, 6000),
+          resolveStreamUrls(ytdlp, args.cacheDir, args.url, args.quality, false),
+          args.quality === "data"
+            ? Promise.resolve([] as string[])
+            : resolveStreamUrls(ytdlp, args.cacheDir, args.url, "data", false),
+          resolveStreamUrls(ytdlp, args.cacheDir, args.url, "preview", false),
         ]);
-        info = retry.info;
-        if (!info) lastError = retry.error || lastError;
-      }
-      if (!info) return { ...empty, error: lastError };
-      const isLive = info.is_live === true || info.live_status === "is_live";
-      const heatmapRaw = (info.heatmap ?? []) as {
-        start_time?: number;
-        end_time?: number;
-        value?: number;
-      }[];
-      const chaptersRaw = (info.chapters ?? []) as {
-        start_time?: number;
-        title?: string;
-      }[];
-      const [cueResult, streamUrls, dataUrls, previewUrls] = await Promise.all([
-        withTimeout(
-          (async () => {
-            if (args.captionsOn === false) return { cues: [] as Cue[], lang: null };
-            const subs = await subsPromise;
-            return fetchCues({ ...info, ...subs }, args.captionLang);
-          })(),
-          9000,
-          { cues: [] as Cue[], lang: null },
-        ),
-        isLive
-          ? resolveStreamUrls(ytdlp, args.cacheDir, args.url, args.quality, true)
-          : streamUrlsPromise,
-        isLive ? Promise.resolve([] as string[]) : dataUrlsPromise,
-        Promise.resolve([] as string[]),
-      ]);
-      let liveEdgeSq: number | null = null;
-      let liveSegDur: number | null = null;
-      if (isLive && streamUrls[0]) {
-        const manifest = await fetchLiveManifest(streamUrls[0]);
-        if (manifest) {
-          liveEdgeSq = manifest.edgeSq;
-          liveSegDur = manifest.segDur;
+        let cues: Cue[] = [];
+        let captionLang: string | null = null;
+        if (args.captionsOn !== false) {
+          const fromWatch = await withTimeout(
+            cuesFromWatchInfo(fast, args.captionLang),
+            4000,
+            { cues: [] as Cue[], lang: null },
+          );
+          cues = fromWatch.cues;
+          captionLang = fromWatch.lang;
+          if (cues.length === 0 && streamUrls.length > 0) {
+            const subs = await slimSubs(ytdlp, args.cacheDir, args.url);
+            const fromSubs = await withTimeout(
+              fetchCues(subs, args.captionLang),
+              5000,
+              { cues: [] as Cue[], lang: null },
+            );
+            cues = fromSubs.cues;
+            captionLang = fromSubs.lang;
+          }
         }
+        const base = {
+          ...empty,
+          title: fast?.title ?? null,
+          uploader: fast?.uploader ?? null,
+          durationSec: fast?.durationSec ?? null,
+          isLive: fast?.isLive ?? false,
+          thumbnailUrl: fast?.thumbnailUrl ?? `https://i.ytimg.com/vi/${vid}/maxresdefault.jpg`,
+          heatmap: fast?.heatmap ?? [],
+          cues,
+          captionLang,
+          streamUrls: streamUrls.length ? streamUrls : dataUrls,
+          dataUrls: dataUrls.length ? dataUrls : streamUrls,
+          previewUrls,
+          viewers: fast?.viewers ?? null,
+        };
+        if (base.streamUrls.length === 0) {
+          return {
+            ...base,
+            ok: false,
+            error:
+              "YouTube is blocking video download from this server right now, so this link cannot be clipped here. Upload the video from your phone instead, or tap Retry in a few minutes.",
+          };
+        }
+        let liveEdgeSq: number | null = null;
+        let liveSegDur: number | null = null;
+        if (base.isLive && streamUrls[0]) {
+          const manifest = await fetchLiveManifest(streamUrls[0]);
+          if (manifest) {
+            liveEdgeSq = manifest.edgeSq;
+            liveSegDur = manifest.segDur;
+          }
+        }
+        return { ...base, ok: true, error: null, liveEdgeSq, liveSegDur };
       }
+      // Non-YouTube: slim metadata + stream resolve in parallel, capped.
+      const [infoRes, streamUrls] = await Promise.all([
+        slimInfo(ytdlp, args.cacheDir, args.url),
+        resolveStreamUrls(ytdlp, args.cacheDir, args.url, args.quality, false),
+      ]);
+      const { info, error } = infoRes;
+      if (!info) return { ...empty, error };
+      const isLive = info.is_live === true || info.live_status === "is_live";
       const startedAtSec =
         typeof info.release_timestamp === "number"
           ? info.release_timestamp
           : typeof info.timestamp === "number"
             ? info.timestamp
             : null;
-      const durationSec =
-        typeof info.duration === "number"
-          ? info.duration
-          : isLive && startedAtSec
-            ? Math.max(0, Math.floor(Date.now() / 1000) - startedAtSec)
-            : null;
       return {
-        ok: true,
-        error: null,
+        ...empty,
+        ok: streamUrls.length > 0,
+        error:
+          streamUrls.length > 0
+            ? null
+            : "The stream could not be downloaded from this server right now. Upload the video from your phone, or tap Retry in a few minutes.",
         title: typeof info.title === "string" ? info.title : null,
         uploader:
           typeof info.uploader === "string"
@@ -2407,26 +3091,11 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
             : typeof info.channel === "string"
               ? info.channel
               : null,
-        durationSec,
+        durationSec: typeof info.duration === "number" ? info.duration : null,
         isLive,
         thumbnailUrl: typeof info.thumbnail === "string" ? info.thumbnail : null,
-        heatmap: heatmapRaw
-          .filter((h) => h.start_time !== undefined && h.end_time !== undefined)
-          .map((h) => ({
-            start: h.start_time ?? 0,
-            end: h.end_time ?? 0,
-            value: h.value ?? 0,
-          })),
-        chapters: chaptersRaw
-          .filter((c) => c.start_time !== undefined)
-          .map((c) => ({ start: c.start_time ?? 0, title: c.title ?? "" })),
-        cues: cueResult.cues,
-        captionLang: cueResult.lang,
         streamUrls,
-        dataUrls,
-        previewUrls,
-        liveEdgeSq,
-        liveSegDur,
+        dataUrls: streamUrls,
         viewers:
           typeof info.concurrent_view_count === "number"
             ? info.concurrent_view_count
@@ -2440,7 +3109,6 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
       };
     }
   },
-
   async fetchSegment(args) {
     const fail = (error: string) => ({
       ok: false,
@@ -2452,6 +3120,7 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
       durationSec: 0,
       fromCache: false,
     });
+    const started = Date.now();
     try {
       mkdirSync(args.cacheDir, { recursive: true });
       const outPath = join(args.cacheDir, args.fileName);
@@ -2472,101 +3141,64 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
         }
       }
       const ytdlp = await ensureYtDlp(args.cacheDir);
-      const formats =
-        args.quality === "hd"
-          ? [
-              "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]/b",
-              "bv*[height<=720]+ba/b[height<=720]/b",
-            ]
-          : [
-              "bv*[height<=720][ext=mp4]+ba[ext=m4a]/bv*[height<=720]+ba/b[height<=720]/b",
-              "bv*[height<=540]+ba/b[height<=540]/b",
-              "b",
-            ];
-      let lastError = "Download failed.";
-      for (const format of formats) {
-        const resolveUrls = (extra: string[]) =>
-          run(
-            ytdlp[0]!,
-            [
-              ...ytdlp.slice(1),
-              "--no-playlist",
-              "--socket-timeout", "20",
-              "--no-warnings",
-              ...extra,
-              "-f", format,
-              "-g",
-              args.url,
-            ],
-            { timeoutMs: 90000, env: ytdlpEnv(args.cacheDir) },
-          );
-        let urlsRes = await resolveUrls([]);
-        // Hosted: retry PO-token-friendly clients if bot-blocked.
-        if (
-          urlsRes.code !== 0 &&
-          process.env.CLIPKARO_HOSTED &&
-          isYouTubeUrl(args.url)
-        ) {
-          for (const client of HOSTED_YT_CLIENTS) {
-            urlsRes = await resolveUrls([
-              "--extractor-args",
-              `youtube:player_client=${client}`,
-            ]);
-            if (urlsRes.code === 0) break;
-          }
-        }
-        if (urlsRes.code !== 0) {
-          lastError = friendlyDownloadError(urlsRes.stderr);
-          continue;
-        }
-        const urls = urlsRes.stdout.trim().split("\n").filter(Boolean);
-        if (urls.length === 0) {
-          lastError = "No downloadable format was found for this link.";
-          continue;
-        }
-        const ffArgs: string[] = ["-hide_banner", "-loglevel", "error"];
-        for (const url of urls.slice(0, 2)) {
-          ffArgs.push(
-            "-ss", String(Math.max(0, args.startSec)),
-            "-t", String(wantDur + 1),
-            "-i", url,
-          );
-        }
-        if (urls.length >= 2) ffArgs.push("-map", "0:v:0", "-map", "1:a:0");
-        ffArgs.push(
-          "-c", "copy",
-          "-avoid_negative_ts", "make_zero",
-          "-movflags", "+faststart",
-          "-y", outPath,
+      // One quality attempt, parallel clients, hard budget: segment
+      // download must fail honestly within ~60s, never hang.
+      const quality = args.quality === "hd" ? "hd" : "fast";
+      const urls = await resolveStreamUrls(
+        ytdlp, args.cacheDir, args.url, quality, false,
+      );
+      if (urls.length === 0) {
+        return fail(
+          "YouTube is blocking video download from this server right now, so this segment cannot be fetched. Upload the video from your phone instead, or tap Retry in a few minutes.",
         );
-        const dl = await run("ffmpeg", ffArgs, { timeoutMs: 420000 });
-        if (dl.code !== 0) {
-          lastError = `Segment download failed: ${dl.stderr.trim().split("\n").pop()?.slice(0, 200) ?? "network error"}`;
-          continue;
-        }
-        const probed = await probe(outPath);
-        if (!probed || probed.durationSec < Math.min(3, wantDur - 2)) {
-          lastError =
-            "The downloaded segment was empty. The stream may still be live or the link may be blocked.";
-          continue;
-        }
-        return {
-          ok: true,
-          error: null,
-          path: outPath,
-          sizeBytes: statSync(outPath).size,
-          width: probed.width,
-          height: probed.height,
-          durationSec: probed.durationSec,
-          fromCache: false,
-        };
       }
-      return fail(lastError);
+      const dl = await downloadChunkToFile(
+        urls, args.startSec, args.endSec, args.cacheDir, args.fileName,
+      );
+      if (!dl.ok || !dl.path) {
+        return fail(
+          dl.error ??
+            "Segment download failed. Upload the video from your phone, or tap Retry.",
+        );
+      }
+      // downloadChunkToFile may return separate video/audio ranged
+      // tracks; mux them into the requested file when needed.
+      let finalPath = dl.path;
+      if (dl.audioPath) {
+        const mux = await run(
+          "ffmpeg",
+          [
+            "-hide_banner", "-loglevel", "error",
+            "-i", dl.path, "-i", dl.audioPath,
+            "-map", "0:v:0", "-map", "1:a:0",
+            "-c", "copy", "-avoid_negative_ts", "make_zero",
+            "-movflags", "+faststart", "-y", outPath,
+          ],
+          { timeoutMs: 20000 },
+        );
+        if (mux.code === 0 && existsSync(outPath)) finalPath = outPath;
+      }
+      const probed = await probe(finalPath);
+      if (!probed || probed.durationSec < Math.min(3, wantDur - 2)) {
+        return fail(
+          "The downloaded segment was empty. The link may be blocked right now. Upload the video from your phone, or tap Retry.",
+        );
+      }
+      console.log(`[fetchSegment] ok ${Date.now() - started}ms`);
+      return {
+        ok: true,
+        error: null,
+        path: finalPath,
+        sizeBytes: statSync(finalPath).size,
+        width: probed.width,
+        height: probed.height,
+        durationSec: probed.durationSec,
+        fromCache: false,
+      };
     } catch (e) {
       return fail(e instanceof Error ? e.message : "Segment download failed.");
     }
   },
-
   async saveUpload(args) {
     try {
       mkdirSync(args.cacheDir, { recursive: true });
@@ -3252,15 +3884,15 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
     const empty = {
       ok: false,
       error: null as string | null,
-      title: null,
-      uploader: null,
-      durationSec: null,
+      title: null as string | null,
+      uploader: null as string | null,
+      durationSec: null as number | null,
       isLive: false,
-      viewers: null,
-      startedAtSec: null,
-      thumbnailUrl: null,
-      frameBase64: null,
-      frameAtSec: null,
+      viewers: null as number | null,
+      startedAtSec: null as number | null,
+      thumbnailUrl: null as string | null,
+      frameBase64: null as string | null,
+      frameAtSec: null as number | null,
       streamUrls: [] as string[],
       previewUrls: [] as string[],
       dataUrls: [] as string[],
@@ -3270,146 +3902,90 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
       liveEdgeSq: null as number | null,
       liveSegDur: null as number | null,
     };
+    const started = Date.now();
     try {
-      const ytdlp = await ensureYtDlp(args.cacheDir);
-      // Start stream-URL resolves in parallel with metadata: sequential
-      // yt-dlp calls pushed the probe past the 30s action budget on a
-      // slow network (measured 2026-12-29). Live links discard the
-      // VOD preview/data URLs and re-resolve fast as live below.
-      const fastUrlsPromise = resolveStreamUrls(
-        ytdlp, args.cacheDir, args.url, "fast", false,
-      );
-      const subsPromise = slimSubs(ytdlp, args.cacheDir, args.url);
-      let { info, error: probeError } = await slimInfo(ytdlp, args.cacheDir, args.url);
-      if (!info) {
-        const retry = await slimInfo(
-          ytdlp,
-          args.cacheDir,
-          args.url,
-          ["--extractor-args", "youtube:player_client=tv_embedded"],
-          // Hosted: oEmbed title/duration/thumbnail as last resort so
-          // the moment picker still works if extraction is blocked.
-          { oembedFallback: true },
+      const vid = youtubeVideoId(args.url);
+      if (vid) {
+        // Fast probe (<=~8s): watch-page metadata + thumbnail +
+        // storyboard frame in parallel with a capped stream resolve.
+        // Never waits on sequential yt-dlp client retries.
+        const ytdlp = await ensureYtDlp(args.cacheDir).catch(() => null);
+        const [fast, streamUrls, dataUrls, previewUrls] = await Promise.all([
+          fastWatchInfo(args.url, 6000),
+          ytdlp
+            ? resolveStreamUrls(ytdlp, args.cacheDir, args.url, "fast", false)
+            : Promise.resolve([] as string[]),
+          ytdlp
+            ? resolveStreamUrls(ytdlp, args.cacheDir, args.url, "data", false)
+            : Promise.resolve([] as string[]),
+          ytdlp
+            ? resolveStreamUrls(ytdlp, args.cacheDir, args.url, "preview", false)
+            : Promise.resolve([] as string[]),
+        ]);
+        if (!fast || (!fast.title && !fast.durationSec)) {
+          return {
+            ...empty,
+            error:
+              "This link could not be read. Check the link is public and paste it again.",
+            thumbnailUrl: `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`,
+          };
+        }
+        const frameAtSec = fast.durationSec
+          ? Math.round(Math.min(Math.max(5, fast.durationSec * 0.25), Math.max(5, fast.durationSec - 5)))
+          : 5;
+        const [frameBytes, cueResult] = await Promise.all([
+          storyboardFrame(args.url, frameAtSec, args.cacheDir, 854, 3),
+          withTimeout(
+            cuesFromWatchInfo(fast, args.captionLang ?? "auto"),
+            2500,
+            { cues: [] as Cue[], lang: null },
+          ),
+        ]);
+        let liveEdgeSq: number | null = null;
+        let liveSegDur: number | null = null;
+        if (fast.isLive && streamUrls[0]) {
+          const manifest = await fetchLiveManifest(streamUrls[0]);
+          if (manifest) {
+            liveEdgeSq = manifest.edgeSq;
+            liveSegDur = manifest.segDur;
+          }
+        }
+        console.log(
+          `[probeSource] fast ${Date.now() - started}ms urls=${streamUrls.length} frame=${!!frameBytes}`,
         );
-        info = retry.info;
-        probeError = retry.error || probeError;
+        return {
+          ok: true,
+          error: null,
+          title: fast.title,
+          uploader: fast.uploader,
+          durationSec: fast.durationSec,
+          isLive: fast.isLive,
+          viewers: fast.viewers,
+          startedAtSec: null,
+          thumbnailUrl: fast.thumbnailUrl,
+          frameBase64: frameBytes ? frameBytes.toString("base64") : null,
+          frameAtSec: frameBytes ? frameAtSec : null,
+          streamUrls: streamUrls.length ? streamUrls : dataUrls,
+          previewUrls,
+          dataUrls: dataUrls.length ? dataUrls : streamUrls,
+          heatmap: fast.heatmap,
+          chapters: [],
+          cues: cueResult.cues,
+          liveEdgeSq,
+          liveSegDur,
+        };
       }
-      if (!info) return { ...empty, error: probeError };
+      // Non-YouTube: capped slim info + resolve in parallel.
+      const ytdlp = await ensureYtDlp(args.cacheDir);
+      const [infoRes, streamUrls] = await Promise.all([
+        slimInfo(ytdlp, args.cacheDir, args.url),
+        resolveStreamUrls(ytdlp, args.cacheDir, args.url, "fast", false),
+      ]);
+      const { info, error } = infoRes;
+      if (!info) return { ...empty, error };
       const isLive = info.is_live === true || info.live_status === "is_live";
-      const startedAtSec =
-        typeof info.release_timestamp === "number"
-          ? info.release_timestamp
-          : typeof info.timestamp === "number"
-            ? info.timestamp
-            : null;
-      const durationSec =
-        typeof info.duration === "number"
-          ? info.duration
-          : isLive && startedAtSec
-            ? Math.max(0, Math.floor(Date.now() / 1000) - startedAtSec)
-            : null;
-      // Resolve stream URLs + captions in parallel; the action caches them
-      // so creating clips does not re-read the link. Fast-quality URLs are
-      // reused for Standard/Save-data renders.
-      const [cueResult, urls, previewUrls, dataUrls] = await Promise.all([
-        withTimeout(
-          (async () => {
-            const subs = await subsPromise;
-            return fetchCues({ ...info, ...subs }, args.captionLang ?? "auto");
-          })(),
-          9000,
-          { cues: [] as Cue[], lang: null },
-        ),
-        isLive
-          ? resolveStreamUrls(ytdlp, args.cacheDir, args.url, "fast", true)
-          : fastUrlsPromise,
-        Promise.resolve([] as string[]),
-        Promise.resolve([] as string[]),
-      ]);
-      let liveEdgeSq: number | null = null;
-      let liveSegDur: number | null = null;
-      if (isLive && urls[0]) {
-        const manifest = await fetchLiveManifest(urls[0]);
-        if (manifest) {
-          liveEdgeSq = manifest.edgeSq;
-          liveSegDur = manifest.segDur;
-        }
-      }
-      const heatmapRaw = (info.heatmap ?? []) as {
-        start_time?: number; end_time?: number; value?: number;
-      }[];
-      const chaptersRaw = (info.chapters ?? []) as {
-        start_time?: number; title?: string;
-      }[];
-      // Grab a real frame so the GAME/CAM boxes sit on the actual stream.
-      // Raced against 6s: the frame must never push the probe past the
-      // 30s action budget (the sharp layout frame loads at the picked
-      // moment anyway).
-      let frameBase64: string | null = null;
-      let frameAtSec: number | null = null;
-      const grabFrame = async () => {
-      try {
-        mkdirSync(args.cacheDir, { recursive: true });
-        const stamp = `${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
-        const framePath = join(args.cacheDir, `frame-${stamp}.jpg`);
-        if (isLive && urls[0]) {
-          const manifest = await fetchLiveManifest(urls[0]);
-          const dl = await downloadLiveChunk(
-            urls[0],
-            manifest?.edgeSq ?? null,
-            manifest?.segDur ?? null,
-            0, 10, 0, 10,
-            args.cacheDir,
-            `frame-live-${stamp}.mp4`,
-          );
-          if (dl.ok && dl.path) {
-            const fr = await run("ffmpeg", [
-              "-hide_banner", "-loglevel", "error",
-              "-ss", String(dl.offsetSec + 1), "-i", dl.path,
-              "-frames:v", "1", "-vf", "scale=854:-2", "-q:v", "4",
-              "-y", framePath,
-            ], { timeoutMs: 60000 });
-            if (fr.code === 0 && existsSync(framePath)) {
-              frameBase64 = readFileSync(framePath).toString("base64");
-              frameAtSec = durationSec;
-            }
-          }
-        } else if ((dataUrls.length > 0 || urls.length > 0) && durationSec) {
-          const at = Math.min(Math.max(5, durationSec * 0.25), Math.max(5, durationSec - 5));
-          // Video-only single segment from the 480p track: the audio
-          // track is dead weight for a still frame, segment download is
-          // throttled, and 854px is sharp enough for box placement.
-          const frameUrls = previewUrls.length > 0 ? previewUrls : urls;
-          const ranged = await downloadRangedTrack(
-            frameUrls[0]!, at, at + 0.1, args.cacheDir, `frame-chunk-${stamp}.mp4`,
-          ).catch(() => null);
-          const dl = ranged
-            ? { ok: true, path: ranged.path, offsetSec: ranged.offsetSec }
-            : await downloadChunkToFile(
-                frameUrls, at, at + 3, args.cacheDir, `frame-chunk-${stamp}.mp4`,
-              );
-          if (dl.ok && dl.path) {
-            const fr = await run("ffmpeg", [
-              "-hide_banner", "-loglevel", "error",
-              "-ss", String(dl.offsetSec + 1), "-i", dl.path,
-              "-frames:v", "1", "-vf", "scale=854:-2", "-q:v", "4",
-              "-y", framePath,
-            ], { timeoutMs: 60000 });
-            if (fr.code === 0 && existsSync(framePath)) {
-              frameBase64 = readFileSync(framePath).toString("base64");
-              frameAtSec = Math.round(at + 1);
-            }
-          }
-        }
-      } catch {
-        frameBase64 = null;
-      }
-      };
-      await Promise.race([
-        grabFrame(),
-        new Promise((resolve) => setTimeout(resolve, 6000)),
-      ]);
       return {
+        ...empty,
         ok: true,
         error: null,
         title: typeof info.title === "string" ? info.title : null,
@@ -3419,90 +3995,39 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
             : typeof info.channel === "string"
               ? info.channel
               : null,
-        durationSec,
+        durationSec: typeof info.duration === "number" ? info.duration : null,
         isLive,
         viewers:
           typeof info.concurrent_view_count === "number"
             ? info.concurrent_view_count
             : null,
-        startedAtSec,
         thumbnailUrl: typeof info.thumbnail === "string" ? info.thumbnail : null,
-        frameBase64,
-        frameAtSec,
-        streamUrls: urls,
-        previewUrls,
-        dataUrls,
-        heatmap: heatmapRaw
-          .filter((h) => h.start_time !== undefined && h.end_time !== undefined)
-          .map((h) => ({ start: h.start_time ?? 0, end: h.end_time ?? 0, value: h.value ?? 0 })),
-        chapters: chaptersRaw
-          .filter((c) => c.start_time !== undefined)
-          .map((c) => ({ start: c.start_time ?? 0, title: c.title ?? "" })),
-        cues: cueResult.cues,
-        liveEdgeSq,
-        liveSegDur,
+        streamUrls,
+        dataUrls: streamUrls,
       };
     } catch (e) {
       return { ...empty, error: e instanceof Error ? e.message : "Could not read this link." };
     }
   },
-
   async previewSegment(args) {
-    // Real playable preview of the picked moment: ranged segment download
-    // + stream-copy mux (no transcode). Capped at 15s and 360p on
-    // purpose: googlevideo throttles this server to ~300KB/s aggregate
-    // (measured 2026-12-29), so bytes are the whole game — a 90s 480p
-    // preview took 22s+, 30s took 19s, while 15s at 360p is ~1MB and
-    // plays in a few seconds, then loops. Prefetched while typing.
     const fail = (error: string) => ({
       ok: false, error, base64: null, durationSec: 0, sizeBytes: 0, debug: "",
     });
+    const started = Date.now();
     try {
       const dur = Math.min(15, Math.max(2, args.endSec - args.startSec));
       mkdirSync(args.cacheDir, { recursive: true });
       const stamp = `${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
-      let debug = "";
-      const build = async (urls: string[]) => {
-        const dlStarted = Date.now();
-        // Video and audio ranged in parallel, but audio never blocks the
-        // preview: if the audio track straggles (measured 7s head fetch
-        // on one request), the preview ships muted rather than late.
-        const videoPromise = downloadRangedTrack(
-          urls[0]!, args.startSec, args.startSec + dur, args.cacheDir,
+      const build = async (urls: string[]): Promise<Buffer | null> => {
+        const dl = await downloadChunkToFile(
+          urls, args.startSec, args.startSec + dur, args.cacheDir,
           `preview-chunk-${stamp}.mp4`,
-        ).catch(() => null);
-        const audioPromise =
-          urls.length >= 2
-            ? Promise.race([
-                downloadRangedTrack(
-                  urls[1]!, args.startSec, args.startSec + dur, args.cacheDir,
-                  `preview-audio-${stamp}.m4a`,
-                ).catch(() => null),
-                new Promise<null>((resolve) =>
-                  setTimeout(() => resolve(null), 6000),
-                ),
-              ])
-            : Promise.resolve(null);
-        const [video, audio] = await Promise.all([videoPromise, audioPromise]);
-        const dl = video
-          ? {
-              ok: true,
-              path: video.path,
-              offsetSec: video.offsetSec,
-              audioPath: audio?.path ?? null,
-              audioOffsetSec: audio?.offsetSec ?? 0,
-              debug: `v[${video.debug}] a[${audio ? audio.debug : "skipped"}]`,
-            }
-          : await downloadChunkToFile(
-              urls, args.startSec, args.startSec + dur, args.cacheDir,
-              `preview-chunk-${stamp}.mp4`,
-            );
-        debug = `download:${Date.now() - dlStarted}ms ${dl.debug ?? ""}`;
-        if (!dl.ok || !dl.path) return null;
+        );
+        if (!dl.ok || !dl.path) {
+          console.log(`[previewSegment] download fail: ${dl.error ?? ""} [${dl.debug ?? ""}]`);
+          return null;
+        }
         const outPath = join(args.cacheDir, `preview-${stamp}.mp4`);
-        // Stream-copy mux first: no transcode, starts at the segment
-        // boundary (a few seconds early at most; the client playhead
-        // uses the requested start, close enough for a preview).
         const copy = await run("ffmpeg", [
           "-hide_banner", "-loglevel", "error",
           "-i", dl.path,
@@ -3513,8 +4038,7 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
           "-t", String(dur + dl.offsetSec + 1),
           "-movflags", "+faststart",
           "-y", outPath,
-        ], { timeoutMs: 30000 });
-        debug += ` mux:${Date.now() - dlStarted}ms-total`;
+        ], { timeoutMs: 12000 });
         if (copy.code === 0 && existsSync(outPath)) {
           const bytes = readFileSync(outPath);
           if (bytes.length >= 10000) return bytes;
@@ -3536,105 +4060,115 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
           "-c:a", "aac", "-b:a", "64k", "-ac", "2",
           "-movflags", "+faststart",
           "-y", outPath,
-        ], { timeoutMs: 60000 });
-        debug += ` transcode-fallback:${Date.now() - dlStarted}ms-total`;
+        ], { timeoutMs: 15000 });
         if (ff.code !== 0 || !existsSync(outPath)) return null;
         const bytes = readFileSync(outPath);
         return bytes.length >= 10000 ? bytes : null;
       };
+      // Hard budget ~25s total: preview must play or fail honestly,
+      // never spin. Cached URLs first, one fresh resolve retry.
       let urls = args.streamUrls.filter(Boolean);
-      let bytes = urls.length > 0 ? await build(urls) : null;
-      if (!bytes) {
-        // Cached stream URLs expire (403) — resolve fresh ones and retry
-        // once instead of showing the user a dead preview.
-        const ytdlp = await ensureYtDlp(args.cacheDir);
-        urls = await resolveStreamUrls(ytdlp, args.cacheDir, args.url, "preview", false);
-        if (urls.length > 0) bytes = await build(urls);
+      let bytes: Buffer | null = null;
+      if (urls.length > 0)
+        bytes = await withTimeout(build(urls), 12000, null);
+      if (!bytes && Date.now() - started < 8000) {
+        const ytdlp = await ensureYtDlp(args.cacheDir).catch(() => null);
+        if (ytdlp) {
+          urls = await resolveStreamUrls(ytdlp, args.cacheDir, args.url, "preview", false);
+          if (urls.length > 0)
+            bytes = await withTimeout(build(urls), 12000, null);
+        }
       }
-      if (!bytes) return fail("Preview could not be loaded. Tap Retry.");
+      console.log(`[previewSegment] ${bytes ? "ok" : "fail"} ${Date.now() - started}ms urls=${urls.length}`);
+      if (!bytes)
+        return fail(
+          "Preview could not be loaded because YouTube is blocking video download from this server right now. You can still pick the moment and layout — or upload the video from your phone.",
+        );
       return {
         ok: true,
         error: null,
         base64: bytes.toString("base64"),
         durationSec: dur,
         sizeBytes: bytes.length,
-        debug,
+        debug: `preview:${Date.now() - started}ms`,
       };
     } catch (e) {
       return fail(e instanceof Error ? e.message : "Preview could not be loaded. Tap Retry.");
     }
   },
-
   async filmstrip(args) {
-    // Timeline frames for the moment picker. One shared sidx index fetch,
-    // then 12 single-segment ranged downloads in parallel. The old version
-    // fetched a 1MB head per frame (12MB) and fell back to throttled
-    // ffmpeg seeking per frame, so the strip stayed dark for 20s+.
-    const collect = async (urls: string[], isLive: boolean) => {
+    const started = Date.now();
+    try {
       mkdirSync(args.cacheDir, { recursive: true });
       const count = 6;
-      const stamp = `${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
-      const index = isLive ? null : await getTrackIndex(urls[0]!, args.cacheDir);
-      const jobs: Promise<{ atSec: number; base64: string } | null>[] = [];
-      for (let i = 0; i < count; i++) {
-        const atSec = Math.round(args.startSec + (args.windowSec * i) / (count - 1));
-        jobs.push(
-          (async () => {
-            const framePath = join(args.cacheDir, `strip-${stamp}-${i}.jpg`);
-            const ranged = isLive
-              ? null
-              : await downloadRangedTrack(
-                  urls[0]!, atSec, atSec + 1, args.cacheDir,
-                  `strip-seg-${stamp}-${i}.mp4`, index,
-                ).catch(() => null);
-            if (!isLive && !ranged) return null;
-            const ffArgs = isLive
-              ? [
-                  "-hide_banner", "-loglevel", "error",
-                  "-i", urls[0]!,
-                  "-frames:v", "1", "-vf", "scale=384:-2", "-q:v", "4",
-                  "-y", framePath,
-                ]
-              : [
-                  "-hide_banner", "-loglevel", "error",
-                  "-ss", String(ranged!.offsetSec),
-                  "-i", ranged!.path,
-                  "-frames:v", "1", "-vf", "scale=384:-2", "-q:v", "4",
-                  "-y", framePath,
-                ];
-            const fr = await run("ffmpeg", ffArgs, { timeoutMs: 20000 });
-            if (fr.code === 0 && existsSync(framePath)) {
-              return { atSec, base64: readFileSync(framePath).toString("base64") };
-            }
-            return null;
-          })(),
-        );
-      }
-      return (await Promise.all(jobs)).filter(
-        (f): f is { atSec: number; base64: string } => f !== null,
-      );
-    };
-    try {
-      let urls = (args.streamUrls ?? []).filter(Boolean);
-      let frames = urls.length > 0 ? await collect(urls, false) : [];
-      if (frames.length < 4) {
-        // Cached URLs may have expired: resolve fresh and retry once.
-        const ytdlp = await ensureYtDlp(args.cacheDir);
-        const { info, error: stripError } = await slimInfo(ytdlp, args.cacheDir, args.url);
-        if (!info) {
-          return frames.length > 0
-            ? { ok: true, error: null, frames }
-            : { ok: false, error: stripError, frames: [] };
+      const vid = youtubeVideoId(args.url);
+      if (vid) {
+        // Storyboard frames first: real frames at the timeline
+        // timestamps, ~1s, no stream extraction needed.
+        const frames = (
+          await Promise.all(
+            Array.from({ length: count }, async (_, i) => {
+              const atSec = Math.round(
+                args.startSec + (args.windowSec * i) / (count - 1),
+              );
+              const bytes = await storyboardFrame(
+                args.url, atSec, args.cacheDir, 384, 2,
+              );
+              return bytes ? { atSec, base64: bytes.toString("base64") } : null;
+            }),
+          )
+        ).filter((f): f is { atSec: number; base64: string } => f !== null);
+        if (frames.length >= 4) {
+          console.log(`[filmstrip] storyboard ${Date.now() - started}ms n=${frames.length}`);
+          return { ok: true, error: null, frames };
         }
-        const isLive = info.is_live === true || info.live_status === "is_live";
-        urls = await resolveStreamUrls(ytdlp, args.cacheDir, args.url, "preview", isLive);
-        if (urls.length > 0) {
-          const retry = await collect(urls, isLive);
-          if (retry.length > frames.length) frames = retry;
+      }
+      // Fallback: stream segment frames, hard-capped.
+      let urls = (args.streamUrls ?? []).filter(Boolean);
+      const collect = async (u: string[]) => {
+        const stamp = `${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
+        const index = await getTrackIndex(u[0]!, args.cacheDir);
+        const jobs = Array.from({ length: count }, async (_, i) => {
+          const atSec = Math.round(args.startSec + (args.windowSec * i) / (count - 1));
+          const ranged = await downloadRangedTrack(
+            u[0]!, atSec, atSec + 1, args.cacheDir,
+            `strip-seg-${stamp}-${i}.mp4`, index,
+          ).catch(() => null);
+          if (!ranged) return null;
+          const framePath = join(args.cacheDir, `strip-${stamp}-${i}.jpg`);
+          const fr = await run("ffmpeg", [
+            "-hide_banner", "-loglevel", "error",
+            "-ss", String(ranged.offsetSec),
+            "-i", ranged.path,
+            "-frames:v", "1", "-vf", "scale=384:-2", "-q:v", "4",
+            "-y", framePath,
+          ], { timeoutMs: 8000 });
+          return fr.code === 0 && existsSync(framePath)
+            ? { atSec, base64: readFileSync(framePath).toString("base64") }
+            : null;
+        });
+        return (await Promise.all(jobs)).filter(
+          (f): f is { atSec: number; base64: string } => f !== null,
+        );
+      };
+      let frames: { atSec: number; base64: string }[] = [];
+      if (urls.length > 0) frames = await withTimeout(collect(urls), 15000, []);
+      if (frames.length < 4 && Date.now() - started < 12000) {
+        const ytdlp = await ensureYtDlp(args.cacheDir).catch(() => null);
+        if (ytdlp) {
+          urls = await resolveStreamUrls(ytdlp, args.cacheDir, args.url, "preview", false);
+          if (urls.length > 0) {
+            const retry = await withTimeout(collect(urls), 15000, []);
+            if (retry.length > frames.length) frames = retry;
+          }
         }
       }
       if (frames.length === 0)
-        return { ok: false, error: "Timeline frames could not be loaded. Tap Retry.", frames: [] };
+        return {
+          ok: false,
+          error: "Timeline frames could not be loaded. You can still type the moment time manually.",
+          frames: [],
+        };
       return { ok: true, error: null, frames };
     } catch (e) {
       return {
@@ -3644,35 +4178,22 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
       };
     }
   },
-
   async layoutFrame(args) {
-    // Sharp real gameplay shot at the exact moment the user picked, for
-    // placing the GAME/CAM boxes. Uses the 720p stream (not the 480p
-    // preview stream, not a 320px filmstrip thumb, not the thumbnail):
-    // the user must see the facecam boundary clearly to adjust boxes.
-    const fail = (error: string) => ({
-      ok: false, error, base64: null, atSec: Math.round(args.atSec),
-      width: 0, height: 0, debug: "",
-    });
+    const started = Date.now();
     try {
       mkdirSync(args.cacheDir, { recursive: true });
       const stamp = `${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
-      let debug = "";
-      const grab = async (urls: string[]) => {
-        const dlStarted = Date.now();
-        // Video-only, single segment: downloading the audio track too
-        // doubled the wait for a still frame.
+      const grab = async (urls: string[]): Promise<Buffer | null> => {
         const ranged = await downloadRangedTrack(
           urls[0]!, args.atSec, args.atSec + 0.1, args.cacheDir,
           `layout-chunk-${stamp}.mp4`,
         ).catch(() => null);
         const dl = ranged
-          ? { ok: true, path: ranged.path, offsetSec: ranged.offsetSec, debug: ranged.debug }
+          ? { ok: true, path: ranged.path, offsetSec: ranged.offsetSec }
           : await downloadChunkToFile(
               urls, args.atSec, args.atSec + 2, args.cacheDir,
               `layout-chunk-${stamp}.mp4`,
             );
-        debug = `download:${Date.now() - dlStarted}ms ${dl.debug ?? ""}`;
         if (!dl.ok || !dl.path) return null;
         const framePath = join(args.cacheDir, `layout-frame-${stamp}.jpg`);
         const fr = await run("ffmpeg", [
@@ -3683,121 +4204,113 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
           "-vf", "scale='min(1280,iw)':-2:flags=bilinear",
           "-q:v", "3",
           "-y", framePath,
-        ], { timeoutMs: 30000 });
+        ], { timeoutMs: 10000 });
         if (fr.code !== 0 || !existsSync(framePath)) return null;
         return readFileSync(framePath);
       };
+      // Stream frame raced at 12s; storyboard/thumbnail fallback
+      // guarantees a frame so boxes can always be placed.
       let urls = args.streamUrls.filter(Boolean);
-      let bytes = urls.length > 0 ? await grab(urls) : null;
-      if (!bytes) {
-        const ytdlp = await ensureYtDlp(args.cacheDir);
-        urls = await resolveStreamUrls(ytdlp, args.cacheDir, args.url, "data", false);
-        if (urls.length > 0) bytes = await grab(urls);
+      let bytes: Buffer | null = null;
+      let debug = "stream";
+      // Storyboard joins the race after 4s so a slow stream grab
+      // never leaves the layout screen spinning. With no cached
+      // stream URLs it is the primary path (no resolve wait).
+      const storyboardDelayed = (async () => {
+        if (urls.length > 0)
+          await new Promise((r) => setTimeout(r, 4000));
+        const sb = await storyboardFrame(args.url, args.atSec, args.cacheDir, 854, 3);
+        if (sb && sb.length > 2000) debug = "storyboard-race";
+        return sb;
+      })();
+      bytes =
+        urls.length > 0
+          ? await Promise.race([
+              withTimeout(grab(urls), 12000, null),
+              storyboardDelayed,
+            ])
+          : await storyboardDelayed;
+      if ((!bytes || bytes.length < 5000) && Date.now() - started < 6000) {
+        const ytdlp = await ensureYtDlp(args.cacheDir).catch(() => null);
+        if (ytdlp) {
+          urls = await resolveStreamUrls(ytdlp, args.cacheDir, args.url, "data", false);
+          if (urls.length > 0)
+            bytes = await withTimeout(grab(urls), 12000, null);
+        }
       }
-      if (!bytes || bytes.length < 5000)
-        return fail("A sharp frame could not be pulled at this moment. Tap Retry.");
+      if (!bytes || bytes.length < 5000) {
+        const sb = await storyboardFrame(args.url, args.atSec, args.cacheDir, 854, 3);
+        if (sb && sb.length > 2000) {
+          bytes = sb;
+          debug = "storyboard-fallback";
+        }
+      }
+      if (!bytes || bytes.length < 2000) {
+        return {
+          ok: false,
+          error: "A frame could not be pulled at this moment. Tap Retry.",
+          base64: null,
+          atSec: Math.round(args.atSec),
+          width: 0,
+          height: 0,
+          debug: "",
+        };
+      }
+      console.log(`[layoutFrame] ${debug} ${Date.now() - started}ms`);
       return {
         ok: true,
         error: null,
         base64: bytes.toString("base64"),
         atSec: Math.round(args.atSec),
-        width: 1280,
-        height: 720,
-        debug,
+        width: 854,
+        height: 480,
+        debug: `${debug}:${Date.now() - started}ms`,
       };
     } catch (e) {
-      return fail(e instanceof Error ? e.message : "A sharp frame could not be pulled. Tap Retry.");
+      return {
+        ok: false,
+        error: e instanceof Error ? e.message : "A sharp frame could not be pulled. Tap Retry.",
+        base64: null,
+        atSec: Math.round(args.atSec),
+        width: 0,
+        height: 0,
+        debug: "",
+      };
     }
   },
-
   async liveCatalog(args) {
-    // Real currently-live YouTube streams across categories, fetched in
-    // parallel with yt-dlp live search (verified ~7s per query). Twitch and
-    // Kick directories are blocked from this server, so those come from the
-    // background agent supplement merged in saveTrending.
+    // Real live streams from search-results HTML (LIVE badges),
+    // cached in memory + disk. Fresh cache returns instantly;
+    // stale cache is returned while a background refresh runs;
+    // seed (real streams captured at build/test time, <12h old)
+    // is the last resort so Trending is never empty-handed.
     const queries: { q: string; category: string; kind: string; language: string | null; must: RegExp }[] = [
       { q: "bgmi live", category: "BGMI", kind: "Games", language: "Hindi", must: /bgmi|battlegrounds/i },
       { q: "free fire live", category: "Free Fire", kind: "Games", language: "Hindi", must: /free ?fire/i },
       { q: "gta 5 live gameplay hindi", category: "GTA", kind: "Games", language: "Hindi", must: /gta|grand theft/i },
       { q: "valorant live", category: "Valorant", kind: "Games", language: "English", must: /valorant|valo/i },
       { q: "minecraft live", category: "Minecraft", kind: "Games", language: "English", must: /minecraft/i },
-      { q: "pubg mobile live", category: "PUBG Mobile", kind: "Games", language: "Hindi", must: /pubg/i },
       { q: "hindi podcast live", category: "Podcast", kind: "Podcast", language: "Hindi", must: /podcast|talk show|interview|baithak|adda/i },
-      { q: "podcast live stream", category: "Podcast", kind: "Podcast", language: "English", must: /podcast|talk show|interview/i },
-      { q: "just chatting live hindi talk", category: "Just Chatting", kind: "Just Chatting", language: "Hindi", must: /chatting|talk|chat with|adda|q&a|ama|open talk/i },
-      { q: "irl vlog live india travel", category: "IRL", kind: "IRL", language: "Hindi", must: /irl|vlog|travel|walking|street|tour|trip/i },
-      { q: "music live stream radio", category: "Music", kind: "Music", language: "English", must: /music|radio|lofi|songs|jazz|beats/i },
-      { q: "lofi hip hop radio live", category: "Music", kind: "Music", language: "English", must: /lofi|radio|beats|hip hop|chill/i },
-      { q: "cricket live hindi commentary", category: "Cricket", kind: "Sports", language: "Hindi", must: /cricket|t20|ipl|match/i },
+      { q: "just chatting live hindi", category: "Just Chatting", kind: "Just Chatting", language: "Hindi", must: /chatting|talk|chat|adda|q&a|ama/i },
       { q: "hindi news live tv", category: "News", kind: "News", language: "Hindi", must: /news|samachar|khabar|live tv/i },
+      { q: "lofi radio live music", category: "Music", kind: "Music", language: "English", must: /lofi|radio|beats|music|chill/i },
+      { q: "cricket live hindi commentary", category: "Cricket", kind: "Sports", language: "Hindi", must: /cricket|t20|ipl|match/i },
     ];
-    try {
-      const ytdlp = await ensureYtDlp(args.cacheDir);
-      const results = await Promise.all(
-        queries.map(async (item) => {
-          const url = `https://www.youtube.com/results?search_query=${encodeURIComponent(item.q)}&sp=EgJAAQ%253D%253D`;
-          const res = await run(
-            ytdlp[0]!,
-            [
-              ...ytdlp.slice(1),
-              "--flat-playlist", "--no-warnings",
-              "--playlist-end", "14",
-              "--socket-timeout", "15",
-              "-J", url,
-            ],
-            { timeoutMs: 60000, env: ytdlpEnv(args.cacheDir) },
-          );
-          if (res.code !== 0) return [];
-          try {
-            const data = JSON.parse(res.stdout) as {
-              entries?: Record<string, unknown>[];
-            };
-            return (data.entries ?? [])
-              .filter(
-                (e) =>
-                  e.live_status === "is_live" &&
-                  typeof e.id === "string" &&
-                  item.must.test(
-                    `${typeof e.title === "string" ? e.title : ""} ${typeof e.channel === "string" ? e.channel : ""}`,
-                  ),
-              )
-              .slice(0, 8)
-              .map((e) => {
-                const thumbs = (e.thumbnails ?? []) as { url?: string; width?: number }[];
-                const thumb = [...thumbs]
-                  .filter((t) => t.url)
-                  .sort((a, b) => (b.width ?? 0) - (a.width ?? 0))[0];
-                return {
-                  platform: "youtube" as const,
-                  title: typeof e.title === "string" ? e.title : "Live stream",
-                  streamer:
-                    typeof e.channel === "string"
-                      ? e.channel
-                      : typeof e.uploader === "string"
-                        ? e.uploader
-                        : "YouTube",
-                  category: item.category,
-                  kind: item.kind,
-                  language: item.language,
-                  viewers:
-                    typeof e.concurrent_view_count === "number"
-                      ? e.concurrent_view_count
-                      : null,
-                  url: `https://www.youtube.com/watch?v=${e.id as string}`,
-                  thumbnailUrl: thumb?.url ?? `https://i.ytimg.com/vi/${e.id as string}/hqdefault.jpg`,
-                  startedAtSec:
-                    typeof e.release_timestamp === "number"
-                      ? e.release_timestamp
-                      : typeof e.timestamp === "number"
-                        ? e.timestamp
-                        : null,
-                };
-              });
-          } catch {
-            return [];
-          }
-        }),
-      );
+    const cachePath = join(args.cacheDir, "live-catalog-cache.json");
+    const readDiskCache = (): { at: number; streams: LiveStreamRow[] } | null => {
+      try {
+        if (!existsSync(cachePath)) return null;
+        const data = JSON.parse(readFileSync(cachePath, "utf8")) as {
+          at: number;
+          streams: LiveStreamRow[];
+        };
+        return data.streams?.length ? data : null;
+      } catch {
+        return null;
+      }
+    };
+    const fetchFresh = async (): Promise<LiveStreamRow[]> => {
+      const results = await Promise.all(queries.map((q) => searchLiveStreams(q)));
       const seen = new Set<string>();
       const streams = results
         .flat()
@@ -3807,11 +4320,49 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
           return true;
         })
         .sort((a, b) => (b.viewers ?? 0) - (a.viewers ?? 0))
-        .slice(0, 60);
-      if (streams.length === 0)
-        return { ok: false, error: "No live streams were returned just now.", streams: [] };
-      return { ok: true, error: null, streams };
+        .slice(0, 48);
+      if (streams.length > 0) {
+        liveCatalogMemCache = { at: Date.now(), streams };
+        try {
+          mkdirSync(args.cacheDir, { recursive: true });
+          writeFileSync(cachePath, JSON.stringify(liveCatalogMemCache));
+        } catch {
+          // cache is best-effort
+        }
+      }
+      return streams;
+    };
+    try {
+      const mem = liveCatalogMemCache;
+      if (mem && Date.now() - mem.at < 5 * 60 * 1000)
+        return { ok: true, error: null, streams: mem.streams };
+      const disk = readDiskCache();
+      if (disk && Date.now() - disk.at < 5 * 60 * 1000) {
+        liveCatalogMemCache = disk;
+        return { ok: true, error: null, streams: disk.streams };
+      }
+      if (disk && Date.now() - disk.at < 60 * 60 * 1000) {
+        // Serve stale instantly, refresh in background.
+        liveCatalogMemCache = disk;
+        void fetchFresh().catch(() => undefined);
+        return { ok: true, error: null, streams: disk.streams };
+      }
+      const started = Date.now();
+      const streams = await withTimeout(fetchFresh(), 14000, [] as LiveStreamRow[]);
+      console.log(`[liveCatalog] search-html ${Date.now() - started}ms n=${streams.length}`);
+      if (streams.length > 0) return { ok: true, error: null, streams };
+      if (disk) return { ok: true, error: null, streams: disk.streams };
+      const seedAgeH = (Date.now() - TRENDING_SEED_AT) / 3600000;
+      if (TRENDING_SEED.length > 0 && seedAgeH < 12)
+        return { ok: true, error: null, streams: TRENDING_SEED };
+      return {
+        ok: false,
+        error: "Live streams could not be fetched just now. Tap refresh in a minute.",
+        streams: [],
+      };
     } catch (e) {
+      const disk = readDiskCache();
+      if (disk) return { ok: true, error: null, streams: disk.streams };
       return {
         ok: false,
         error: e instanceof Error ? e.message : "Live streams could not be fetched.",

@@ -642,7 +642,7 @@ function cacheDir(ctx: Ctx): string {
 // CDN URL (signed/expiring thumbnail links break from the app origin).
 async function fetchImageBase64(
   url: string | null,
-  timeoutMs = 4000,
+  timeoutMs = 3000,
 ): Promise<{ base64: string; mimeType: string } | null> {
   if (!url || !/^https?:\/\//i.test(url)) return null;
   try {
@@ -651,7 +651,7 @@ async function fetchImageBase64(
     const type = (res.headers.get("content-type") ?? "image/jpeg").split(";")[0]!.trim();
     if (!type.startsWith("image/")) return null;
     const bytes = new Uint8Array(await res.arrayBuffer());
-    if (bytes.length === 0 || bytes.length > 100 * 1024) return null;
+    if (bytes.length === 0 || bytes.length > 300 * 1024) return null;
     return { base64: encodeBase64(bytes), mimeType: type };
   } catch {
     return null;
@@ -664,7 +664,7 @@ async function fetchThumbnail(
 ): Promise<string | null> {
   if (!url) return null;
   try {
-    const res = await fetch(url, { signal: AbortSignal.timeout(8000) });
+    const res = await fetch(url, { signal: AbortSignal.timeout(3000) });
     if (!res.ok) return null;
     const type = res.headers.get("content-type") ?? "image/jpeg";
     if (!type.startsWith("image/")) return null;
@@ -1636,7 +1636,9 @@ async function loadSourceCache(
     const data = JSON.parse(row.data) as SourceCacheData;
     if (data.streamUrls.length === 0) return null;
     // Dub jobs need the transcript even when burned captions are off.
-    if ((job.captions || job.audioMode !== "original") && !data.isLive && data.cues.length === 0) return null;
+    // Empty cues no longer reject the cache: re-extracting on a
+    // blocked datacenter IP loses the working stream URLs probe
+    // already resolved. Captions fall back honestly when absent.
     if (data.isLive && ageMs > 90 * 1000) return null;
     if (!data.isLive && ageMs > 30 * 60 * 1000) return null;
     return data;
@@ -1791,6 +1793,23 @@ async function analyzeStep(ctx: Ctx, job: JobRow): Promise<StepResult> {
         };
       } else {
         analyzeError = info.error;
+        // Fast-fallback analyze returns real title/duration/heatmap
+        // even when download is blocked; keep them for the UI.
+        durationSec = info.durationSec ?? durationSec;
+        heatmap = info.heatmap;
+        allCues = info.cues;
+        const thumbnailBlobKey =
+          job.thumbnailBlobKey ?? (await fetchThumbnail(ctx, info.thumbnailUrl));
+        await db
+          .update(schema.jobs)
+          .set({
+            sourceTitle: info.title ?? job.sourceTitle,
+            sourceAuthor: info.uploader ?? job.sourceAuthor,
+            sourceDurationSec: durationSec,
+            thumbnailBlobKey,
+            updatedAt: new Date(),
+          })
+          .where(eq(schema.jobs.id, job.id));
       }
     } catch (e) {
       if (!(e instanceof Error && e.message === "__cached__"))
@@ -1807,7 +1826,10 @@ async function analyzeStep(ctx: Ctx, job: JobRow): Promise<StepResult> {
       .where(eq(schema.clips.jobId, job.id))
       .orderBy(asc(schema.clips.slotIndex));
     const attempts = Math.max(0, ...jobClips.map((c) => c.attempts));
-    if (attempts < 4) {
+    const hardBlocked = /blocking|blocked|private|sign-in|unavailable/i.test(
+      analyzeError,
+    );
+    if (attempts < 1) {
       for (const clip of jobClips) {
         if (clip.status === "ready") continue;
         await db
@@ -1815,7 +1837,7 @@ async function analyzeStep(ctx: Ctx, job: JobRow): Promise<StepResult> {
           .set({
             status: "processing",
             stage: "Checking link",
-            statusNote: `Attempt ${attempts + 2} of 5: ${analyzeError} Trying again...`,
+            statusNote: `Attempt ${attempts + 2} of 2: ${analyzeError} Trying again...`,
             attempts: attempts + 1,
             updatedAt: new Date(),
           })
@@ -1833,6 +1855,10 @@ async function analyzeStep(ctx: Ctx, job: JobRow): Promise<StepResult> {
     let spawned = 0;
     for (const clip of jobClips) {
       if (clip.status === "ready") continue;
+      if (hardBlocked) {
+        await failClip(ctx, clip.id, analyzeError);
+        continue;
+      }
       const bg = await spawnAgentRenderInternal(ctx, clip.id);
       if (bg.ok) spawned += 1;
       else await failClip(ctx, clip.id, `${analyzeError} Tap Retry to try again.`);
@@ -3046,28 +3072,43 @@ export const Actions = {
       };
       const parsed = parseSourceUrl(args.url);
       if (!parsed.ok || parsed.platform !== "youtube") return empty;
+      const vid = parsed.normalizedUrl.match(/([A-Za-z0-9_-]{11})(?:[?&#]|$)/)?.[1]
+        ?? args.url.match(/(?:youtu\.be\/|v=|shorts\/|live\/)([A-Za-z0-9_-]{11})/)?.[1]
+        ?? null;
+      const thumbnailUrl = vid
+        ? `https://i.ytimg.com/vi/${vid}/maxresdefault.jpg`
+        : null;
       try {
-        const res = await fetch(
-          `https://www.youtube.com/oembed?url=${encodeURIComponent(parsed.normalizedUrl)}&format=json`,
-          { signal: AbortSignal.timeout(8000) },
-        );
-        if (!res.ok) return empty;
-        const data = (await res.json()) as {
-          title?: string;
-          author_name?: string;
-          thumbnail_url?: string;
-        };
-        const thumb = await fetchImageBase64(data.thumbnail_url ?? null);
+        // oEmbed + thumbnail in parallel, hard-capped ~4s total.
+        const [data, thumb] = await Promise.all([
+          (async () => {
+            const res = await fetch(
+              `https://www.youtube.com/oembed?url=${encodeURIComponent(parsed.normalizedUrl)}&format=json`,
+              { signal: AbortSignal.timeout(4000) },
+            );
+            if (!res.ok) return null;
+            return (await res.json()) as {
+              title?: string;
+              author_name?: string;
+              thumbnail_url?: string;
+            };
+          })().catch(() => null),
+          fetchImageBase64(
+            vid ? `https://i.ytimg.com/vi/${vid}/hqdefault.jpg` : null,
+            3000,
+          ),
+        ]);
+        if (!data && !thumb) return { ...empty, thumbnailUrl };
         return {
           ok: true,
-          title: data.title ?? null,
-          author: data.author_name ?? null,
-          thumbnailUrl: data.thumbnail_url ?? null,
+          title: data?.title ?? null,
+          author: data?.author_name ?? null,
+          thumbnailUrl: thumbnailUrl ?? data?.thumbnail_url ?? null,
           thumbnailBase64: thumb?.base64 ?? null,
           thumbnailMimeType: thumb?.mimeType ?? null,
         };
       } catch {
-        return empty;
+        return { ...empty, thumbnailUrl };
       }
     },
   }),
@@ -3126,8 +3167,15 @@ export const Actions = {
           liveSegDur: info.liveSegDur,
         }).catch(() => undefined);
       }
+      const thumbVid = args.url.match(
+        /(?:youtu\.be\/|v=|shorts\/|live\/)([A-Za-z0-9_-]{11})/,
+      )?.[1];
       const thumb = info.ok
-        ? await fetchImageBase64(info.thumbnailUrl)
+        ? await fetchImageBase64(
+            thumbVid
+              ? `https://i.ytimg.com/vi/${thumbVid}/hqdefault.jpg`
+              : info.thumbnailUrl,
+          )
         : null;
       return {
         ok: info.ok,
@@ -3383,7 +3431,7 @@ export const Actions = {
       const existing = await ctx.blobs.head(key).catch(() => null);
       if (existing) {
         const bytes = await fetchBlobBytes(ctx, key).catch(() => null);
-        if (bytes && bytes.length > 5000) {
+        if (bytes && bytes.length > 2000) {
           return {
             ok: true, error: null,
             frameBase64: encodeBase64(bytes),
@@ -3403,7 +3451,7 @@ export const Actions = {
       if (!res.ok || !res.base64)
         return fail(res.error ?? "A sharp frame could not be pulled. Tap Retry.");
       const bytes = decodeBase64(res.base64);
-      if (bytes && bytes.length > 5000) {
+      if (bytes && bytes.length > 2000) {
         await ctx.blobs
           .put(key, bytes, { contentType: "image/jpeg", public: true })
           .catch(() => undefined);
@@ -4531,7 +4579,7 @@ export const Actions = {
       const refreshingAge = state?.updatedAt
         ? Date.now() - state.updatedAt.getTime()
         : Infinity;
-      if (state?.status === "refreshing" && refreshingAge < 90000)
+      if (state?.status === "refreshing" && refreshingAge < 20000)
         return { ok: true, error: null };
       // Public throttle: a fresh list is reused for 45s instead of
       // re-running the catalog fetch + background agent for every tap.
@@ -4558,10 +4606,16 @@ export const Actions = {
               await ctx.blobs.delete(row.thumbnailBlobKey).catch(() => undefined);
             await db.delete(schema.trendingStreams).where(eq(schema.trendingStreams.id, row.id));
           }
-          for (const stream of catalog.streams) {
-            const thumbnailBlobKey = stream.thumbnailUrl
-              ? await fetchThumbnail(ctx, stream.thumbnailUrl)
-              : null;
+          const catalogStreams = catalog.streams.slice(0, 36);
+          const thumbKeys = await Promise.all(
+            catalogStreams.map((stream) =>
+              stream.thumbnailUrl
+                ? fetchThumbnail(ctx, stream.thumbnailUrl)
+                : Promise.resolve(null),
+            ),
+          );
+          for (const [streamIdx, stream] of catalogStreams.entries()) {
+            const thumbnailBlobKey = thumbKeys[streamIdx] ?? null;
             await db.insert(schema.trendingStreams).values({
               platform: stream.platform,
               title: stream.title.slice(0, 300),
