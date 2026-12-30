@@ -22,7 +22,9 @@ POT_PORT="${POT_PORT:-4416}"
 export POT_PROVIDER_URL="${POT_PROVIDER_URL:-http://127.0.0.1:${POT_PORT}}"
 export POT_SERVER_HOME="${POT_SERVER_HOME:-$BGUTIL_DIR}"
 
-if [ "${POT_MODE:-server}" = "script" ]; then
+if [ "${POT_MODE:-server}" = "off" ]; then
+  echo "POT_MODE=off: no PO-token provider (fast fallbacks carry the load)"
+elif [ "${POT_MODE:-server}" = "script" ]; then
   echo "POT_MODE=script: on-demand PO token generation, no node server"
 elif [ -f "$BGUTIL_DIR/build/main.js" ] && command -v node >/dev/null 2>&1; then
   (

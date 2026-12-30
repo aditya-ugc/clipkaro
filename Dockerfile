@@ -66,6 +66,7 @@ ENV PORT=7860 \
     DATA_DIR=/app/data \
     CLIPKARO_HOSTED=1 \
     CLIPKARO_TTS_BIN=/opt/hatch/bin/tts \
+    POT_MODE=off \
     POT_PROVIDER_URL=http://127.0.0.1:4416 \
     POT_SERVER_HOME=/app/bgutil
 EXPOSE 7860

@@ -729,6 +729,7 @@ const server = Bun.serve({
         return json({
           ok: true,
           service: "clipkaro",
+          version: "fast-fallbacks-v2",
           actions: Object.keys(actionMap).length,
           migrationsApplied,
           uptimeSec: Math.round(process.uptime()),
@@ -743,7 +744,7 @@ const server = Bun.serve({
         try {
           const result = await dispatch(body.action, body.args ?? {}, requestOrigin(req));
           const ms = Date.now() - started;
-          if (ms > 5000) console.log(`[action] ${body.action} ${ms}ms`);
+          console.log(`[action] ${body.action} ${ms}ms ok`);
           return json(result ?? null);
         } catch (e) {
           const err = e as Error & { status?: number; issues?: unknown };
