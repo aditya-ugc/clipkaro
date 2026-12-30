@@ -1,0 +1,6 @@
+services:
+  - type: web
+    name: clipkaro
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
