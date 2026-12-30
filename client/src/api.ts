@@ -14,6 +14,12 @@
 // on-device and upload it to the server BEFORE preview / layout-frame /
 // job-render actions that need those bytes. In a plain browser there is
 // no bridge and every call behaves exactly as before.
+//
+// Auto-save glue (APK v1.6+, UI unchanged): listClips results are
+// scanned and every Ready clip is copied to the phone gallery once
+// per clip version via the native DownloadManager bridge, because
+// the hosted server's ephemeral disk can wipe its library on
+// restart. See autoSaveReadyClips below.
 
 import type { Actions } from "../../server/src/actions";
 import { createActionClient } from "@hatch/space-sdk/client";
@@ -76,6 +82,10 @@ type AnyAction = (args: Record<string, unknown>) => Promise<unknown>;
 interface ClipkaroNative {
   getDeviceId?: () => string;
   adoptDeviceId?: (existing: string) => string;
+  // APK v1.6+: auto-save a Ready clip to the phone gallery, once per
+  // clip version (dedupe durable in native SharedPreferences).
+  saveClipToPhone?: (url: string, fileName: string, clipKey: string) => string;
+  isClipSavedOnPhone?: (clipKey: string) => boolean;
   extractSegment: (
     url: string,
     startSec: number,
@@ -139,6 +149,8 @@ function youtubeId(url: unknown): string | null {
 // it is a small 360p/15s segment and a real request for the same range
 // dedupes onto that very promise.
 const extractCache = new Map<string, Promise<boolean>>();
+// Clips already force-re-extracted once for missing sound (per session).
+const forceExtractedClips = new Set<number>();
 const extractFailedAt = new Map<string, number>();
 let extractRunning = false;
 const extractQueue: {
@@ -207,9 +219,14 @@ function extractOnPhone(
   startSec: number,
   endSec: number,
   height: number,
-  opts?: { prefetch?: boolean },
+  opts?: { prefetch?: boolean; force?: boolean },
 ): Promise<boolean> {
   const prefetch = opts?.prefetch === true;
+  // Force: the server holds a VIDEO-ONLY segment for this range (its
+  // status check cannot tell — it only sees the video file), so the
+  // usual "already have it" shortcut must be skipped and the phone
+  // must extract again, this time uploading the sound track too.
+  const force = opts?.force === true;
   const bridge = nativeBridge();
   const videoId = youtubeId(url);
   reportDebug({ event: "extract-request", bridge: !!bridge, videoId, startSec, endSec, height, prefetch });
@@ -217,10 +234,14 @@ function extractOnPhone(
   const start = Math.max(0, Math.floor(startSec));
   const end = Math.ceil(endSec);
   const key = `${videoId}|${start}|${end}|${height}`;
+  if (force) {
+    extractCache.delete(key);
+    extractFailedAt.delete(key);
+  }
   const cached = extractCache.get(key);
   if (cached) return cached;
   const failedAt = extractFailedAt.get(key) ?? 0;
-  if (Date.now() - failedAt < 60_000) return Promise.resolve(false);
+  if (!force && Date.now() - failedAt < 60_000) return Promise.resolve(false);
   // Prefetch is opportunistic: only when the phone is idle. Skipping
   // leaves no cache/failure trace, so a later real request for this
   // range still extracts normally.
@@ -264,7 +285,8 @@ function extractOnPhone(
   const job = (async (): Promise<boolean> => {
     // Already on the server (e.g. an earlier prefetch covered this
     // range): answer without queueing behind an unrelated extraction.
-    if (await serverHasSegment(videoId, start, end, height)) return true;
+    if (!force && (await serverHasSegment(videoId, start, end, height)))
+      return true;
     // A real request may have started while we checked: prefetch yields.
     if (prefetch && extractBusy()) {
       reportDebug({ event: "prefetch-skip-busy", videoId, start, end, height });
@@ -272,8 +294,10 @@ function extractOnPhone(
     }
     return enqueueExtract(prefetch, async () => {
       // Re-check at the front of the queue: a covering segment may
-      // have landed while this task waited.
-      if (await serverHasSegment(videoId, start, end, height)) return true;
+      // have landed while this task waited. (Skipped when forced:
+      // the covering segment is exactly the sound-less one.)
+      if (!force && (await serverHasSegment(videoId, start, end, height)))
+        return true;
       return nativeRun();
     });
   })();
@@ -486,6 +510,112 @@ function prefetchAdjacent(url: string, endSec: number): void {
   } catch { /* glue only */ }
 }
 
+// ---------- auto-save Ready clips to the phone (APK only) ----------
+// The hosted server's disk is ephemeral: a restart/deploy can wipe
+// its DB and clip files, so "My clips" on the server alone is not a
+// permanent library. The phone copy is. Every listClips result is
+// scanned here (the app polls it every ~2.5s while a job runs and
+// loads it on open), and each Ready clip is handed to the native
+// DownloadManager bridge exactly once per clip version:
+//   - clipKey = clip id + hash of the video URL, so a re-render /
+//     export (new URL) auto-saves again as a new file and the older
+//     phone copy is kept;
+//   - dedupe is durable in native SharedPreferences (saved/queued),
+//     this in-memory map only throttles repeat bridge calls and lets
+//     a failed download retry after a minute;
+//   - on app open this backfills every Ready clip still on the
+//     server that is not on the phone yet (oldest first, staggered
+//     so a big library does not burst the radio);
+//   - each clip row is annotated `savedOnPhone` for the UI (true
+//     only after the native download completed OK).
+// In a plain browser / older APK there is no bridge method and this
+// is a no-op: manual download/share in the UI still works there.
+
+interface ReadyClipLike {
+  id: number;
+  status: string;
+  videoUrl: string | null;
+  title?: string | null;
+  hook?: string | null;
+  savedOnPhone?: boolean;
+}
+
+function clipVersionKey(clip: ReadyClipLike): string {
+  // FNV-1a over the video URL path (blob key carries a UUID, so it
+  // changes on every re-render and is stable across polls/restarts
+  // of the client).
+  const url = clip.videoUrl ?? "";
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < url.length; i++) {
+    hash ^= url.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return `clip-${clip.id}-${(hash >>> 0).toString(36)}`;
+}
+
+function clipAutoSaveFileName(clip: ReadyClipLike, clipKey: string): string {
+  const slug = String(clip.hook || clip.title || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 40)
+    .replace(/-+$/, "");
+  return slug
+    ? `clipkaro-${clip.id}-${slug}-${clipKey.split("-").pop()}.mp4`
+    : `clipkaro-${clip.id}-${clipKey.split("-").pop()}.mp4`;
+}
+
+const autoSaveAttemptAt = new Map<string, number>();
+const autoSaveKnownSaved = new Set<string>();
+let autoSaveStaggerMs = 0;
+
+function autoSaveReadyClips(result: unknown): void {
+  try {
+    const bridge = nativeBridge();
+    if (!bridge?.saveClipToPhone) return;
+    const clips = (result as { clips?: ReadyClipLike[] } | null)?.clips;
+    if (!Array.isArray(clips)) return;
+    const ready = clips.filter(
+      (c) => c && c.status === "ready" && typeof c.videoUrl === "string" && c.videoUrl,
+    );
+    // Annotate saved state first (cheap native check, no download).
+    for (const clip of ready) {
+      const key = clipVersionKey(clip);
+      try {
+        clip.savedOnPhone =
+          autoSaveKnownSaved.has(key) ||
+          bridge.isClipSavedOnPhone?.(key) === true;
+        if (clip.savedOnPhone) autoSaveKnownSaved.add(key);
+      } catch { /* annotation is best-effort */ }
+    }
+    // Oldest first for backfill; listClips arrives newest first.
+    const pending = ready
+      .filter((c) => !c.savedOnPhone)
+      .sort((a, b) => a.id - b.id);
+    for (const clip of pending) {
+      const key = clipVersionKey(clip);
+      const last = autoSaveAttemptAt.get(key) ?? 0;
+      if (Date.now() - last < 60_000) continue; // queued or just tried
+      autoSaveAttemptAt.set(key, Date.now());
+      const url = clip.videoUrl!;
+      const fileName = clipAutoSaveFileName(clip, key);
+      // Stagger a backfill burst; a single new clip goes immediately.
+      const delay = pending.length > 1 ? autoSaveStaggerMs : 0;
+      autoSaveStaggerMs = Math.min(autoSaveStaggerMs + 800, 30_000);
+      setTimeout(() => {
+        try {
+          const status = bridge.saveClipToPhone!(url, fileName, key);
+          reportDebug({ event: "auto-save", clipId: clip.id, status });
+          if (status === "saved") autoSaveKnownSaved.add(key);
+          if (status === "failed" || status === "rejected")
+            autoSaveAttemptAt.delete(key); // allow a sooner retry
+        } catch { /* glue only; next poll retries */ }
+      }, delay);
+    }
+    if (pending.length === 0) autoSaveStaggerMs = 0;
+  } catch { /* glue must never break the API result */ }
+}
+
 // Inject deviceId into every call so no call site can forget it.
 export const api = new Proxy(rawApi, {
   get(target, prop, receiver) {
@@ -543,6 +673,40 @@ export const api = new Proxy(rawApi, {
         await pingHealth();
         result = await fn({ deviceId: getDeviceId(), ...args });
       }
+      // Mute-clip guard: the render refused a video-only phone
+      // segment ("sound track has not arrived..."). Force ONE fresh
+      // phone extraction for that clip's range so the next step
+      // renders with sound instead of looping on the silent segment.
+      if (action === "processStep" && nativeBridge()) {
+        const res = result as { note?: unknown; clipId?: unknown } | null;
+        const note = typeof res?.note === "string" ? res.note : "";
+        if (/sound track|came out silent/i.test(note)) {
+          reportDebug({ event: "audio-missing-force-extract", note: note.slice(0, 200) });
+          try {
+            const data = (await callRaw("listClips", {
+              jobId: args.jobId,
+            })) as { clips?: ClipRowLike[] };
+            const clip = (data.clips ?? []).find(
+              (c) =>
+                (typeof res?.clipId !== "number" || c.id === res.clipId) &&
+                c.platform === "youtube" &&
+                c.startSec !== null &&
+                c.endSec !== null &&
+                c.endSec > c.startSec,
+            );
+            if (clip && !forceExtractedClips.has(clip.id)) {
+              forceExtractedClips.add(clip.id);
+              await extractOnPhone(
+                clip.sourceUrl,
+                clip.startSec!,
+                clip.endSec!,
+                heightForQuality(clip.quality),
+                { force: true },
+              );
+            }
+          } catch { /* next step still retries server-side */ }
+        }
+      }
       // Probe succeeded: warm the default-moment segment on the phone
       // in the background (deduped across probeMetaFast+probeSource,
       // skipped if the phone is busy). Never blocks this response.
@@ -553,6 +717,9 @@ export const api = new Proxy(rawApi, {
         const end = Math.min(Number(args.endSec ?? start + 15), start + 15);
         prefetchAdjacent(String(args.url ?? ""), end);
       }
+      // A clip just became Ready (or the library just loaded):
+      // copy every Ready clip to the phone gallery, once each.
+      if (action === "listClips") autoSaveReadyClips(result);
       return result;
     };
   },
