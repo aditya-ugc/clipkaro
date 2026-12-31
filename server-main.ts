@@ -221,23 +221,36 @@ function censorText(text: string): string {
 }
 
 async function googleTranslate(text: string, target: "hi" | "en"): Promise<string> {
-  const url =
-    "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto" +
-    `&tl=${target}&dt=t&q=${encodeURIComponent(text)}`;
-  const res = await fetch(url, {
-    signal: AbortSignal.timeout(5000),
-    headers: { "user-agent": "Mozilla/5.0" },
-  });
-  if (!res.ok) throw new Error(`translate ${res.status}`);
-  const data = (await res.json()) as unknown;
-  // Shape: [[["translated","original",...], ...], ...]
-  const segments = Array.isArray(data) && Array.isArray(data[0]) ? data[0] : [];
-  const out = segments
-    .map((s) => (Array.isArray(s) && typeof s[0] === "string" ? s[0] : ""))
-    .join("")
-    .trim();
-  if (!out) throw new Error("empty translation");
-  return out;
+  // client=gtx is bot-blocked from datacenter IPs (returns an HTML
+  // "Sorry..." page, so res.json() threw and English captions fell
+  // back to Roman transliteration of the Hindi track — measured
+  // 2026-12-31). client=dict-chrome-ex answers from the same IP.
+  // Try it first, keep gtx as the second attempt.
+  let lastError: Error | null = null;
+  for (const client of ["dict-chrome-ex", "gtx"]) {
+    try {
+      const url =
+        `https://translate.googleapis.com/translate_a/single?client=${client}&sl=auto` +
+        `&tl=${target}&dt=t&q=${encodeURIComponent(text)}`;
+      const res = await fetch(url, {
+        signal: AbortSignal.timeout(5000),
+        headers: { "user-agent": "Mozilla/5.0" },
+      });
+      if (!res.ok) throw new Error(`translate ${res.status}`);
+      const data = (await res.json()) as unknown;
+      // Shape: [[["translated","original",...], ...], ...]
+      const segments = Array.isArray(data) && Array.isArray(data[0]) ? data[0] : [];
+      const out = segments
+        .map((s) => (Array.isArray(s) && typeof s[0] === "string" ? s[0] : ""))
+        .join("")
+        .trim();
+      if (!out) throw new Error("empty translation");
+      return out;
+    } catch (e) {
+      lastError = e instanceof Error ? e : new Error("translate failed");
+    }
+  }
+  throw lastError ?? new Error("translate failed");
 }
 
 // Second free provider (no key; small daily quota per IP). Used only
@@ -1327,6 +1340,12 @@ async function serveStatic(pathname: string): Promise<Response> {
 // same CLIPKARO_CACHE_DIR, so privileged.ts finds phone-segments/ and
 // phone-captions/ under the dir it is handed.
 const CACHE_DIR = process.env.CLIPKARO_CACHE_DIR ?? join(DATA_DIR, "cache");
+// Pin it for actions.ts cacheDir(ctx), which reads the env var per
+// call and otherwise falls back to a different home-cache path:
+// without the entrypoint export, phone captions/segments stored
+// here were invisible to the render engine (stored POST 200, clips
+// caption-less). One cache root, always.
+process.env.CLIPKARO_CACHE_DIR ??= CACHE_DIR;
 const PHONE_SEG_DIR = join(CACHE_DIR, "phone-segments");
 const PHONE_SEG_MAX_BYTES = 60 * 1024 * 1024;
 const PHONE_SEG_TTL_MS = 24 * 60 * 60 * 1000;
@@ -2111,7 +2130,7 @@ async function handleRequest(req: Request): Promise<Response> {
         return json({
           ok: true,
           service: "clipkaro",
-          version: "phone-segment-v14",
+          version: "phone-segment-v15",
           phoneLibrary: true,
           phoneCaptions: true,
           phoneTts: true,

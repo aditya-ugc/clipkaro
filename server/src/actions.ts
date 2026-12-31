@@ -197,6 +197,7 @@ const clipSchema = z.object({
   sourceDurationSec: z.number().nullable(),
   quality: z.enum(["data", "fast", "hd"]),
   captions: z.boolean(),
+  captionLang: z.string(),
   audioMode: z.enum(AUDIO_MODES),
   audioSettings: z.string().nullable(),
   dubScript: z.string().nullable(),
@@ -298,6 +299,7 @@ async function clipToClient(ctx: Ctx, clip: ClipRow, job: JobRow | undefined) {
     sourceDurationSec: job?.sourceDurationSec ?? null,
     quality: job?.quality ?? ("fast" as const),
     captions: job?.captions ?? true,
+    captionLang: job?.captionLang ?? "auto",
     audioMode: clip.audioMode ?? job?.audioMode ?? ("original" as const),
     audioSettings: clip.audioSettings ?? job?.audioSettings ?? null,
     dubScript: clip.dubScript,
@@ -2313,6 +2315,17 @@ async function saveSourceCache(
     .from(schema.sourceCache)
     .where(eq(schema.sourceCache.cacheKey, key));
   if (existing) {
+    // A probe/analyze that ran before the phone caption track landed
+    // must not erase cues an earlier read already cached (that empty
+    // overwrite poisoned every later job for this link for hours).
+    if (data.cues.length === 0) {
+      try {
+        const prior = JSON.parse(existing.data) as SourceCacheData;
+        if (prior.cues?.length > 0) data = { ...data, cues: prior.cues };
+      } catch {
+        // keep the new data as-is
+      }
+    }
     await db
       .update(schema.sourceCache)
       .set({ data: JSON.stringify(data), createdAt: new Date() })
@@ -2431,6 +2444,34 @@ async function analyzeStep(
       allCues = cached.cues;
       streamUrls = cached.streamUrls;
       previewUrls = cached.previewUrls ?? [];
+      // Cached before the phone caption track landed (probe runs
+      // first, captions upload with the segment): the cache holds an
+      // empty cue list for hours. Phone-only cache = extraction is
+      // in play, so re-read the phone captions now (instant when
+      // stored) instead of assigning every clip zero cues.
+      if (
+        allCues.length === 0 &&
+        (job.captions || job.audioMode !== "original") &&
+        job.platform === "youtube" &&
+        !cached.isLive &&
+        streamUrls.length > 0 &&
+        streamUrls.every((u) => u.startsWith("phone://"))
+      ) {
+        try {
+          const info = await ctx.executePrivileged(clipEngine.analyzeSource, {
+            url: job.sourceUrl,
+            cacheDir: cacheDir(ctx),
+            quality: "data",
+            captionLang: "auto",
+            captionsOn: true,
+            captionsOnly: true,
+            deviceId: job.deviceId ?? undefined,
+          });
+          if (info.cues.length > 0) allCues = info.cues;
+        } catch {
+          // clipStep fetches again before rendering (with a wait)
+        }
+      }
       // Thumbnail fetch (up to its 3s cap) must not gate moment
       // picking: fill it in behind the step when it lands.
       if (!job.thumbnailBlobKey && cached.thumbnailUrl)
@@ -3024,6 +3065,19 @@ async function analyzeStep(
   return step({ ok: true, done: false, note: "Analyzed." });
 }
 
+// Bounded wait for the phone caption track, per job (in-process;
+// the hosted server is one process). The phone uploads the segment
+// and the caption track as separate POSTs: the segment landing used
+// to start the render immediately, so a caption track arriving
+// seconds later (stored, POST 200) was never burned — the clip was
+// already Ready caption-less. clipStep now defers (busy step) for
+// up to this long when extraction is in play but no track has
+// landed yet. Once per job: later clips re-fetch instantly if the
+// track arrived meanwhile, and a video with no caption track pays
+// the grace only on its first clip.
+const CAPTION_WAIT_MS = 25_000;
+const captionWaitStartedAt = new Map<number, number>();
+
 // One unit of work for one clip: download a chunk, render a part, or join.
 async function clipStep(
   ctx: Ctx,
@@ -3128,10 +3182,102 @@ async function clipStep(
     return step({ ok: false, done: false, note: "Upload source unavailable." });
   }
 
+  const audio = effectiveAudio(job, clip);
+  const captionLang = normalizeCaptionLang(job.captionLang);
+  let clipForCues = clip;
+  let captionFetchTried = false;
+  // Captions/dub need spoken lines. If the clip has none yet, read
+  // the source track NOW (phone-uploaded first) — analyze may have
+  // run before the phone caption POST landed, or reused a cue-less
+  // source cache. If extraction is in play (phone segment already
+  // uploaded for this video+device) but no caption track has landed
+  // at all, defer this step briefly instead of rendering a
+  // caption-less clip / falling back to original audio: the track
+  // is a separate phone POST that can land seconds after the
+  // segment. Bounded per job (CAPTION_WAIT_MS); a track that exists
+  // but has no lines in this range never waits.
+  if (
+    (job.captions || audio.mode !== "original") &&
+    !captionsCleared &&
+    clipCues(clip).length === 0 &&
+    parseDubScript(clip.dubScript).length === 0 &&
+    job.platform === "youtube" &&
+    !job.isLive
+  ) {
+    captionFetchTried = true;
+    let trackSeen = false;
+    let phoneInPlay = false;
+    try {
+      const info = await ctx.executePrivileged(clipEngine.analyzeSource, {
+        url: job.sourceUrl,
+        cacheDir: cacheDir(ctx),
+        quality: "data",
+        captionLang: "auto",
+        captionsOn: true,
+        captionsOnly: true,
+        deviceId: job.deviceId ?? undefined,
+      });
+      trackSeen = info.cues.length > 0;
+      phoneInPlay = info.phoneSegment === true;
+      const fetched = cuesForRange(info.cues, start, end);
+      if (fetched.length > 0) {
+        clipForCues = {
+          ...clipForCues,
+          captionCues: JSON.stringify(fetched),
+          captionText: fetched.map((c) => c.text).join("\n"),
+        };
+        await db
+          .update(schema.clips)
+          .set({
+            captionCues: clipForCues.captionCues,
+            captionText: clipForCues.captionText,
+            updatedAt: new Date(),
+          })
+          .where(eq(schema.clips.id, clip.id))
+          .catch(() => undefined);
+      }
+    } catch {
+      // No cues available right now; the wait below still applies
+      // only when the phone segment proves extraction is in play.
+    }
+    if (!trackSeen && phoneInPlay && clipCues(clipForCues).length === 0) {
+      const now = Date.now();
+      const startedAt = captionWaitStartedAt.get(job.id) ?? now;
+      captionWaitStartedAt.set(job.id, startedAt);
+      if (captionWaitStartedAt.size > 500) {
+        for (const [k, v] of captionWaitStartedAt)
+          if (now - v > 10 * 60 * 1000) captionWaitStartedAt.delete(k);
+      }
+      if (now - startedAt < CAPTION_WAIT_MS) {
+        if (clip.stage !== "Getting captions from your phone")
+          await db
+            .update(schema.clips)
+            .set({
+              status: "processing",
+              stage: "Getting captions from your phone",
+              statusNote:
+                "Your phone sent the video; waiting a few seconds for its caption track so the words burn into the clip. Keep the app open...",
+              updatedAt: new Date(),
+            })
+            .where(eq(schema.clips.id, clip.id))
+            .catch(() => undefined);
+        ctx.invalidateQueries();
+        return step({
+          ok: true,
+          done: false,
+          note: "busy: waiting for captions from your phone",
+          clipId: clip.id,
+        });
+      }
+      console.log(
+        `[captions] job ${job.id} clip ${clip.id}: no phone caption track after ${CAPTION_WAIT_MS}ms grace, rendering without burned captions`,
+      );
+    }
+  }
+
   // Audio: original sound, or an AI Hindi/English voice dub mixed over
   // the ducked original. Dub script + voice are their own steps (each
   // inside the action time budget) and cached, so re-renders reuse them.
-  const audio = effectiveAudio(job, clip);
   let dubScript: Cue[] = [];
   let dubUrl: string | null = null;
   let dubBase64: string | null = null;
@@ -3143,7 +3289,7 @@ async function clipStep(
     origGain = audio.settings.muteOriginal ? 0 : audio.settings.bgVol / 100;
     const hasScript = parseDubScript(clip.dubScript).length > 0;
     try {
-      const dub = await ensureDub(ctx, job, clip, {
+      const dub = await ensureDub(ctx, job, clipForCues, {
         mode: audio.mode,
         settings: audio.settings,
         translateOnly: !hasScript,
@@ -3239,12 +3385,11 @@ async function clipStep(
   // fetch the source track now and convert it here — the render
   // engine must never resurrect raw phone cues in the wrong script
   // for an explicit english/hindi/hinglish pick.
-  const captionLang = normalizeCaptionLang(job.captionLang);
-  let clipForCues = clip;
   if (
     job.captions &&
     !captionsCleared &&
-    clipCues(clip).length === 0 &&
+    !captionFetchTried &&
+    clipCues(clipForCues).length === 0 &&
     dubScript.length === 0 &&
     job.platform === "youtube" &&
     !job.isLive
@@ -5200,8 +5345,21 @@ export const Actions = {
             }))
             .filter((c) => c.end > c.start)
             .sort((a, b) => a.start - b.start);
-          editedCues = JSON.stringify(clean);
-          editedText = clean.map((c) => c.text).join("\n");
+          // Empty edited cues are NOT a deliberate clear when
+          // captions are on: storing "[]" poisoned the clip forever
+          // (render treats it as user-cleared and never refills from
+          // the phone track). Store null so captions refill; only a
+          // captions-off export keeps the explicit clear.
+          if (clean.length > 0) {
+            editedCues = JSON.stringify(clean);
+            editedText = clean.map((c) => c.text).join("\n");
+          } else if (args.captionsOn === false) {
+            editedCues = "[]";
+            editedText = "";
+          } else {
+            editedCues = undefined;
+            editedText = undefined;
+          }
         } catch {
           editedCues = undefined;
         }
@@ -5223,16 +5381,26 @@ export const Actions = {
           // Trim change without fresh caption edits invalidates the
           // old clip-relative cues (they would burn at wrong times);
           // clearing lets analyze/phone-captions refill the new range.
+          // The clip editor always sends captionText (even unchanged
+          // or empty), so its mere presence must not preserve stale
+          // clip-relative cues across a trim change — they burned at
+          // wrong times or outside the new range (no captions at
+          // all). Same trim: keep. Trim changed + text unchanged/
+          // empty: clear both so the phone track refills the new
+          // range. Trim changed + text edited: keep the edited
+          // lines, drop the old timings (spread evenly).
           captionText:
             editedText ??
-            args.captionText ??
             (start === clip0.startSec && end === clip0.endSec
-              ? clip0.captionText
-              : null),
+              ? (args.captionText ?? clip0.captionText)
+              : args.captionText !== undefined &&
+                  args.captionText.trim() &&
+                  args.captionText !== (clip0.captionText ?? "")
+                ? args.captionText
+                : null),
           captionCues:
             editedCues ??
-            (args.captionText !== undefined ||
-            (start === clip0.startSec && end === clip0.endSec)
+            (start === clip0.startSec && end === clip0.endSec
               ? clip0.captionCues
               : null),
           hook: args.hook ?? clip0.hook,

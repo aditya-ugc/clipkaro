@@ -8202,7 +8202,8 @@ var clipEngine = definePrivilegedContracts({
       liveEdgeSq: number2().nullable(),
       liveSegDur: number2().nullable(),
       viewers: number2().nullable(),
-      startedAtSec: number2().nullable()
+      startedAtSec: number2().nullable(),
+      phoneSegment: boolean2().optional()
     }),
     timeoutMs: 45000
   },
@@ -9086,6 +9087,8 @@ function readPhoneCaptionsUncached(cacheDir, videoId, deviceId) {
         if (typeof meta.lang === "string" && meta.lang)
           metaLang = meta.lang;
       } catch {}
+      if (cues.length === 0)
+        continue;
       return {
         cues: cues.slice(0, 12000),
         lang: metaLang ?? (langSuffix && langSuffix !== "json" ? langSuffix : "phone")
@@ -11836,12 +11839,14 @@ var handlers = definePrivilegedHandlers(clipEngine, {
       const vid = youtubeVideoId(args.url);
       if (args.captionsOnly && vid) {
         const fromPhone = readPhoneCaptions(args.cacheDir, vid, args.deviceId);
+        const phoneSegment = hasPhoneSegmentAny(args.cacheDir, vid, args.deviceId);
         if (fromPhone.cues.length > 0)
           return {
             ...empty,
             ok: true,
             cues: fromPhone.cues,
             captionLang: fromPhone.lang,
+            phoneSegment,
             thumbnailUrl: `https://i.ytimg.com/vi/${vid}/maxresdefault.jpg`
           };
         const fast = await fastWatchInfo(args.url, 6000);
@@ -11858,7 +11863,8 @@ var handlers = definePrivilegedHandlers(clipEngine, {
           heatmap: fast?.heatmap ?? [],
           cues: fromWatch.cues,
           captionLang: fromWatch.lang,
-          viewers: fast?.viewers ?? null
+          viewers: fast?.viewers ?? null,
+          phoneSegment
         };
       }
       const phoneFast = !!vid && hasPhoneSegmentAny(args.cacheDir, vid, args.deviceId);
@@ -11905,7 +11911,8 @@ var handlers = definePrivilegedHandlers(clipEngine, {
           streamUrls: streamUrls.length ? streamUrls : dataUrls.length ? dataUrls : phoneFast ? [`phone://${vid}`] : [],
           dataUrls: dataUrls.length ? dataUrls : streamUrls,
           previewUrls,
-          viewers: fast?.viewers ?? null
+          viewers: fast?.viewers ?? null,
+          phoneSegment: phoneFast
         };
         if (base.streamUrls.length === 0) {
           return {
@@ -13733,6 +13740,7 @@ var clipSchema = object({
   sourceDurationSec: number2().nullable(),
   quality: _enum(["data", "fast", "hd"]),
   captions: boolean2(),
+  captionLang: string2(),
   audioMode: _enum(AUDIO_MODES),
   audioSettings: string2().nullable(),
   dubScript: string2().nullable(),
@@ -13826,6 +13834,7 @@ async function clipToClient(ctx, clip, job) {
     sourceDurationSec: job?.sourceDurationSec ?? null,
     quality: job?.quality ?? "fast",
     captions: job?.captions ?? true,
+    captionLang: job?.captionLang ?? "auto",
     audioMode: clip.audioMode ?? job?.audioMode ?? "original",
     audioSettings: clip.audioSettings ?? job?.audioSettings ?? null,
     dubScript: clip.dubScript,
@@ -15851,6 +15860,13 @@ async function saveSourceCache(ctx, url, captionLang, data) {
   const key = sourceCacheKey(url, captionLang);
   const [existing] = await db.select().from(sourceCache).where(eq(sourceCache.cacheKey, key));
   if (existing) {
+    if (data.cues.length === 0) {
+      try {
+        const prior = JSON.parse(existing.data);
+        if (prior.cues?.length > 0)
+          data = { ...data, cues: prior.cues };
+      } catch {}
+    }
     await db.update(sourceCache).set({ data: JSON.stringify(data), createdAt: new Date }).where(eq(sourceCache.id, existing.id));
   } else {
     await db.insert(sourceCache).values({ cacheKey: key, data: JSON.stringify(data) });
@@ -15927,6 +15943,21 @@ async function analyzeStep(ctx, job, sourceBase64 = null) {
       allCues = cached.cues;
       streamUrls = cached.streamUrls;
       previewUrls = cached.previewUrls ?? [];
+      if (allCues.length === 0 && (job.captions || job.audioMode !== "original") && job.platform === "youtube" && !cached.isLive && streamUrls.length > 0 && streamUrls.every((u) => u.startsWith("phone://"))) {
+        try {
+          const info = await ctx.executePrivileged(clipEngine.analyzeSource, {
+            url: job.sourceUrl,
+            cacheDir: cacheDir(ctx),
+            quality: "data",
+            captionLang: "auto",
+            captionsOn: true,
+            captionsOnly: true,
+            deviceId: job.deviceId ?? undefined
+          });
+          if (info.cues.length > 0)
+            allCues = info.cues;
+        } catch {}
+      }
       if (!job.thumbnailBlobKey && cached.thumbnailUrl)
         fetchThumbnail(ctx, cached.thumbnailUrl).then((key) => key ? db.update(jobs).set({ thumbnailBlobKey: key, updatedAt: new Date }).where(eq(jobs.id, job.id)) : undefined);
       const thumbnailBlobKey = job.thumbnailBlobKey;
@@ -16311,6 +16342,8 @@ async function analyzeStep(ctx, job, sourceBase64 = null) {
   await setJobProgress(ctx, job.id, "Finding best moments", 14, moments.length > 0 ? `Best moments picked. Downloading only the needed segments...` : "Downloading only the needed segments...");
   return step({ ok: true, done: false, note: "Analyzed." });
 }
+var CAPTION_WAIT_MS = 25000;
+var captionWaitStartedAt = new Map;
 async function clipStep(ctx, job, clip, clipIndex, totalClips, heldParts, sourceBase64) {
   const db = ctx.db();
   const start = clip.startSec ?? 0;
@@ -16370,6 +16403,72 @@ async function clipStep(ctx, job, clip, clipIndex, totalClips, heldParts, source
     return step({ ok: false, done: false, note: "Upload source unavailable." });
   }
   const audio = effectiveAudio(job, clip);
+  const captionLang = normalizeCaptionLang(job.captionLang);
+  let clipForCues = clip;
+  let captionFetchTried = false;
+  if ((job.captions || audio.mode !== "original") && !captionsCleared && clipCues(clip).length === 0 && parseDubScript(clip.dubScript).length === 0 && job.platform === "youtube" && !job.isLive) {
+    captionFetchTried = true;
+    let trackSeen = false;
+    let phoneInPlay = false;
+    try {
+      const info = await ctx.executePrivileged(clipEngine.analyzeSource, {
+        url: job.sourceUrl,
+        cacheDir: cacheDir(ctx),
+        quality: "data",
+        captionLang: "auto",
+        captionsOn: true,
+        captionsOnly: true,
+        deviceId: job.deviceId ?? undefined
+      });
+      trackSeen = info.cues.length > 0;
+      phoneInPlay = info.phoneSegment === true;
+      const fetched = cuesForRange(info.cues, start, end);
+      if (fetched.length > 0) {
+        clipForCues = {
+          ...clipForCues,
+          captionCues: JSON.stringify(fetched),
+          captionText: fetched.map((c) => c.text).join(`
+`)
+        };
+        await db.update(clips).set({
+          captionCues: clipForCues.captionCues,
+          captionText: clipForCues.captionText,
+          updatedAt: new Date
+        }).where(eq(clips.id, clip.id)).catch(() => {
+          return;
+        });
+      }
+    } catch {}
+    if (!trackSeen && phoneInPlay && clipCues(clipForCues).length === 0) {
+      const now = Date.now();
+      const startedAt = captionWaitStartedAt.get(job.id) ?? now;
+      captionWaitStartedAt.set(job.id, startedAt);
+      if (captionWaitStartedAt.size > 500) {
+        for (const [k, v] of captionWaitStartedAt)
+          if (now - v > 10 * 60 * 1000)
+            captionWaitStartedAt.delete(k);
+      }
+      if (now - startedAt < CAPTION_WAIT_MS) {
+        if (clip.stage !== "Getting captions from your phone")
+          await db.update(clips).set({
+            status: "processing",
+            stage: "Getting captions from your phone",
+            statusNote: "Your phone sent the video; waiting a few seconds for its caption track so the words burn into the clip. Keep the app open...",
+            updatedAt: new Date
+          }).where(eq(clips.id, clip.id)).catch(() => {
+            return;
+          });
+        ctx.invalidateQueries();
+        return step({
+          ok: true,
+          done: false,
+          note: "busy: waiting for captions from your phone",
+          clipId: clip.id
+        });
+      }
+      console.log(`[captions] job ${job.id} clip ${clip.id}: no phone caption track after ${CAPTION_WAIT_MS}ms grace, rendering without burned captions`);
+    }
+  }
   let dubScript = [];
   let dubUrl = null;
   let dubBase64 = null;
@@ -16379,7 +16478,7 @@ async function clipStep(ctx, job, clip, clipIndex, totalClips, heldParts, source
     origGain = audio.settings.muteOriginal ? 0 : audio.settings.bgVol / 100;
     const hasScript = parseDubScript(clip.dubScript).length > 0;
     try {
-      const dub = await ensureDub(ctx, job, clip, {
+      const dub = await ensureDub(ctx, job, clipForCues, {
         mode: audio.mode,
         settings: audio.settings,
         translateOnly: !hasScript
@@ -16433,9 +16532,7 @@ async function clipStep(ctx, job, clip, clipIndex, totalClips, heldParts, source
     }
   }
   const audioNote = audio.mode !== "original" && (dubUrl || dubBase64) ? `${audio.mode === "hindi" ? "Hindi" : "English"} ${audio.settings.gender} voice mixed in${audio.settings.muteOriginal ? " (original muted)" : `, original sound at ${audio.settings.bgVol}%`}.` : audio.mode !== "original" ? NO_SPEECH_NOTE : audio.settings.mute ? "Original audio muted." : null;
-  const captionLang = normalizeCaptionLang(job.captionLang);
-  let clipForCues = clip;
-  if (job.captions && !captionsCleared && clipCues(clip).length === 0 && dubScript.length === 0 && job.platform === "youtube" && !job.isLive) {
+  if (job.captions && !captionsCleared && !captionFetchTried && clipCues(clipForCues).length === 0 && dubScript.length === 0 && job.platform === "youtube" && !job.isLive) {
     try {
       const info = await ctx.executePrivileged(clipEngine.analyzeSource, {
         url: job.sourceUrl,
@@ -18018,9 +18115,17 @@ var Actions = {
             end: Math.min(end - start, c.end),
             text: c.text.trim()
           })).filter((c) => c.end > c.start).sort((a, b) => a.start - b.start);
-          editedCues = JSON.stringify(clean);
-          editedText = clean.map((c) => c.text).join(`
+          if (clean.length > 0) {
+            editedCues = JSON.stringify(clean);
+            editedText = clean.map((c) => c.text).join(`
 `);
+          } else if (args.captionsOn === false) {
+            editedCues = "[]";
+            editedText = "";
+          } else {
+            editedCues = undefined;
+            editedText = undefined;
+          }
         } catch {
           editedCues = undefined;
         }
@@ -18034,8 +18139,8 @@ var Actions = {
         layoutSettings: args.layoutSettings ?? clip0.layoutSettings,
         captionTemplate: args.captionTemplate ?? clip0.captionTemplate,
         captionSettings: args.captionSettings ?? clip0.captionSettings,
-        captionText: editedText ?? args.captionText ?? (start === clip0.startSec && end === clip0.endSec ? clip0.captionText : null),
-        captionCues: editedCues ?? (args.captionText !== undefined || start === clip0.startSec && end === clip0.endSec ? clip0.captionCues : null),
+        captionText: editedText ?? (start === clip0.startSec && end === clip0.endSec ? args.captionText ?? clip0.captionText : args.captionText !== undefined && args.captionText.trim() && args.captionText !== (clip0.captionText ?? "") ? args.captionText : null),
+        captionCues: editedCues ?? (start === clip0.startSec && end === clip0.endSec ? clip0.captionCues : null),
         hook: args.hook ?? clip0.hook,
         hookStyle: args.hookStyle ?? clip0.hookStyle,
         hookTemplate: args.hookTemplate !== undefined ? args.hookTemplate : clip0.hookTemplate,
@@ -19073,19 +19178,27 @@ function censorText(text) {
   return out;
 }
 async function googleTranslate(text, target) {
-  const url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto" + `&tl=${target}&dt=t&q=${encodeURIComponent(text)}`;
-  const res = await fetch(url, {
-    signal: AbortSignal.timeout(5000),
-    headers: { "user-agent": "Mozilla/5.0" }
-  });
-  if (!res.ok)
-    throw new Error(`translate ${res.status}`);
-  const data = await res.json();
-  const segments = Array.isArray(data) && Array.isArray(data[0]) ? data[0] : [];
-  const out = segments.map((s) => Array.isArray(s) && typeof s[0] === "string" ? s[0] : "").join("").trim();
-  if (!out)
-    throw new Error("empty translation");
-  return out;
+  let lastError = null;
+  for (const client of ["dict-chrome-ex", "gtx"]) {
+    try {
+      const url = `https://translate.googleapis.com/translate_a/single?client=${client}&sl=auto` + `&tl=${target}&dt=t&q=${encodeURIComponent(text)}`;
+      const res = await fetch(url, {
+        signal: AbortSignal.timeout(5000),
+        headers: { "user-agent": "Mozilla/5.0" }
+      });
+      if (!res.ok)
+        throw new Error(`translate ${res.status}`);
+      const data = await res.json();
+      const segments = Array.isArray(data) && Array.isArray(data[0]) ? data[0] : [];
+      const out = segments.map((s) => Array.isArray(s) && typeof s[0] === "string" ? s[0] : "").join("").trim();
+      if (!out)
+        throw new Error("empty translation");
+      return out;
+    } catch (e) {
+      lastError = e instanceof Error ? e : new Error("translate failed");
+    }
+  }
+  throw lastError ?? new Error("translate failed");
 }
 async function myMemoryTranslate(text, target) {
   const source = /[\u0900-\u097F]/.test(text) ? "hi" : "en";
@@ -19846,6 +19959,7 @@ async function serveStatic(pathname) {
   return json({ error: "Client build not found. Run: bun run build:client" }, 503);
 }
 var CACHE_DIR = process.env.CLIPKARO_CACHE_DIR ?? join2(DATA_DIR, "cache");
+process.env.CLIPKARO_CACHE_DIR ??= CACHE_DIR;
 var PHONE_SEG_DIR = join2(CACHE_DIR, "phone-segments");
 var PHONE_SEG_MAX_BYTES = 60 * 1024 * 1024;
 var PHONE_SEG_TTL_MS = 24 * 60 * 60 * 1000;
@@ -20356,7 +20470,7 @@ async function handleRequest(req) {
       return json({
         ok: true,
         service: "clipkaro",
-        version: "phone-segment-v14",
+        version: "phone-segment-v15",
         phoneLibrary: true,
         phoneCaptions: true,
         phoneTts: true,
