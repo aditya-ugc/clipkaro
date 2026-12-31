@@ -2044,26 +2044,62 @@ async function handlePhoneDebug(req: Request, url: URL): Promise<Response> {
   return json({ ok: true });
 }
 
-const server = Bun.serve({
-  port: PORT,
-  hostname: HOST,
-  // Renders/uploads are long; the original action budget was ~30s but
-  // standalone steps (probe/render part) may legitimately take minutes.
-  idleTimeout: 255,
-  maxRequestBodySize: 128 * 1024 * 1024,
-  async fetch(req) {
+// CORS for the bundled-UI APK (v2.1+): the client ships inside the
+// APK and runs on the virtual origin https://clipkaro.local/, so
+// every API call is cross-origin to this server. Allow any origin
+// on the API surface only (auth is the per-device ID in the body /
+// query, no cookies), answer preflights, and expose the blob
+// streaming headers App.tsx fetchFile / <video> need cross-origin.
+function isCorsPath(pathname: string): boolean {
+  return (
+    pathname === "/actions" ||
+    pathname === "/health" ||
+    pathname.startsWith("/phone-") ||
+    pathname.startsWith("/blobs/")
+  );
+}
+
+const CORS_HEADERS: Record<string, string> = {
+  "access-control-allow-origin": "*",
+  "access-control-allow-methods": "GET, POST, HEAD, OPTIONS",
+  "access-control-allow-headers":
+    "content-type, range, if-range, if-none-match",
+  "access-control-expose-headers":
+    "content-range, content-length, accept-ranges, etag, content-disposition",
+  "access-control-max-age": "86400",
+};
+
+function withCors(req: Request, res: Response): Response {
+  const { pathname } = new URL(req.url);
+  if (!isCorsPath(pathname)) return res;
+  const headers = new Headers(res.headers);
+  for (const [k, v] of Object.entries(CORS_HEADERS)) headers.set(k, v);
+  return new Response(res.body, {
+    status: res.status,
+    statusText: res.statusText,
+    headers,
+  });
+}
+
+async function handleRequest(req: Request): Promise<Response> {
     const url = new URL(req.url);
     const { pathname } = url;
+    // Preflight from the bundled clipkaro.local origin (JSON POSTs
+    // and Range blob fetches are not CORS-safelisted).
+    if (req.method === "OPTIONS" && isCorsPath(pathname))
+      return new Response(null, { status: 204, headers: CORS_HEADERS });
     try {
       if (pathname === "/health")
         return json({
           ok: true,
           service: "clipkaro",
-          version: "phone-segment-v12",
+          version: "phone-segment-v13",
           phoneLibrary: true,
           phoneCaptions: true,
           phoneTts: true,
           phoneDebugPersist: true,
+          cors: true,
+          bundledUi: true,
           clipRetention: "no-ttl",
           clipAutoSaveToPhone: "v2-mediastore-retry",
           actions: Object.keys(actionMap).length,
@@ -2117,7 +2153,16 @@ const server = Bun.serve({
       console.error("[http]", e);
       return json({ error: "Server error. Please try again." }, 500);
     }
-  },
+}
+
+const server = Bun.serve({
+  port: PORT,
+  hostname: HOST,
+  // Renders/uploads are long; the original action budget was ~30s but
+  // standalone steps (probe/render part) may legitimately take minutes.
+  idleTimeout: 255,
+  maxRequestBodySize: 128 * 1024 * 1024,
+  fetch: (req) => handleRequest(req).then((res) => withCors(req, res)),
 });
 
 // Restart resume: jobs/clips left queued/processing by a restart
