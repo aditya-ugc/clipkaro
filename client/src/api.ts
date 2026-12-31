@@ -156,11 +156,13 @@ async function callActionTransport(
       body: JSON.stringify({ action, args: args ?? {} }),
     });
   } catch (e) {
-    throw new Error(
+    const err = new Error(
       e instanceof Error
         ? e.message
         : "Network error. Check your connection and try again.",
-    );
+    ) as Error & { status?: number; network?: boolean };
+    err.network = true;
+    throw err;
   }
   const text = await res.text();
   let body: unknown = null;
@@ -179,7 +181,9 @@ async function callActionTransport(
       typeof (body as { error: unknown }).error === "string"
         ? (body as { error: string }).error
         : `Request failed (${res.status}). Please try again.`;
-    throw new Error(msg);
+    const err = new Error(msg) as Error & { status?: number };
+    err.status = res.status;
+    throw err;
   }
   if (body && typeof body === "object") {
     const keys = Object.keys(body as Record<string, unknown>);
@@ -189,8 +193,15 @@ async function callActionTransport(
       keys.length === 1 &&
       keys[0] === "error" &&
       typeof (body as { error: unknown }).error === "string"
-    )
-      throw new Error((body as { error: string }).error);
+    ) {
+      // Business/validation error from a healthy server: mark it
+      // non-retryable so the wake-retry below never replays it.
+      const err = new Error((body as { error: string }).error) as Error & {
+        status?: number;
+      };
+      err.status = 400;
+      throw err;
+    }
   }
   return rewriteServerUrls(body);
 }
@@ -1375,13 +1386,10 @@ async function ensureJobSegmentsInner(
         { background: true },
       ).catch(() => undefined);
     }
-    await extractOnPhone(
-      focus.sourceUrl,
-      focus.startSec!,
-      focus.endSec!,
-      heightForQuality(focus.quality),
-      { background: opts.background },
-    );
+    await Promise.race([
+      extractOnPhone(focus.sourceUrl, focus.startSec!, focus.endSec!, heightForQuality(focus.quality), { background: opts.background }),
+      new Promise((r) => setTimeout(r, 90_000)),
+    ]);
   } catch {
     // Glue must never break the step machine.
   }
@@ -1430,6 +1438,7 @@ function watchJobRanges(
   reportDebug({ event: "job-watch-start", jobId });
   void (async () => {
     try {
+      let extractRounds = 0;
       for (let i = 0; i < 100; i++) {
         const data = (await callRaw("listClips", { jobId }).catch(() => null)) as { clips?: ClipRowLike[] } | null;
         const rows = data?.clips ?? [];
@@ -1438,6 +1447,11 @@ function watchJobRanges(
         // clips): phone-synthesize its lines so the render/retry
         // finds WAVs instead of hitting blocked edge-tts.
         scanClipsPhoneTts(rows);
+        const terminal =
+          rows.length > 0 &&
+          rows.every((c) =>
+            ["ready", "failed", "needs_attention"].includes(c.status),
+          );
         const clips = rows.filter((c) => c.platform === "youtube" && c.status !== "ready" && c.startSec !== null && c.endSec !== null && c.endSec > c.startSec);
         if (clips.length > 0) {
           reportDebugThrottled(`job-ranges:${jobId}:${fnvHash(clipsSignature(rows))}`, {
@@ -1446,14 +1460,23 @@ function watchJobRanges(
             via: "watch",
             ranges: clips.map((c) => ({ clipId: c.id, start: c.startSec, end: c.endSec, status: c.status })),
           });
+          extractRounds += 1;
+          let allOk = true;
           for (const clip of clips) {
             const ok = await extractOnPhone(clip.sourceUrl, clip.startSec!, clip.endSec!, heightForQuality(clip.quality), { background: true });
-            if (!ok)
+            if (!ok) {
+              allOk = false;
               reportDebugThrottled(`job-extract-failed:${clip.id}`, { event: "job-extract-result", jobId, clipId: clip.id, start: clip.startSec, end: clip.endSec, height: heightForQuality(clip.quality), ok });
+            }
           }
-          return;
+          // Success, terminal job, or 3 bounded rounds: stop. A
+          // failed extraction retries after its 60s cooldown
+          // instead of the watcher giving up on the first failure.
+          if (allOk || terminal || extractRounds >= 3) return;
+          await new Promise((r) => setTimeout(r, 65_000));
+          continue;
         }
-        if (rows.length > 0 && rows.every((c) => c.status === "ready")) return;
+        if (terminal) return;
         await new Promise((r) => setTimeout(r, 3000));
       }
       reportDebug({ event: "job-watch-timeout", jobId });
@@ -1496,12 +1519,21 @@ try {
 // Wake the free-tier server early (it sleeps when idle; cold wake
 // ~50s). The APK also pings /health on app open. This only starts
 // the wake sooner -- free-tier sleep itself remains.
+let pingInFlight: Promise<boolean> | null = null;
 function pingHealth(timeoutMs = 90_000): Promise<boolean> {
+  if (pingInFlight) return pingInFlight;
   try {
-    return fetch(apiUrl("health"), { signal: AbortSignal.timeout(timeoutMs) })
+    pingInFlight = fetch(apiUrl("health"), {
+      signal: AbortSignal.timeout(timeoutMs),
+    })
       .then((r) => r.ok)
-      .catch(() => false);
+      .catch(() => false)
+      .finally(() => {
+        pingInFlight = null;
+      });
+    return pingInFlight;
   } catch {
+    pingInFlight = null;
     return Promise.resolve(false);
   }
 }
@@ -2026,6 +2058,22 @@ export function isClipSavedOnPhone(clip: {
   return (
     autoSaveKnownSaved.has(key) || nativeSaveStatus(bridge, key) === "saved"
   );
+}
+
+/**
+ * Cancel pending auto-save for a clip being deleted, so a queued
+ * copy cannot resurrect it in the gallery after deletion.
+ */
+export function forgetClipPhoneSave(clip: {
+  id: number;
+  videoUrl: string | null;
+}): void {
+  try {
+    const key = clipVersionKey({ ...clip, status: "ready" });
+    autoSavePending.delete(key);
+    autoSaveKnownSaved.delete(key);
+    scheduleAutoSaveTimer();
+  } catch { /* best-effort */ }
 }
 
 // ---------- phone library (gallery clips merged into My clips) ----------
@@ -2605,7 +2653,7 @@ function templateLocalFirstSave(args: Record<string, unknown>): {
   if (existing)
     return { entry: existing, localSaved: true, existingSynced: existing.id > 0 };
   const entry: LocalTemplate = {
-    id: -Date.now(),
+    id: -(Date.now() * 1000 + Math.floor(Math.random() * 1000)),
     name,
     kind,
     layout: typeof args.layout === "string" ? args.layout : null,
@@ -2725,6 +2773,12 @@ function loadSnapshot(action: string): unknown | null {
   }
 }
 
+// Cap foreground glue blocking: extraction/TTS keeps running in
+// the background (deduped), a hung bridge must not freeze the UI.
+function withGlueTimeout<T>(p: Promise<T>, ms: number): Promise<T | null> {
+  return Promise.race([p, new Promise<null>((resolve) => setTimeout(() => resolve(null), ms))]);
+}
+
 // Inject deviceId into every call so no call site can forget it.
 export const api = new Proxy(rawApi, {
   get(target, prop, receiver) {
@@ -2768,21 +2822,19 @@ export const api = new Proxy(rawApi, {
             // retries must not hammer the bridge every few seconds.
             // 360p preview: roughly half the bytes of 480p on slow
             // nets; the render still uses the clip's real quality.
-            await extractOnPhone(String(args.url ?? ""), start, end, 360);
+            await withGlueTimeout(extractOnPhone(String(args.url ?? ""), start, end, 360), 75_000);
           } else if (action === "getLayoutFrame") {
             const at = Number(args.atSec ?? 0);
-            await extractOnPhone(String(args.url ?? ""), at, at + 6, 360);
+            await withGlueTimeout(extractOnPhone(String(args.url ?? ""), at, at + 6, 360), 75_000);
           } else if (action === "createJob" || action === "createUploadJob") {
             if (action === "createJob") {
               const ranges = Array.isArray(args.ranges)
                 ? (args.ranges as { startSec: number; endSec: number }[])
                 : [];
               for (const r of ranges) {
-                await extractOnPhone(
-                  String(args.url ?? ""),
-                  r.startSec,
-                  r.endSec,
-                  heightForQuality(args.quality),
+                await withGlueTimeout(
+                  extractOnPhone(String(args.url ?? ""), r.startSec, r.endSec, heightForQuality(args.quality)),
+                  90_000,
                 );
               }
             }
@@ -2888,7 +2940,22 @@ export const api = new Proxy(rawApi, {
         // backoff. createJob is excluded (non-idempotent: a lost
         // response could double-create). Library reads fall back
         // to the last-good snapshot instead of an error screen.
-        if (action === "createJob") throw err;
+        const status = (err as { status?: number })?.status;
+        const retryable =
+          (err as { network?: boolean })?.network === true ||
+          status === 429 ||
+          (typeof status === "number" && status >= 500);
+        // Non-idempotent actions are never replayed (a lost
+        // response could double-create/export), and healthy-server
+        // 4xx/business errors are never wake-retried.
+        if (
+          !retryable ||
+          action === "createJob" ||
+          action === "createUploadJob" ||
+          action === "duplicateJob" ||
+          action === "rerenderClip"
+        )
+          throw err;
         // saveTemplate is non-idempotent too (a lost response
         // would double-save on retry); the mirror already holds
         // it and the next list sync re-uploads/adopts it.

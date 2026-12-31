@@ -57,6 +57,7 @@ import {
   api,
   clipPhoneFileName,
   deletePhoneClip,
+  forgetClipPhoneSave,
   getCachedPhoneClips,
   isClipSavedOnPhone,
   listPhoneClips,
@@ -218,13 +219,31 @@ function parseLayoutSettings(raw: string | null | undefined): LayoutSettings {
   if (!raw) return DEFAULT_LAYOUT_SETTINGS;
   try {
     const data = JSON.parse(raw) as Partial<LayoutSettings>;
+    const num = (v: unknown, fallback: number, lo: number, hi: number) =>
+      typeof v === "number" && Number.isFinite(v)
+        ? Math.min(hi, Math.max(lo, v))
+        : fallback;
+    const box = (b: Partial<Box> | undefined, d: Box): Box => {
+      const w = num(b?.w, d.w, 0.09, 1);
+      const h = num(b?.h, d.h, 0.09, 1);
+      return {
+        w, h,
+        x: num(b?.x, d.x, 0, 1 - w),
+        y: num(b?.y, d.y, 0, 1 - h),
+      };
+    };
     return {
       ...DEFAULT_LAYOUT_SETTINGS,
       ...data,
+      split: num(data.split, DEFAULT_LAYOUT_SETTINGS.split, 0.2, 0.85),
+      pipSize: num(data.pipSize, DEFAULT_LAYOUT_SETTINGS.pipSize, 0.15, 0.6),
+      pipX: num(data.pipX, DEFAULT_LAYOUT_SETTINGS.pipX, 0, 1),
+      pipY: num(data.pipY, DEFAULT_LAYOUT_SETTINGS.pipY, 0, 1),
+      borderPx: num(data.borderPx, DEFAULT_LAYOUT_SETTINGS.borderPx, 0, 24),
       main: { ...DEFAULT_LAYOUT_SETTINGS.main, ...(data.main ?? {}) },
       face: { ...DEFAULT_LAYOUT_SETTINGS.face, ...(data.face ?? {}) },
-      gameBox: { ...DEFAULT_LAYOUT_SETTINGS.gameBox, ...(data.gameBox ?? {}) },
-      camBox: { ...DEFAULT_LAYOUT_SETTINGS.camBox, ...(data.camBox ?? {}) },
+      gameBox: box(data.gameBox, DEFAULT_LAYOUT_SETTINGS.gameBox),
+      camBox: box(data.camBox, DEFAULT_LAYOUT_SETTINGS.camBox),
     };
   } catch {
     return DEFAULT_LAYOUT_SETTINGS;
@@ -318,7 +337,19 @@ function parseCaptionSettings(
   const base = captionDefaults(template);
   if (!raw) return base;
   try {
-    return { ...base, ...(JSON.parse(raw) as Partial<CaptionSettings>) };
+    const data = JSON.parse(raw) as Partial<CaptionSettings>;
+    const num = (v: unknown, fallback: number, lo: number, hi: number) =>
+      typeof v === "number" && Number.isFinite(v)
+        ? Math.min(hi, Math.max(lo, v))
+        : fallback;
+    return {
+      ...base, ...data,
+      fontSize: num(data.fontSize, base.fontSize, 30, 110),
+      customX: num(data.customX, base.customX, 0.05, 0.95),
+      customY: num(data.customY, base.customY, 0.05, 0.95),
+      wordsPerLine: Math.round(num(data.wordsPerLine, base.wordsPerLine, 1, 7)),
+      strokePct: num(data.strokePct, base.strokePct, 0, 60),
+    };
   } catch {
     return base;
   }
@@ -586,6 +617,10 @@ function useSaveClip(clip: Clip, showNotice: (msg: string) => void) {
   // and every 4s until saved (auto-save included),
   // so Saving flips to Saved on phone without a reopen.
   useEffect(() => {
+    // New clip version (re-render/export): the old version's Saved
+    // badge and prepared file must not carry over.
+    setReadyFile(null);
+    setPhoneState(ready && isClipSavedOnPhone(clip) ? "saved" : "unsaved");
     if (!ready) return;
     const check = () => {
       if (isClipSavedOnPhone(clip)) setPhoneState("saved");
@@ -1942,8 +1977,11 @@ function CaptionSample({
           : Math.max(10, Math.min(17, settings.fontSize / 4.4)),
         color: settings.color,
         backgroundColor: boxBg,
-        // Real outline (stroke), never an offset shadow.
-        WebkitTextStroke: settings.bg ? undefined : `${strokePx}px ${settings.stroke}`,
+        fontFamily: captionFontFamily(settings.font),
+        // Real outline (stroke), never an offset shadow. Shown with
+        // or without the background box so the outline controls
+        // always have a visible effect.
+        WebkitTextStroke: strokePx > 0 ? `${strokePx}px ${settings.stroke}` : undefined,
         paintOrder: "stroke fill",
         textShadow:
           template === "shadow-3d" && !settings.bg
@@ -2153,11 +2191,13 @@ function CropView({
   useEffect(() => {
     if (!frameUrl) return;
     const img = new Image();
+    let alive = true;
     img.onload = () => {
-      if (img.naturalWidth > 0 && img.naturalHeight > 0)
+      if (alive && img.naturalWidth > 0 && img.naturalHeight > 0)
         setSrcAspect(img.naturalWidth / img.naturalHeight);
     };
     img.src = frameUrl;
+    return () => { alive = false; };
   }, [frameUrl]);
   if (!frameUrl) {
     return (
@@ -2680,7 +2720,8 @@ function DraggableBox({
           onPointerMove={move}
           onPointerUp={end}
           onPointerCancel={end}
-          className={`absolute z-[2] flex h-11 w-11 touch-none items-center justify-center rounded-full ${corner.className} ${corner.cursor}`}
+          style={{ width: 36, height: 36, minHeight: 36 }}
+          className={`absolute z-[2] flex touch-none items-center justify-center rounded-full ${corner.className} ${corner.cursor}`}
         >
           <span
             className="block h-[22px] w-[22px] rounded-full border-[3px] bg-white shadow-[0_2px_8px_rgba(0,0,0,0.6)]"
@@ -3014,6 +3055,36 @@ const CAPTION_FONTS: { value: string; label: string; className: string }[] = [
   { value: "typewriter-font", label: "Typewriter", className: "font-mono font-semibold" },
 ];
 
+// Real font families for previews (system stacks approximating each
+// render font; no webfont download, so bundled open stays instant).
+const CAPTION_FONT_FAMILIES: Record<string, string> = {
+  bold: "Roboto, system-ui, sans-serif",
+  mono: "ui-monospace, Menlo, Consolas, monospace",
+  anton: "Impact, 'Arial Narrow Bold', Roboto, sans-serif",
+  bangers: "'Comic Sans MS', 'Chalkboard SE', Roboto, sans-serif",
+  bebas: "'Arial Narrow', Impact, Roboto, sans-serif",
+  luckiest: "Impact, 'Arial Black', Roboto, sans-serif",
+  pixel: "ui-monospace, Menlo, Consolas, monospace",
+  permanent: "'Comic Sans MS', 'Segoe Print', cursive",
+  poppins: "Roboto, system-ui, sans-serif",
+  baloo: "'Baloo 2', Roboto, system-ui, sans-serif",
+  mukta: "Roboto, system-ui, sans-serif",
+  clean: "system-ui, Roboto, sans-serif",
+  rounded: "'Arial Rounded MT Bold', Roboto, system-ui, sans-serif",
+  marker: "'Comic Sans MS', 'Segoe Print', cursive",
+  narrow: "'Arial Narrow', Roboto, sans-serif",
+  grotesk: "Roboto, system-ui, sans-serif",
+  serif: "Georgia, 'Times New Roman', serif",
+  carlito: "Calibri, Roboto, sans-serif",
+  caladea: "Cambria, Georgia, serif",
+  gothic: "'Arial Narrow', Roboto, sans-serif",
+  script: "'Segoe Script', 'Comic Sans MS', cursive",
+  "typewriter-font": "'Courier New', ui-monospace, monospace",
+};
+function captionFontFamily(font: string): string {
+  return CAPTION_FONT_FAMILIES[font] ?? CAPTION_FONT_FAMILIES.bold!;
+}
+
 function ColorDots({
   label,
   value,
@@ -3152,6 +3223,7 @@ function CaptionPicker({
                 aria-pressed={(settings.font || "bold") === f.value}
                 aria-label={`${f.label} font`}
                 onClick={() => set({ font: f.value })}
+                style={{ fontFamily: captionFontFamily(f.value) }}
                 className={`shrink-0 rounded-full border-2 px-3.5 py-2 text-sm ${f.className} ${
                   (settings.font || "bold") === f.value
                     ? "border-[var(--accent)] bg-[var(--accent)]/15 text-white"
@@ -3374,9 +3446,11 @@ function StylePreview({
               ),
               color: settings.color,
               backgroundColor: boxBg,
-              WebkitTextStroke: settings.bg
-                ? undefined
-                : `${Math.max(0.5, settings.strokePct / 12)}px ${settings.stroke}`,
+              fontFamily: captionFontFamily(settings.font),
+              WebkitTextStroke:
+                settings.strokePct > 0
+                  ? `${Math.max(0.5, settings.strokePct / 12)}px ${settings.stroke}`
+                  : undefined,
               paintOrder: "stroke fill",
               textShadow:
                 template === "shadow-3d" && !settings.bg
@@ -3693,7 +3767,10 @@ function TemplatesBar({
   const mine = [
     ...serverMine,
     ...localMine.filter(
-      (l) => !serverMine.some((t) => t.name === l.name && t.settings === l.settings),
+      (l) =>
+        !serverMine.some(
+          (t) => t.id === l.id || (t.name === l.name && t.settings === l.settings),
+        ),
     ),
   ];
   return (
@@ -3941,6 +4018,7 @@ function CreateTab({
     Map<string, Promise<{ atSec: number; base64: string }[] | null>>
   >(new Map());
   const probePreviewPrefetchRef = useRef<string>("");
+  const filmstripTokenRef = useRef(0);
   // Sharp real frame at the picked moment, for the layout boxes. This is
   // what the user adjusts GAME/CAM on — never the thumbnail, never a
   // blurry filmstrip thumb, never a frame from a different moment.
@@ -4002,10 +4080,13 @@ function CreateTab({
   const isLive = !file && probe.isLive;
   const durationSec = file ? fileDuration : probe.durationSec;
   const realFrameUrl = file ? fileFrame : probe.frameUrl;
-  const instantThumb =
-    !file && parsed.ok && parsed.platform === "youtube"
-      ? `https://i.ytimg.com/vi/${parsed.normalizedUrl.match(/([A-Za-z0-9_-]{11})(?:[?&#]|$)/)?.[1] ?? ""}/hqdefault.jpg`
-      : null;
+  const instantThumbId =
+    !file && parsed.ok && parsed.platform === "youtube" && parsed.kind !== "clip"
+      ? parsed.normalizedUrl.match(/([A-Za-z0-9_-]{11})(?:[?&#]|$)/)?.[1]
+      : undefined;
+  const instantThumb = instantThumbId
+    ? `https://i.ytimg.com/vi/${instantThumbId}/hqdefault.jpg`
+    : null;
   const thumbnailUrl = file ? fileFrame : (probe.thumbnailUrl ?? instantThumb);
   const filmstripFrame =
     !file && !isLive && mode === "manual" && frames.length > 0
@@ -4098,6 +4179,7 @@ function CreateTab({
   // Staged probe: fast title first, then full details + frame in parallel.
   useEffect(() => {
     if (file || !parsed.ok) {
+      probeToken.current += 1;
       if (!file) setProbe(EMPTY_PROBE);
       return;
     }
@@ -4176,6 +4258,9 @@ function CreateTab({
         });
     }, 0);
     return () => {
+      // Invalidate in-flight probe promises: a cleared/changed link
+      // must never be overwritten by the previous link's result.
+      if (probeToken.current === token) probeToken.current += 1;
       clearTimeout(debounce);
       clearInterval(timer);
     };
@@ -4312,6 +4397,7 @@ function CreateTab({
     const key = `${parsed.normalizedUrl}|${atSec}`;
     const hit = layoutFrameCacheRef.current.get(key);
     if (hit && !force) {
+      layoutFrameTokenRef.current += 1;
       setLayoutFrame({ key, url: hit, atSec, status: "ready" });
       return;
     }
@@ -4364,6 +4450,7 @@ function CreateTab({
     const key = `${parsed.normalizedUrl}|${s}`;
     const hit = previewCacheRef.current.get(key);
     if (hit && !force) {
+      previewTokenRef.current += 1;
       if (preview.key !== key || preview.status !== "ready") {
         setPreview({
           key, url: hit, status: "ready", error: null,
@@ -4418,7 +4505,7 @@ function CreateTab({
             // surface the server-blocking text when the phone path
             // can still fetch the preview. Two retries with real
             // backoff: more just re-queues extraction behind itself.
-            setTimeout(() => loadPreview(s, e, true), 3000 * (retries + 1));
+            setTimeout(() => { if (previewTokenRef.current === token) loadPreview(s, e, true); }, 3000 * (retries + 1));
             return;
           }
           previewStartedRef.current.delete(key);
@@ -4434,7 +4521,7 @@ function CreateTab({
         const retries = previewRetryRef.current.get(key) ?? 0;
         if (retries < 2) {
           previewRetryRef.current.set(key, retries + 1);
-          setTimeout(() => loadPreview(s, e, true), 3000 * (retries + 1));
+          setTimeout(() => { if (previewTokenRef.current === token) loadPreview(s, e, true); }, 3000 * (retries + 1));
           return;
         }
         previewStartedRef.current.delete(key);
@@ -4792,8 +4879,10 @@ function CreateTab({
     }
     setFramesLoading(true);
     setFramesError(null);
+    const token = ++filmstripTokenRef.current;
     try {
       const fetched = await fetchFilmstrip(start, winSec);
+      if (filmstripTokenRef.current !== token) return;
       if (fetched) {
         setFrames(fetched);
       } else {
@@ -4801,7 +4890,7 @@ function CreateTab({
         setFramesError("Preview frames could not be loaded. You can still set times below.");
       }
     } finally {
-      setFramesLoading(false);
+      if (filmstripTokenRef.current === token) setFramesLoading(false);
     }
   };
 
@@ -4831,13 +4920,24 @@ function CreateTab({
   };
   const stripMove = (clientX: number) => {
     const t = stripTimeAt(clientX);
-    if (t === null || !stripDrag.current) return;
-    setPlayhead(t);
-    if (stripDrag.current === "start") setRangeStart(Math.min(t, rangeEnd - 5));
-    else if (stripDrag.current === "end") setRangeEnd(Math.max(t, rangeStart + 5));
+    if (t === null || !stripDrag.current || windowStart === null) return;
+    const winEnd = windowStart + windowMin * 60;
+    const hardEnd = durationSec ? Math.min(winEnd, durationSec) : winEnd;
+    setPlayhead(Math.min(hardEnd, Math.max(windowStart, t)));
+    if (stripDrag.current === "start")
+      setRangeStart(
+        Math.max(windowStart, rangeEnd - 180, Math.min(t, rangeEnd - 5)),
+      );
+    else if (stripDrag.current === "end")
+      setRangeEnd(
+        Math.min(hardEnd, rangeStart + 180, Math.max(t, rangeStart + 5)),
+      );
     else {
-      const len = rangeEnd - rangeStart;
-      const start = Math.max(windowStart ?? 0, t - len / 2);
+      const len = Math.min(180, Math.max(5, rangeEnd - rangeStart));
+      const start = Math.min(
+        Math.max(windowStart, hardEnd - len),
+        Math.max(windowStart, t - len / 2),
+      );
       setRangeStart(start);
       setRangeEnd(start + len);
     }
@@ -5879,10 +5979,29 @@ function CreateTab({
                               showNotice("You can add up to 5 clips at a time.");
                               return;
                             }
-                            setAddedRanges((r) => [
-                              ...r,
-                              { startSec: Math.round(rangeStart), endSec: Math.round(rangeEnd) },
-                            ]);
+                            const candidate = {
+                              startSec: Math.round(rangeStart),
+                              endSec: Math.round(rangeEnd),
+                            };
+                            const len = candidate.endSec - candidate.startSec;
+                            if (manualTimeError || len < 5 || len > 180) {
+                              showNotice(
+                                manualTimeError ??
+                                  `Clip length is ${len}s. Keep each clip between 5 seconds and 3 minutes.`,
+                              );
+                              return;
+                            }
+                            if (
+                              addedRanges.some(
+                                (r) =>
+                                  r.startSec === candidate.startSec &&
+                                  r.endSec === candidate.endSec,
+                              )
+                            ) {
+                              showNotice("That exact clip is already added.");
+                              return;
+                            }
+                            setAddedRanges((r) => [...r, candidate]);
                             showNotice(`Clip added: ${fmtTime(rangeStart)} to ${fmtTime(rangeEnd)}.`);
                           }}
                           className="mt-4 flex w-full items-center justify-center gap-2 rounded-full bg-[var(--accent)] py-4 font-[family-name:var(--font-display)] text-lg font-extrabold text-white active:scale-[0.985]"
@@ -5917,12 +6036,13 @@ function CreateTab({
                         <button
                           type="button"
                           onClick={() => {
+                            if (!validateStep2()) return;
                             if (addedRanges.length === 0) {
                               setAddedRanges([
                                 { startSec: Math.round(rangeStart), endSec: Math.round(rangeEnd) },
                               ]);
                             }
-                            if (validateStep2()) setStep(3);
+                            setStep(3);
                           }}
                           className="mt-3 flex w-full items-center justify-center gap-2 rounded-full bg-[var(--surface-2)] py-3.5 font-[family-name:var(--font-display)] text-base font-extrabold active:scale-[0.985]"
                         >
@@ -7016,8 +7136,12 @@ function FixCaptionsEditor({
   };
 
   const exportClip = useMutation({
-    mutationFn: () =>
-      api.rerenderClip({
+    mutationFn: () => {
+      if (captionsOn && cues.every((c) => !c.text.trim()))
+        throw new Error("No caption lines yet. Tap Make captions or Add line, or turn captions off, then Export.");
+      if (audioMode !== "original" && cues.length === 0 && dubLines.length === 0)
+        throw new Error("Hindi/English voice needs spoken lines. Tap Make captions or Add line first, or choose Original audio.");
+      return api.rerenderClip({
         clipId: clip.id,
         captionTemplate,
         captionSettings: JSON.stringify(captionSettings),
@@ -7035,7 +7159,8 @@ function FixCaptionsEditor({
         hookStyle: hook.trim() ? "banner" : "none",
         hookTemplate: hook.trim() ? hookTemplate : null,
         hookSettings: hook.trim() ? JSON.stringify(hookSettings) : null,
-      }),
+      });
+    },
     onSuccess: (data) => {
       queryClient.invalidateQueries({ queryKey: ["clips"] });
       queryClient.invalidateQueries({ queryKey: ["jobs"] });
@@ -7134,9 +7259,11 @@ function FixCaptionsEditor({
                   fontSize: Math.max(11, Math.min(19, captionSettings.fontSize / 3.8)),
                   color: captionSettings.color,
                   backgroundColor: captionSettings.bg ? "rgba(0,0,0,0.72)" : undefined,
-                  WebkitTextStroke: captionSettings.bg
-                    ? undefined
-                    : `${Math.max(0.5, captionSettings.strokePct / 12)}px ${captionSettings.stroke}`,
+                  fontFamily: captionFontFamily(captionSettings.font),
+                  WebkitTextStroke:
+                    captionSettings.strokePct > 0
+                      ? `${Math.max(0.5, captionSettings.strokePct / 12)}px ${captionSettings.stroke}`
+                      : undefined,
                   paintOrder: "stroke fill",
                   textShadow: "none",
                 }}
@@ -7491,7 +7618,6 @@ function FixCaptionsEditor({
               mode={audioMode}
               onMode={(m) => {
                 setAudioMode(m);
-                rememberAudioChoice(m, audioSettings);
                 if (m !== dubScriptMode) {
                   setDubLines([]);
                   setDubAudioUrl(null);
@@ -7501,7 +7627,6 @@ function FixCaptionsEditor({
               settings={audioSettings}
               onSettings={(next) => {
                 setAudioSettings(next);
-                rememberAudioChoice(audioMode, next);
               }}
               normalize={normalizeAudio}
               onNormalize={setNormalizeAudio}
@@ -8021,7 +8146,6 @@ function ClipEditor({
               mode={audioMode}
               onMode={(m) => {
                 setAudioMode(m);
-                rememberAudioChoice(m, audioSettings);
                 if (m !== dubScriptMode) {
                   setDubLines([]);
                   setDubAudioUrl(null);
@@ -8031,7 +8155,6 @@ function ClipEditor({
               settings={audioSettings}
               onSettings={(next) => {
                 setAudioSettings(next);
-                rememberAudioChoice(audioMode, next);
               }}
               normalize={normalizeAudio}
               onNormalize={setNormalizeAudio}
@@ -8377,10 +8500,33 @@ function ClipCard({
     onError: () => showNotice("Caption could not be saved. Try again."),
   });
   const remove = useMutation({
-    mutationFn: () => api.deleteClip({ clipId: clip.id }),
-    onSuccess: () => {
+    mutationFn: async () => {
+      // Cancel any pending auto-save first, then delete the phone
+      // copy too — otherwise the merged My clips list resurrects
+      // the deleted clip as a phone-only card.
+      forgetClipPhoneSave(clip);
+      const names = new Set(
+        [clipFileName(clip), clipPhoneFileName(clip)].map((n) => n.toLowerCase()),
+      );
+      const phone = await listPhoneClips({ force: true }).catch(() => []);
+      let phoneFailed = false;
+      for (const p of phone) {
+        const match =
+          names.has(p.name.toLowerCase().replace(/\s*\(\d+\)(?=\.mp4$)/, "")) ||
+          (p.metadata?.name != null && names.has(p.metadata.name.toLowerCase()));
+        if (match && p.contentUri && !(await deletePhoneClip(p.contentUri)))
+          phoneFailed = true;
+      }
+      await api.deleteClip({ clipId: clip.id });
+      return { phoneFailed };
+    },
+    onSuccess: ({ phoneFailed }) => {
       invalidate();
-      showNotice("Clip deleted.");
+      showNotice(
+        phoneFailed
+          ? "Clip deleted from the server. The phone copy could not be deleted — remove it from Movies/clipkaro in your gallery."
+          : "Clip deleted.",
+      );
     },
     onError: () => showNotice("Delete failed. Try again."),
   });
@@ -9861,6 +10007,7 @@ function ClipsTab({
 
       {editingClip && (
         <ClipEditor
+          key={editingClip.id}
           clip={editingClip}
           onClose={() => setEditingClipId(null)}
           onProcess={onProcess}
@@ -9869,6 +10016,7 @@ function ClipsTab({
       )}
       {playingClip && (
         <ClipPlayer
+          key={playingClip.id}
           clip={playingClip}
           onClose={() => setPlayingClipId(null)}
           showNotice={showNotice}
@@ -9876,6 +10024,7 @@ function ClipsTab({
       )}
       {fixingClip && (
         <FixCaptionsEditor
+          key={fixingClip.id}
           clip={fixingClip}
           onClose={() => setFixingClipId(null)}
           onProcess={onProcess}
@@ -10146,7 +10295,10 @@ function TrendingTab({
             key={k}
             type="button"
             aria-pressed={kind === k}
-            onClick={() => setKind(k)}
+            onClick={() => {
+              setKind(k);
+              if (k !== "All" && k !== "Games") setGame("All games");
+            }}
             className={chip(kind === k)}
           >
             {k} ({kindCount(k)})
@@ -10334,6 +10486,7 @@ export function App() {
   const [jobFilter, setJobFilter] = useState<number | null>(null);
   const [prefill, setPrefill] = useState<{ url: string; nonce: number }>({ url: "", nonce: 0 });
   const [notice, setNotice] = useState<string | null>(null);
+  const [wakingSlow, setWakingSlow] = useState(false);
   const processingRef = useRef<Set<number>>(new Set());
   // Rendered parts are held here between steps and sent to joinClip.
   const partsRef = useRef<Map<number, string[]>>(new Map());
@@ -10393,6 +10546,17 @@ export function App() {
         ? 1000
         : false,
   });
+
+  // Wake banner on the first (Create) screen too: bundled UI opens
+  // instantly, but the sleeping server can take up to a minute.
+  useEffect(() => {
+    if (!clipsQuery.isPending && !jobsQuery.isPending) {
+      setWakingSlow(false);
+      return;
+    }
+    const t = setTimeout(() => setWakingSlow(true), 1500);
+    return () => clearTimeout(t);
+  }, [clipsQuery.isPending, jobsQuery.isPending]);
 
   const jobs = jobsQuery.data?.jobs ?? [];
   const clips = clipsQuery.data?.clips ?? [];
@@ -10551,6 +10715,7 @@ export function App() {
   ) => {
     let suggestionTried = false;
     let laneSpawned = false;
+    let busyStreak = 0;
     for (let i = 0; i < 500; i++) {
       const heldParts = [...partsRef.current.entries()].map(([cid, parts]) => ({
         clipId: cid,
@@ -10574,9 +10739,15 @@ export function App() {
       }
       if (!res) break;
       if (res.note.startsWith("busy:")) {
+        busyStreak += 1;
+        // Bounded: a permanently busy/terminal job must not spin
+        // this lane for 25 minutes. The stuck-job rescue (with its
+        // own cooldown) or the user's Retry restarts it.
+        if (busyStreak > 40) break;
         await new Promise((r) => setTimeout(r, 3000));
         continue;
       }
+      busyStreak = 0;
       if (res.partBase64 && res.clipId && res.partIndex >= 0) {
         const parts = partsRef.current.get(res.clipId) ?? [];
         parts[res.partIndex] = res.partBase64;
@@ -10650,11 +10821,15 @@ export function App() {
 
   // Stuck-job rescue: a queued job that never started, or a processing job
   // with no heartbeat for over 2.5 minutes, is resumed automatically.
+  const rescueAttemptRef = useRef<Map<number, { at: number; updatedAt: string }>>(new Map());
   useEffect(() => {
     for (const job of jobs) {
       if (job.status !== "queued" && job.status !== "processing") continue;
       const heartbeatAge = Date.now() - new Date(job.updatedAt).getTime();
       if (!job.startedAt || heartbeatAge > 60000) {
+        const last = rescueAttemptRef.current.get(job.id);
+        if (last && last.updatedAt === job.updatedAt && Date.now() - last.at < 120_000) continue;
+        rescueAttemptRef.current.set(job.id, { at: Date.now(), updatedAt: job.updatedAt });
         startProcessing(job.id, false);
       }
     }
@@ -10728,6 +10903,19 @@ export function App() {
           setTab("clips");
         }}
       />
+      {wakingSlow && tab !== "clips" && (
+        <div className="mx-auto w-full max-w-[560px] px-4 pt-2">
+          <div role="status" className="flex items-center gap-3 rounded-2xl border border-[var(--accent)]/30 bg-[var(--surface)] px-4 py-3">
+            <Loader2 className="h-5 w-5 shrink-0 animate-spin text-[var(--accent)]" aria-hidden />
+            <p className="text-sm font-semibold">
+              Waking server...
+              <span className="block text-xs font-semibold text-[var(--dim)]">
+                This can take up to a minute. You can paste your link now.
+              </span>
+            </p>
+          </div>
+        </div>
+      )}
       <main>
         {tab === "create" && (
           <CreateTab
