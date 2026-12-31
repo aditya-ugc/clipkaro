@@ -58,7 +58,9 @@ import {
   clipPhoneFileName,
   deletePhoneClip,
   getCachedPhoneClips,
+  isClipSavedOnPhone,
   listPhoneClips,
+  saveClipToPhoneNow,
   pingServerHealth,
   playPhoneClip,
   sharePhoneClip,
@@ -548,10 +550,85 @@ async function prepareClipFile(
 // first tap prepares the MP4 and tries the share sheet; if Android
 // blocked it (expired gesture), the button becomes "Tap to save MP4"
 // and the second tap shares the already-fetched file instantly.
+type PhoneSaveState = "saved" | "saving" | "unsaved" | "unavailable";
+
+function clipPhoneSaveArgs(clip: Clip) {
+  return {
+    id: clip.id,
+    videoUrl: clip.videoUrl,
+    title: clip.title,
+    hook: clip.hook,
+    startSec: clip.startSec,
+    endSec: clip.endSec,
+    layout: clip.layout,
+    captionTemplate: clip.captionTemplate,
+    audioMode: clip.audioMode,
+    sourceTitle: clip.sourceTitle,
+    createdAt: clip.createdAt,
+  };
+}
+
+// Shared Save-to-phone behaviour for the clip card and the player.
+// Native gallery copy first (Movies/clipkaro + metadata, survives a
+// server wipe): the button shows Saved on phone / Saving / Save to
+// phone from the real native status, polled while a copy is in
+// flight and re-checked on focus. Only when the native bridge is
+// unavailable (browser / old APK) or rejects does it fall back to
+// the fetch + share-sheet flow below.
 function useSaveClip(clip: Clip, showNotice: (msg: string) => void) {
   const [saving, setSaving] = useState<number | null>(null);
   const [readyFile, setReadyFile] = useState<File | null>(null);
+  const ready = clip.status === "ready" && !!clip.videoUrl;
+  const [phoneState, setPhoneState] = useState<PhoneSaveState>(() =>
+    ready && isClipSavedOnPhone(clip) ? "saved" : "unsaved",
+  );
+  // Re-check native status when the clip version changes, on focus,
+  // and every 4s until saved (auto-save included),
+  // so Saving flips to Saved on phone without a reopen.
+  useEffect(() => {
+    if (!ready) return;
+    const check = () => {
+      if (isClipSavedOnPhone(clip)) setPhoneState("saved");
+    };
+    check();
+    const onVisible = () => {
+      if (document.visibilityState === "visible") check();
+    };
+    window.addEventListener("focus", check);
+    document.addEventListener("visibilitychange", onVisible);
+    // Poll while not saved: the root auto-save may land the copy
+    // without this card ever entering "saving".
+    const timer =
+      phoneState !== "saved" ? setInterval(check, 4000) : null;
+    return () => {
+      window.removeEventListener("focus", check);
+      document.removeEventListener("visibilitychange", onVisible);
+      if (timer) clearInterval(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [clip.id, clip.videoUrl, ready, phoneState === "saved"]);
   const save = async () => {
+    if (phoneState === "saved") {
+      showNotice("Saved on phone in Movies/clipkaro.");
+      return;
+    }
+    if (!readyFile && ready) {
+      const status = saveClipToPhoneNow(clipPhoneSaveArgs(clip));
+      if (status === "saved") {
+        setPhoneState("saved");
+        showNotice("Saved on phone in Movies/clipkaro.");
+        return;
+      }
+      if (status === "started" || status === "queued") {
+        setPhoneState("saving");
+        showNotice("Saving to phone (Movies/clipkaro)...");
+        return;
+      }
+      // "unavailable" / "rejected" / "failed": fall through to the
+      // share-sheet flow so the user still gets the MP4.
+      if (status !== "unavailable") setPhoneState("unsaved");
+      else setPhoneState("unavailable");
+    }
     if (readyFile) {
       const result = await shareFileNow(readyFile);
       if (result === "shared") {
@@ -560,7 +637,6 @@ function useSaveClip(clip: Clip, showNotice: (msg: string) => void) {
       } else if (result === "cancelled") {
         showNotice("Save cancelled. The clip is still ready to save.");
       } else {
-        // Share sheet unavailable: real browser download of the bytes.
         downloadFileNow(readyFile);
         setReadyFile(null);
         showNotice("Clip download started. Check your Downloads folder.");
@@ -589,7 +665,7 @@ function useSaveClip(clip: Clip, showNotice: (msg: string) => void) {
       setSaving(null);
     }
   };
-  return { saving, readyFile, save };
+  return { saving, readyFile, save, phoneState };
 }
 
 // Link parsing — keep in sync with parseSourceUrl in server/src/actions.ts.
@@ -3786,6 +3862,15 @@ const EMPTY_PROBE: ProbeState = {
   frameSec: null,
 };
 
+// Honest preview progress stages (no fake %): what is happening
+// while the 360p preview segment is fetched/built, by elapsed time.
+function previewStageText(elapsed: number): string {
+  if (elapsed < 3) return "Checking for the preview";
+  if (elapsed < 10) return "Fetching 360p preview from your phone";
+  if (elapsed < 25) return "Still fetching preview — slow connection";
+  return "Preview is taking long — you can keep setting times";
+}
+
 function CreateTab({
   initialUrl,
   onCreated,
@@ -3845,6 +3930,17 @@ function CreateTab({
   const previewCacheRef = useRef<Map<string, string>>(new Map());
   const previewTokenRef = useRef(0);
   const previewRetryRef = useRef<Map<string, number>>(new Map());
+  // Real in-flight guards (state closures go stale between the
+  // typing prefetch and loadWindow 100ms later, which used to fire
+  // duplicate preview/layout/filmstrip requests competing for the
+  // phone extraction queue and the small server).
+  const previewInFlightRef = useRef<Set<string>>(new Set());
+  const previewStartedRef = useRef<Map<string, number>>(new Map());
+  const layoutFrameInFlightRef = useRef<Set<string>>(new Set());
+  const filmstripInFlightRef = useRef<
+    Map<string, Promise<{ atSec: number; base64: string }[] | null>>
+  >(new Map());
+  const probePreviewPrefetchRef = useRef<string>("");
   // Sharp real frame at the picked moment, for the layout boxes. This is
   // what the user adjusts GAME/CAM on — never the thumbnail, never a
   // blurry filmstrip thumb, never a frame from a different moment.
@@ -4219,7 +4315,8 @@ function CreateTab({
       setLayoutFrame({ key, url: hit, atSec, status: "ready" });
       return;
     }
-    if (!force && layoutFrame.key === key && layoutFrame.status === "loading") return;
+    if (!force && layoutFrameInFlightRef.current.has(key)) return;
+    layoutFrameInFlightRef.current.add(key);
     const token = ++layoutFrameTokenRef.current;
     setLayoutFrame((prev) => ({
       key,
@@ -4242,7 +4339,8 @@ function CreateTab({
       .catch(() => {
         if (layoutFrameTokenRef.current !== token) return;
         setLayoutFrame((prev) => ({ ...prev, key, status: "error" }));
-      });
+      })
+      .finally(() => layoutFrameInFlightRef.current.delete(key));
   };
 
   // Real preview loader: builds (or reuses) a playable MP4 of the first
@@ -4274,6 +4372,7 @@ function CreateTab({
       }
       return;
     }
+    if (!force && previewInFlightRef.current.has(key)) return;
     if (
       !force &&
       preview.key === key &&
@@ -4281,8 +4380,13 @@ function CreateTab({
     )
       return;
     if (force && preview.status === "error") previewRetryRef.current.delete(key);
+    previewInFlightRef.current.add(key);
     const token = ++previewTokenRef.current;
-    const started = Date.now();
+    // Elapsed counts from the first attempt for this moment, not
+    // from each retry, so the stage text stays honest.
+    if (!previewStartedRef.current.has(key))
+      previewStartedRef.current.set(key, Date.now());
+    const started = previewStartedRef.current.get(key)!;
     setPreview((p) => ({
       key, url: p.key === key ? p.url : null, status: "loading",
       error: null, startSec: s, endSec: e, elapsed: 0,
@@ -4301,20 +4405,23 @@ function CreateTab({
         if (previewTokenRef.current !== token) return;
         if (res.ok && res.videoUrl) {
           previewCacheRef.current.set(key, res.videoUrl);
+          previewStartedRef.current.delete(key);
           setPreview({
             key, url: res.videoUrl, status: "ready", error: null,
             startSec: s, endSec: res.previewEndSec, elapsed: 0,
           });
         } else {
           const retries = previewRetryRef.current.get(key) ?? 0;
-          if (retries < 3) {
+          if (retries < 2) {
             previewRetryRef.current.set(key, retries + 1);
             // Stay in Loading (phone re-extracts on retry); never
             // surface the server-blocking text when the phone path
-            // can still fetch the preview.
-            setTimeout(() => loadPreview(s, e, true), 1500 * (retries + 1));
+            // can still fetch the preview. Two retries with real
+            // backoff: more just re-queues extraction behind itself.
+            setTimeout(() => loadPreview(s, e, true), 3000 * (retries + 1));
             return;
           }
+          previewStartedRef.current.delete(key);
           setPreview({
             key, url: null, status: "error",
             error: "Preview could not load yet. Tap Retry preview — your phone will fetch it.",
@@ -4325,19 +4432,53 @@ function CreateTab({
       .catch(() => {
         if (previewTokenRef.current !== token) return;
         const retries = previewRetryRef.current.get(key) ?? 0;
-        if (retries < 3) {
+        if (retries < 2) {
           previewRetryRef.current.set(key, retries + 1);
-          setTimeout(() => loadPreview(s, e, true), 1500 * (retries + 1));
+          setTimeout(() => loadPreview(s, e, true), 3000 * (retries + 1));
           return;
         }
+        previewStartedRef.current.delete(key);
         setPreview({
           key, url: null, status: "error",
           error: "Preview could not load yet. Tap Retry preview — your phone will fetch it.",
           startSec: s, endSec: e, elapsed: 0,
         });
       })
-      .finally(() => clearInterval(timer));
+      .finally(() => {
+        clearInterval(timer);
+        previewInFlightRef.current.delete(key);
+      });
   };
+
+  // Prefetch the preview as soon as the link probe succeeds, while
+  // the user is still on Step 1: the 360p segment extraction + MP4
+  // build (the slow part) runs in the background and Step 2 opens
+  // with a playing preview instead of starting the wait there.
+  // Start = the link's t= moment if present, else 0 (the manual
+  // default). Once per link; never blocks the UI.
+  useEffect(() => {
+    if (file || isLive || !parsed.ok || probe.status !== "done") return;
+    const key = parsed.normalizedUrl;
+    if (probePreviewPrefetchRef.current === key) return;
+    probePreviewPrefetchRef.current = key;
+    const tMatch = key.match(/[?&#]t=([0-9hms]+)/);
+    let start = 0;
+    if (tMatch) {
+      const raw = tMatch[1]!;
+      if (/^\d+$/.test(raw)) start = Number(raw);
+      else {
+        const parts = raw.match(/(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?/);
+        if (parts)
+          start =
+            Number(parts[1] ?? 0) * 3600 +
+            Number(parts[2] ?? 0) * 60 +
+            Number(parts[3] ?? 0);
+      }
+    }
+    if (durationSec && start >= durationSec) start = 0;
+    loadPreview(start, start + 15);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [probe.status, isLive, file, parsed.ok ? parsed.normalizedUrl : "", durationSec]);
 
   // When the picked range settles, load its preview (debounced so dragging
   // the edges does not spam requests).
@@ -4385,15 +4526,7 @@ function CreateTab({
       loadLayoutFrame(ts);
       const winSec = windowMin * 60;
       const start = Math.max(0, Math.round(ts - winSec / 2));
-      const framesKey = `${parsed.normalizedUrl}|${start}|${winSec}`;
-      if (!framesCacheRef.current.has(framesKey)) {
-        void api
-          .getFilmstrip({ url: parsed.normalizedUrl, startSec: start, windowSec: winSec })
-          .then((res) => {
-            if (res.ok) framesCacheRef.current.set(framesKey, res.frames);
-          })
-          .catch(() => undefined);
-      }
+      void fetchFilmstrip(start, winSec);
     }, 350);
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -4601,6 +4734,33 @@ function CreateTab({
     setFormError(null);
   };
 
+  // One filmstrip request per window, shared by the typing prefetch
+  // and loadWindow (they used to race two identical requests).
+  const fetchFilmstrip = (
+    start: number,
+    winSec: number,
+  ): Promise<{ atSec: number; base64: string }[] | null> => {
+    if (!parsed.ok) return Promise.resolve(null);
+    const framesKey = `${parsed.normalizedUrl}|${start}|${winSec}`;
+    const cached = framesCacheRef.current.get(framesKey);
+    if (cached) return Promise.resolve(cached);
+    const inFlight = filmstripInFlightRef.current.get(framesKey);
+    if (inFlight) return inFlight;
+    const job = api
+      .getFilmstrip({ url: parsed.normalizedUrl, startSec: start, windowSec: winSec })
+      .then((res) => {
+        if (res.ok) {
+          framesCacheRef.current.set(framesKey, res.frames);
+          return res.frames;
+        }
+        return null;
+      })
+      .catch(() => null)
+      .finally(() => filmstripInFlightRef.current.delete(framesKey));
+    filmstripInFlightRef.current.set(framesKey, job);
+    return job;
+  };
+
   const loadWindow = async (
     centerSec: number,
     winMin: 5 | 10,
@@ -4633,22 +4793,13 @@ function CreateTab({
     setFramesLoading(true);
     setFramesError(null);
     try {
-      const res = await api.getFilmstrip({
-        url: parsed.normalizedUrl,
-        startSec: start,
-        windowSec: winSec,
-      });
-      if (res.ok) {
-        framesCacheRef.current.set(framesKey, res.frames);
-        setFrames(res.frames);
-      }
-      else {
+      const fetched = await fetchFilmstrip(start, winSec);
+      if (fetched) {
+        setFrames(fetched);
+      } else {
         setFrames([]);
-        setFramesError(res.error ?? "Preview frames could not be loaded. You can still set times below.");
+        setFramesError("Preview frames could not be loaded. You can still set times below.");
       }
-    } catch {
-      setFrames([]);
-      setFramesError("Preview frames timed out. You can still set the clip range below.");
     } finally {
       setFramesLoading(false);
     }
@@ -5171,7 +5322,7 @@ function CreateTab({
                           ) : (
                             <span className="inline-flex items-center gap-2 rounded-full bg-black/75 px-3 py-1.5 text-xs font-bold text-white">
                               <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
-                              Loading video preview{preview.elapsed > 1 ? ` · ${preview.elapsed}s` : "..."}
+                              {previewStageText(preview.elapsed)}{preview.elapsed > 1 ? ` · ${preview.elapsed}s` : "..."}
                             </span>
                           )}
                         </div>
@@ -5253,7 +5404,6 @@ function CreateTab({
                     </div>
                     <button
                       type="button"
-                      disabled={framesLoading}
                       onClick={() => {
                         const ts = parseTimeInput(momentText);
                         if (ts === null) {
@@ -5334,8 +5484,8 @@ function CreateTab({
                                 aria-live="polite"
                               >
                                 <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
-                                Loading preview{preview.elapsed > 1 ? ` · ${preview.elapsed}s` : "..."} ·{" "}
-                                {fmtTime(preview.startSec)} to {fmtTime(preview.endSec)}
+                                {previewStageText(preview.elapsed)}{preview.elapsed > 1 ? ` · ${preview.elapsed}s` : "..."} ·{" "}
+                                {fmtTime(preview.startSec)} to {fmtTime(preview.endSec)} · you can set times meanwhile
                               </span>
                               {preview.elapsed >= 10 && (
                                 <button
@@ -8112,7 +8262,7 @@ function ClipPlayer({
   showNotice: (msg: string) => void;
 }) {
   const title = clip.title ?? clip.hook ?? `Moment ${clip.slotIndex + 1}`;
-  const { saving, readyFile, save } = useSaveClip(clip, showNotice);
+  const { saving, readyFile, save, phoneState } = useSaveClip(clip, showNotice);
   return (
     <div className="fixed inset-0 z-[60] flex flex-col bg-black" role="dialog" aria-modal="true" aria-label={`Playing clip: ${title}`}>
       <div className="flex items-center justify-between gap-3 px-4 pb-2 pt-safe">
@@ -8154,6 +8304,16 @@ function ClipPlayer({
             <>
               <Loader2 className="h-5 w-5 animate-spin" aria-hidden />
               Preparing{saving > 0 ? ` ${saving}%` : "..."}
+            </>
+          ) : phoneState === "saved" ? (
+            <>
+              <Check className="h-5 w-5" aria-hidden />
+              Saved on phone
+            </>
+          ) : phoneState === "saving" ? (
+            <>
+              <Loader2 className="h-5 w-5 animate-spin" aria-hidden />
+              Saving to phone...
             </>
           ) : readyFile ? (
             <>
@@ -8202,7 +8362,7 @@ function ClipCard({
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
   const [confirmDelete, setConfirmDelete] = useState(false);
-  const { saving, readyFile, save } = useSaveClip(clip, showNotice);
+  const { saving, readyFile, save, phoneState } = useSaveClip(clip, showNotice);
   const invalidate = () => {
     queryClient.invalidateQueries({ queryKey: ["clips"] });
     queryClient.invalidateQueries({ queryKey: ["jobs"] });
@@ -8304,6 +8464,21 @@ function ClipCard({
                   ? "English voice"
                   : "Original audio"}
             </span>
+            {ready && phoneState === "saved" && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-[var(--teal)]/15 px-2 py-0.5 font-extrabold text-[var(--teal)]">
+                <Smartphone className="h-3.5 w-3.5" aria-hidden /> Saved on phone
+              </span>
+            )}
+            {ready && phoneState === "saving" && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-[var(--accent)]/15 px-2 py-0.5 font-extrabold text-[var(--accent)]">
+                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden /> Saving to phone...
+              </span>
+            )}
+            {ready && phoneState === "unsaved" && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-[var(--alert)]/10 px-2 py-0.5 font-extrabold text-[var(--alert)]">
+                <Smartphone className="h-3.5 w-3.5" aria-hidden /> Not saved on phone yet — tap Save
+              </span>
+            )}
           </p>
           {!ready && clip.stage && (
             <p className="mt-1.5 text-xs font-semibold text-[var(--teal)]">{clip.stage}</p>
@@ -8340,6 +8515,16 @@ function ClipCard({
               <>
                 <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
                 Preparing{saving > 0 ? ` ${saving}%` : "..."}
+              </>
+            ) : phoneState === "saved" ? (
+              <>
+                <Check className="h-4 w-4" aria-hidden />
+                Saved on phone
+              </>
+            ) : phoneState === "saving" ? (
+              <>
+                <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
+                Saving to phone...
               </>
             ) : readyFile ? (
               <>
@@ -9135,12 +9320,18 @@ function ClipsTab({
   // Phone gallery clips: cached/snapshot list renders instantly,
   // native list refreshes it; merged with server clips below.
   const [phoneClips, setPhoneClips] = useState<PhoneClip[]>(() => getCachedPhoneClips());
+  // Until the first native list lands, an empty phone list means
+  // "not checked yet", never "no clips" (no Welcome flash).
+  const [phoneLoading, setPhoneLoading] = useState(true);
   const [wakingSlow, setWakingSlow] = useState(false);
   useEffect(() => {
     let alive = true;
     const refresh = () => {
       void listPhoneClips({ force: true }).then((list) => {
-        if (alive) setPhoneClips(list);
+        if (alive) {
+          setPhoneClips(list);
+          setPhoneLoading(false);
+        }
       });
     };
     refresh();
@@ -9148,26 +9339,34 @@ function ClipsTab({
       if (document.visibilityState === "visible") refresh();
     };
     window.addEventListener("focus", refresh);
+    window.addEventListener("online", refresh);
     document.addEventListener("visibilitychange", onVisible);
     return () => {
       alive = false;
       window.removeEventListener("focus", refresh);
+      window.removeEventListener("online", refresh);
       document.removeEventListener("visibilitychange", onVisible);
     };
   }, []);
   // A clip that just became Ready auto-saves to the gallery in
   // api.ts; re-list phone clips shortly after so the merged view
   // (and dedupe) reflects the new copy without a reopen.
+  // Keyed by clip version (id + videoUrl): a re-render of the same
+  // clip is a new file to save/list, not the same signature.
   const readySignature = clips
     .filter((c) => c.status === "ready" && c.videoUrl)
-    .map((c) => c.id)
+    .map((c) => `${c.id}:${c.videoUrl}`)
     .join(",");
   useEffect(() => {
     if (!readySignature) return;
-    const t = setTimeout(() => {
-      void listPhoneClips({ force: true }).then(setPhoneClips);
-    }, 5000);
-    return () => clearTimeout(t);
+    // Auto-save copies can land well after 5s on slow net: re-list
+    // a few times so Saved/dedupe catches up without a reopen.
+    const timers = [4000, 12000, 30000].map((ms) =>
+      setTimeout(() => {
+        void listPhoneClips({ force: true }).then(setPhoneClips);
+      }, ms),
+    );
+    return () => timers.forEach(clearTimeout);
   }, [readySignature]);
   // Wake state: ping /health on open; banner only if listClips is
   // still pending after a short grace (no flash on a warm server).
@@ -9217,8 +9416,12 @@ function ClipsTab({
     name.toLowerCase().replace(/\s*\(\d+\)(?=\.mp4$)/, "");
   const serverFileNames = new Set<string>();
   for (const c of clips) {
+    // Only a Ready server clip may hide its phone copy. A queued /
+    // failed / video-less row must never dedupe away the only
+    // playable copy on the phone.
+    if (c.status !== "ready" || !c.videoUrl) continue;
     serverFileNames.add(normalizeFileName(clipFileName(c)));
-    if (c.videoUrl) serverFileNames.add(normalizeFileName(clipPhoneFileName(c)));
+    serverFileNames.add(normalizeFileName(clipPhoneFileName(c)));
   }
   const phoneOnly = phoneClips.filter(
     (p) =>
@@ -9226,7 +9429,10 @@ function ClipsTab({
       !(p.metadata?.name && serverFileNames.has(normalizeFileName(p.metadata.name))),
   );
   const phoneVisible =
-    jobFilter === null && (filter === "all" || filter === "ready") ? phoneOnly : [];
+    (filter === "all" || filter === "ready") &&
+    (jobFilter === null || visible.length === 0)
+      ? phoneOnly
+      : [];
   const totalClipCount = clips.length + phoneOnly.length;
   const phoneCards = phoneVisible.map((p) => (
     <PhoneClipCard
@@ -9521,9 +9727,9 @@ function ClipsTab({
             </button>
           )}
 
-          {clipsLoading && phoneVisible.length > 0 ? (
+          {(clipsLoading || phoneLoading) && phoneVisible.length > 0 ? (
             <div className="mt-5 space-y-3">{phoneCards}</div>
-          ) : clipsLoading ? (
+          ) : clipsLoading || (phoneLoading && visible.length === 0) ? (
             <div className="mt-5 space-y-3">
               {[0, 1, 2, 3].map((i) => (
                 <div key={i} className="shimmer h-32 rounded-2xl" aria-hidden />
@@ -9562,14 +9768,14 @@ function ClipsTab({
               <p className="text-xl font-semibold text-[var(--dim)]">
                 {jobFilter !== null
                   ? "Making your clips..."
-                  : totalClipCount === 0
+                  : totalClipCount === 0 && !clipsLoading && !phoneLoading
                     ? "Welcome to clipkaro"
                     : "Nothing in this filter."}
               </p>
               <p className="mt-1.5 max-w-xs text-base leading-relaxed text-[var(--dim)]">
                 {jobFilter !== null
                   ? "Your clips will appear here as soon as they are ready. Ready clips also save to your phone gallery (Movies/clipkaro)."
-                  : totalClipCount === 0
+                  : totalClipCount === 0 && !clipsLoading && !phoneLoading
                     ? "Paste a YouTube, Twitch or Kick link on the Create tab and your 9:16 clips will show up here — only on this device. Ready clips save to your phone gallery too."
                     : "Choose another filter or make a new clip."}
               </p>
@@ -10195,6 +10401,62 @@ export function App() {
   const attentionCount = clips.filter(
     (c) => c.status === "needs_attention" || c.status === "failed",
   ).length;
+
+  // Auto-save EVERY Ready clip to the phone gallery, from the root
+  // (not only when its card is on screen / a filter shows it), as
+  // soon as listClips reports it Ready and again on open / focus /
+  // online until the native status says saved. saveClipToPhoneNow
+  // also persists the clip metadata. Native + api.ts dedupe and
+  // retry underneath; here each version is attempted at most once
+  // per 20s and a backfill burst is staggered so 6 clips do not
+  // hit the radio at once. No-op without the native bridge.
+  const autoSaveAttemptRef = useRef<Map<string, number>>(new Map());
+  const clipsForSaveRef = useRef<Clip[]>([]);
+  clipsForSaveRef.current = clips;
+  const readySaveSignature = clips
+    .filter((c) => c.status === "ready" && c.videoUrl)
+    .map((c) => `${c.id}:${c.videoUrl}`)
+    .join(",");
+  useEffect(() => {
+    const attemptAll = () => {
+      const ready = clipsForSaveRef.current.filter(
+        (c) => c.status === "ready" && c.videoUrl,
+      );
+      let stagger = 0;
+      for (const clip of ready) {
+        const key = `${clip.id}:${clip.videoUrl}`;
+        const last = autoSaveAttemptRef.current.get(key) ?? 0;
+        if (Date.now() - last < 20_000) continue;
+        // Already saved and already attempted this session (the
+        // first attempt also persisted metadata): do not re-trigger
+        // the native copy on every focus.
+        if (last > 0 && isClipSavedOnPhone(clip)) continue;
+        autoSaveAttemptRef.current.set(key, Date.now());
+        const delay = Math.min(stagger * 700, 7000);
+        stagger += 1;
+        setTimeout(() => {
+          try {
+            saveClipToPhoneNow(clipPhoneSaveArgs(clip));
+          } catch {
+            // Native save is best-effort here; the card still shows
+            // its real Saved / Saving / Save state for a manual tap.
+          }
+        }, delay);
+      }
+    };
+    attemptAll();
+    const onVisible = () => {
+      if (document.visibilityState === "visible") attemptAll();
+    };
+    window.addEventListener("focus", attemptAll);
+    window.addEventListener("online", attemptAll);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      window.removeEventListener("focus", attemptAll);
+      window.removeEventListener("online", attemptAll);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [readySaveSignature]);
 
   // Step-machine driver: each processStep call does one unit of work
   // (analyze the link, or download+render one part) inside the action time

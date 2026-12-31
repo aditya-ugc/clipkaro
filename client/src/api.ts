@@ -7,6 +7,17 @@
 // The server scopes jobs, clips and templates to that ID, so each user
 // only ever sees their own clips. Clearing app data starts a fresh library.
 //
+// Bundled-UI glue (APK v2.1+): the APK ships this client in its
+// assets and serves it from the virtual origin https://clipkaro.local/
+// (MainActivity.shouldInterceptRequest), injecting
+// window.__CLIPKARO_API__ = the hosted server origin into index.html
+// before any page script runs. The Render wake page can therefore
+// never be the app's first screen; only API calls wait for the wake.
+// API_BASE is "" in a plain browser (same-origin relative fetches,
+// exactly as before) and the server origin in the bundled APK, where
+// every fetch/upload/blob URL below is pinned to it (server CORS
+// allows the clipkaro.local origin).
+//
 // Phone-segment glue (APK only, UI unchanged): YouTube bot-blocks video
 // download from the server's datacenter IP, but not from the phone. When
 // the native bridge (window.ClipkaroNative, injected by the APK) exists,
@@ -80,7 +91,119 @@ export function getDeviceId(): string {
   }
 }
 
-const rawApi = createActionClient<typeof Actions>();
+declare global {
+  interface Window {
+    // Injected by the APK into the bundled index.html (see header).
+    __CLIPKARO_API__?: string;
+  }
+}
+
+export const API_BASE: string = (
+  typeof window !== "undefined" ? window.__CLIPKARO_API__ ?? "" : ""
+).replace(/\/+$/, "");
+
+/** "./health" same-origin in a browser; "<API_BASE>/health" bundled. */
+function apiUrl(path: string): string {
+  const clean = path.replace(/^\.?\//, "");
+  return API_BASE ? `${API_BASE}/${clean}` : `./${clean}`;
+}
+
+/** Origin native uploads (phone-segment/phone-tts) must POST to. */
+function uploadBase(): string {
+  return API_BASE || window.location.origin;
+}
+
+// Server blob URLs are built from the request origin, so bundled
+// they already point at the API host; pin any /blobs/ URL in an
+// action result to API_BASE anyway (proxy http:// origins, relative
+// paths, snapshots saved under an older origin) so <video> playback,
+// App.tsx fetchFile downloads and the native auto-save host check
+// all see the one real server origin, never clipkaro.local.
+function rewriteServerUrls(value: unknown, depth = 0): unknown {
+  if (!API_BASE || depth > 8 || value === null) return value;
+  if (typeof value === "string") {
+    const m = value.match(
+      /^(?:https?:\/\/[^/]+)?\.?\/(blobs\/[^\s]*)$/,
+    );
+    return m ? `${API_BASE}/${m[1]}` : value;
+  }
+  if (Array.isArray(value))
+    return value.map((v) => rewriteServerUrls(v, depth + 1));
+  if (typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>))
+      out[k] = rewriteServerUrls(v, depth + 1);
+    return out;
+  }
+  return value;
+}
+
+// Action transport. Same wire contract as the space-sdk shim
+// (POST {action,args} JSON; 200 body is the response, {result}
+// envelope unwrapped, lone {error} thrown, non-2xx throws its
+// error message) but addressed through apiUrl() so the bundled
+// APK posts cross-origin to the hosted server instead of
+// clipkaro.local/actions. One code path for browser + bundled.
+async function callActionTransport(
+  action: string,
+  args: unknown,
+): Promise<unknown> {
+  let res: Response;
+  try {
+    res = await fetch(apiUrl("actions"), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ action, args: args ?? {} }),
+    });
+  } catch (e) {
+    throw new Error(
+      e instanceof Error
+        ? e.message
+        : "Network error. Check your connection and try again.",
+    );
+  }
+  const text = await res.text();
+  let body: unknown = null;
+  if (text) {
+    try {
+      body = JSON.parse(text);
+    } catch {
+      body = null;
+    }
+  }
+  if (!res.ok) {
+    const msg =
+      body &&
+      typeof body === "object" &&
+      "error" in body &&
+      typeof (body as { error: unknown }).error === "string"
+        ? (body as { error: string }).error
+        : `Request failed (${res.status}). Please try again.`;
+    throw new Error(msg);
+  }
+  if (body && typeof body === "object") {
+    const keys = Object.keys(body as Record<string, unknown>);
+    if (keys.length === 1 && keys[0] === "result")
+      return rewriteServerUrls((body as { result: unknown }).result);
+    if (
+      keys.length === 1 &&
+      keys[0] === "error" &&
+      typeof (body as { error: unknown }).error === "string"
+    )
+      throw new Error((body as { error: string }).error);
+  }
+  return rewriteServerUrls(body);
+}
+
+const rawApi = new Proxy(
+  {},
+  {
+    get(_target, prop) {
+      if (typeof prop !== "string" || prop === "then") return undefined;
+      return (args: unknown = {}) => callActionTransport(prop, args);
+    },
+  },
+) as ReturnType<typeof createActionClient<typeof Actions>>;
 
 type AnyAction = (args: Record<string, unknown>) => Promise<unknown>;
 
@@ -157,7 +280,7 @@ declare global {
 
 function reportDebug(data: Record<string, unknown>): void {
   try {
-    void fetch("./phone-debug", {
+    void fetch(apiUrl("phone-debug"), {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ source: "api", ...data }),
@@ -397,7 +520,7 @@ function serverHasSegment(range: ExtractRange): Promise<HaveState> {
   const job = limitHaveCheck(async (): Promise<HaveState> => {
     try {
       const res = await fetch(
-        `./phone-segment?videoId=${range.videoId}&start=${range.start}&end=${range.end}&height=${range.height}&deviceId=${encodeURIComponent(getDeviceId())}`,
+        `${apiUrl("phone-segment")}?videoId=${range.videoId}&start=${range.start}&end=${range.end}&height=${range.height}&deviceId=${encodeURIComponent(getDeviceId())}`,
         { signal: AbortSignal.timeout(8000) },
       );
       if (!res.ok) return "unknown";
@@ -526,7 +649,7 @@ function extractOnPhone(
           range.end,
           height,
           getDeviceId(),
-          window.location.origin,
+          uploadBase(),
           callbackId,
         );
       } catch {
@@ -697,7 +820,7 @@ function serverHasPhoneTts(hash: string): Promise<HaveState> {
   const job = limitHaveCheck(async (): Promise<HaveState> => {
     try {
       const res = await fetch(
-        `./phone-tts?deviceId=${encodeURIComponent(getDeviceId())}&hash=${hash}`,
+        `${apiUrl("phone-tts")}?deviceId=${encodeURIComponent(getDeviceId())}&hash=${hash}`,
         { signal: AbortSignal.timeout(8000) },
       );
       if (!res.ok) return "unknown";
@@ -756,7 +879,7 @@ function synthesizeOnPhone(
         lang,
         gender,
         getDeviceId(),
-        window.location.origin,
+        uploadBase(),
         callbackId,
       );
     } catch (e) {
@@ -1375,7 +1498,7 @@ try {
 // the wake sooner -- free-tier sleep itself remains.
 function pingHealth(timeoutMs = 90_000): Promise<boolean> {
   try {
-    return fetch("./health", { signal: AbortSignal.timeout(timeoutMs) })
+    return fetch(apiUrl("health"), { signal: AbortSignal.timeout(timeoutMs) })
       .then((r) => r.ok)
       .catch(() => false);
   } catch {
@@ -1519,12 +1642,15 @@ function clipAutoSaveFileName(clip: ReadyClipLike, clipKey: string): string {
 // proxy can come back http:// or with a different host than the
 // page actually loaded from — every such save was silently
 // rejected. Blob paths are same-server by construction, so pin
-// them to the page origin (the host the WebView really reached).
+// them to the API origin (the host the WebView really reached).
 function normalizeClipUrl(url: string): string {
   try {
-    const parsed = new URL(url, window.location.origin);
+    // Bundled APK: pin to API_BASE, never the clipkaro.local page
+    // origin (the native save host check would reject it).
+    const base = uploadBase();
+    const parsed = new URL(url, `${base}/`);
     if (parsed.pathname.startsWith("/blobs/"))
-      return `${window.location.origin}${parsed.pathname}${parsed.search}`;
+      return `${base}${parsed.pathname}${parsed.search}`;
     return parsed.toString();
   } catch {
     return url;
@@ -1822,7 +1948,7 @@ try {
           "a[href]",
         ) as HTMLAnchorElement | null;
         if (!anchor) return;
-        const parsed = new URL(anchor.href, window.location.origin);
+        const parsed = new URL(anchor.href, `${uploadBase()}/`);
         const downloadName = anchor.getAttribute("download") ?? "";
         const isMp4 =
           parsed.pathname.toLowerCase().endsWith(".mp4") ||
@@ -2593,7 +2719,7 @@ function loadSnapshot(action: string): unknown | null {
     const parsed = JSON.parse(raw) as { at?: number; result?: unknown };
     if (!parsed.result || Date.now() - (parsed.at ?? 0) > 7 * 24 * 3600_000)
       return null;
-    return parsed.result;
+    return rewriteServerUrls(parsed.result);
   } catch {
     return null;
   }
