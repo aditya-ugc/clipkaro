@@ -787,8 +787,8 @@ async function spawnTask(
 // processStep -> joinClip -> next clip server-side with NO sleep
 // between steps. The per-job step lock (dispatch) keeps the client
 // lane and this driver from ever doing the same unit twice; heavy
-// ffmpeg work still serializes in runHeavy. Upload jobs are left
-// to the client lane (their source bytes live on the phone).
+// ffmpeg work still serializes in runHeavy. Upload jobs drive
+// here too, from the source bytes stored at createUploadJob.
 //
 // Two waits are NOT artificial sleeps and stay:
 //  - phone segment: rendering before the APK upload lands only
@@ -1056,7 +1056,22 @@ async function driveJobContinuous(
   const initial = await jobAndClips(jobId);
   if (!initial) return;
   if (initial.job.deviceId !== deviceId) return;
-  if (initial.job.platform === "upload") return; // client lane owns uploads
+  // Upload jobs drive here too: the source bytes are stored
+  // server-side at createUploadJob, so fetch them once via
+  // getUploadBase64 and hand them to every processStep. (This
+  // used to return early — "client lane owns uploads" — so an
+  // upload job whose app closed / server restarted sat in Making
+  // forever, then failed "upload again" despite the stored file.
+  // actions.processStep also recovers from the blob as fallback.)
+  let uploadSourceBase64: string | undefined;
+  if (initial.job.platform === "upload" && initial.job.accessToken) {
+    const up = (await dispatch(
+      "getUploadBase64",
+      { jobId, accessToken: initial.job.accessToken },
+      PUBLIC_BASE_URL || `http://127.0.0.1:${PORT}`,
+    ).catch(() => null)) as { ok?: boolean; videoBase64?: string | null } | null;
+    if (up?.ok && up.videoBase64) uploadSourceBase64 = up.videoBase64;
+  }
   const graced = new Set<string>();
   const captionsState = { done: false };
   let focus = focusClipId;
@@ -1081,6 +1096,7 @@ async function driveJobContinuous(
         deviceId,
         jobId,
         ...(focus ? { clipId: focus, heldParts: [{ clipId: focus, count: 99 }] } : {}),
+        ...(uploadSourceBase64 ? { sourceBase64: uploadSourceBase64 } : {}),
       },
       origin,
     ).catch((e) => {
@@ -1125,7 +1141,9 @@ function maybeKickJobDriver(action: string, rawArgs: unknown, result: unknown) {
     const deviceId = typeof a.deviceId === "string" ? a.deviceId : "";
     if (!deviceId) return;
     if (
-      (action === "createJob" || action === "duplicateJob") &&
+      (action === "createJob" ||
+        action === "createUploadJob" ||
+        action === "duplicateJob") &&
       r.ok === true &&
       typeof r.jobId === "number"
     )
@@ -2093,7 +2111,7 @@ async function handleRequest(req: Request): Promise<Response> {
         return json({
           ok: true,
           service: "clipkaro",
-          version: "phone-segment-v13",
+          version: "phone-segment-v14",
           phoneLibrary: true,
           phoneCaptions: true,
           phoneTts: true,
@@ -2181,8 +2199,8 @@ async function resumeStuckJobs(): Promise<void> {
     if (stuck.length === 0) return;
     console.log(`[resume] ${stuck.length} stuck job(s) after boot: ${stuck.map((j) => j.id).join(",")}`);
     // The continuous driver chains steps with no poll sleep and
-    // waits lock-free for phone uploads; upload jobs are skipped
-    // there (client lane owns their source bytes).
+    // waits lock-free for phone uploads; upload jobs resume from
+    // their stored source bytes.
     for (const job of stuck) kickJobDriver(job.id, job.device_id);
   } catch (e) {
     console.error("[resume] failed:", (e as Error).message);
