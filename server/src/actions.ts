@@ -36,8 +36,12 @@ const captionTemplateSchema = z.enum(CAPTION_TEMPLATES);
 // nobody. accessToken is the separate secret given only to the
 // background render agent for its saveClipResult callback.
 const authShape = {
-  deviceId: z.string().trim().min(8).max(80).optional(),
-  accessToken: z.string().trim().min(8).max(80).optional(),
+  // min(1), not min(8): a short/garbled deviceId must reach
+  // validDeviceId() and get an empty/not-found answer, not a zod
+  // 400 that breaks listClips/listJobs polling in the client.
+  // validDeviceId still enforces the real 8-80 char shape.
+  deviceId: z.string().trim().min(1).max(80).optional(),
+  accessToken: z.string().trim().min(1).max(80).optional(),
 };
 
 function validDeviceId(value: string | undefined): string | null {
@@ -3417,14 +3421,19 @@ async function clipStep(
               // lines — except auto+dub, where cuesUsed are dub
               // lines and persisting them would make a later
               // Original render burn the dub script as captions.
+              // Explicit captionLang: cuesUsed are the CONVERTED
+              // lines that actually burned (English/Hinglish/Hindi
+              // pure script). Persist them over the source-script
+              // cues analyze stored, or Fix captions + the .srt
+              // download show Hindi for an English/Hinglish clip.
+              // Auto+original burns source cues, same thing.
+              // Auto+dub keeps the old guard (cuesUsed = dub lines).
               captionCues:
-                !clip.captionCues &&
                 (res.cuesUsed?.length ?? 0) > 0 &&
                 (audio.mode === "original" || captionLang !== "auto")
                   ? JSON.stringify(res.cuesUsed)
                   : clip.captionCues,
               captionText:
-                !clip.captionText &&
                 (res.cuesUsed?.length ?? 0) > 0 &&
                 (audio.mode === "original" || captionLang !== "auto")
                   ? res.cuesUsed!.map((c) => c.text).join("\n")
@@ -3673,6 +3682,16 @@ async function clipStep(
     .set({
       partsDone: doneThrough,
       partPaths: JSON.stringify(storedKeys),
+      // Same burned-cues persistence as the whole-clip path: the
+      // join step has no cuesUsed, so store the converted burn
+      // cues here or Fix captions/.srt keep the source script.
+      ...(burnCues.length > 0 &&
+      (audio.mode === "original" || captionLang !== "auto")
+        ? {
+            captionCues: JSON.stringify(burnCues),
+            captionText: burnCues.map((c) => c.text).join("\n"),
+          }
+        : {}),
       stage: doneThrough >= partCount ? "Joining parts" : `Rendered ${doneThrough} of ${partCount} parts`,
       updatedAt: new Date(),
     })
@@ -3890,6 +3909,19 @@ async function processStepInternal(
       .where(eq(schema.jobs.id, jobId));
     job = { ...job, status: "processing", startedAt: job.startedAt ?? new Date() };
     ctx.invalidateQueries();
+  }
+
+  // Upload jobs: the source bytes are already stored server-side
+  // (sourceBlobKey at createUploadJob). Recover them here when the
+  // driving lane does not resend sourceBase64 — app reopened,
+  // server restarted, or the background driver — instead of
+  // terminally failing the clip with "upload again" while the
+  // server is literally holding the file.
+  if (job.platform === "upload" && !sourceBase64 && job.sourceBlobKey) {
+    const bytes = await fetchBlobBytes(ctx, job.sourceBlobKey).catch(
+      () => null,
+    );
+    if (bytes && bytes.length > 0) sourceBase64 = encodeBase64(bytes);
   }
 
   if (!job.analyzed) return analyzeStep(ctx, job, sourceBase64);
