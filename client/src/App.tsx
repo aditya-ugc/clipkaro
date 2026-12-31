@@ -6542,12 +6542,12 @@ function CreateTab({
                 </div>
                 <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
                   {captionLang === "english"
-                    ? "For English speech. Other languages may get no captions."
+                    ? "Pure English captions, converted from the video's own caption track."
                     : captionLang === "hindi"
-                      ? "Hindi words in Devanagari, from the video's own caption track."
+                      ? "Pure Hindi captions in Devanagari, converted from the video's own caption track."
                       : captionLang === "hinglish"
-                        ? "Hindi speech written in Roman letters, when the video has that caption track."
-                        : "Recommended. Uses the video's own captions, Hindi first, then English."}
+                        ? "Hindi speech written in Roman letters only, converted from the video's own caption track."
+                        : "Recommended. Uses the video's own captions as they are, Hindi first, then English."}
                 </p>
                 <p className="mb-2 mt-4 text-sm font-bold">Caption style</p>
                 <StyleRow
@@ -7042,7 +7042,16 @@ function FixCaptionsEditor({
   const [future, setFuture] = useState<CueLine[][]>([]);
   const [playhead, setPlayhead] = useState(0);
   const [playing, setPlaying] = useState(false);
-  const [lang, setLang] = useState<"auto" | "english" | "hindi" | "hinglish">("auto");
+  // Start in the language this clip was made with, not Auto:
+  // Export below sends it back, so picking Hinglish here and
+  // exporting without Make captions still burns Roman Hinglish.
+  const [lang, setLang] = useState<"auto" | "english" | "hindi" | "hinglish">(
+    clip.captionLang === "english" ||
+      clip.captionLang === "hindi" ||
+      clip.captionLang === "hinglish"
+      ? clip.captionLang
+      : "auto",
+  );
   const [making, setMaking] = useState(false);
   const [makeNote, setMakeNote] = useState<string | null>(null);
   const [find, setFind] = useState("");
@@ -7148,6 +7157,7 @@ function FixCaptionsEditor({
         captionText: cues.map((c) => c.text).join("\n"),
         captionCues: JSON.stringify(cues),
         captionsOn,
+        captionLang: lang,
         audioMode,
         audioSettings: JSON.stringify(audioSettings),
         normalizeAudio,
