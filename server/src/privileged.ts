@@ -754,13 +754,17 @@ function formatForQuality(quality: "data" | "fast" | "hd" | "preview"): string {
   // Prefer H.264: AV1/VP9 googlevideo URLs return 403 to ffmpeg and decode
   // slowly; H.264 segment URLs work and render fast.
   const cap = quality === "hd" ? 1080 : quality === "fast" ? 720 : quality === "preview" ? 240 : 480;
+  // Multi-audio videos: ba alone can grab a dubbed track (English
+  // auto-dub on a Hindi video, 2026-12-31). Prefer the original
+  // track (yt-dlp puts "original" in format_note), fall back to
+  // plain ba for single-track videos.
   if (quality === "preview")
-    return `bv*[height<=240][vcodec^=avc1]+worstaudio[ext=m4a]/bv*[height<=240][vcodec^=avc1]+ba[ext=m4a]/b[height<=240][vcodec^=avc1]/b[height<=360][vcodec^=avc1]/b[height<=360]/worst`;
+    return `bv*[height<=240][vcodec^=avc1]+worstaudio[format_note*=original][ext=m4a]/bv*[height<=240][vcodec^=avc1]+worstaudio[ext=m4a]/bv*[height<=240][vcodec^=avc1]+ba[ext=m4a]/b[height<=240][vcodec^=avc1]/b[height<=360][vcodec^=avc1]/b[height<=360]/worst`;
   // Capped combined formats MUST come before any uncapped fallback:
   // Kick (and some Twitch) HLS has no audio-only format, so bv+ba
   // fails there and an uncapped b[ext=mp4] used to grab 1080p60 for
   // Fast quality and even for 240p previews (measured 2026-12-30).
-  return `bv*[height<=${cap}][vcodec^=avc1]+ba[ext=m4a]/bv*[height<=${cap}][vcodec^=avc1]+ba/b[height<=${cap}][vcodec^=avc1]/b[height<=${cap}]/bv*[vcodec^=avc1]+ba/b[ext=mp4][vcodec^=avc1]/b`;
+  return `bv*[height<=${cap}][vcodec^=avc1]+ba[format_note*=original][ext=m4a]/bv*[height<=${cap}][vcodec^=avc1]+ba[ext=m4a]/bv*[height<=${cap}][vcodec^=avc1]+ba/b[height<=${cap}][vcodec^=avc1]/b[height<=${cap}]/bv*[vcodec^=avc1]+ba[format_note*=original]/bv*[vcodec^=avc1]+ba/b[ext=mp4][vcodec^=avc1]/b`;
 }
 
 
