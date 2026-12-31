@@ -101,6 +101,14 @@ export const clipEngine = definePrivilegedContracts({
       captionTemplate: z.string(),
       captionSettings: z.string(),
       cues: z.array(z.object({ start: z.number(), end: z.number(), text: z.string() })),
+      // Exact caption language (auto/english/hindi/hinglish) and
+      // audio mode (original/hindi/english) chosen by the user.
+      // Actions converts cues before sending; the render engine
+      // re-checks both as a last line of defence: Original never
+      // mixes a dub, and explicit caption languages never burn
+      // wrong-script raw phone cues.
+      captionLang: z.string().optional(),
+      audioMode: z.string().optional(),
       // True when the user explicitly cleared every caption line in
       // Fix captions: render must not resurrect phone-uploaded cues.
       noCaptionFallback: z.boolean().optional(),
@@ -1574,17 +1582,24 @@ async function cuesFromWatchInfo(
   langPref = "auto",
 ): Promise<{ cues: Cue[]; lang: string | null }> {
   if (!info || info.captionTracks.length === 0) return { cues: [], lang: null };
+  // Track preference by exact caption language. Hinglish needs the
+  // Hindi source track first (actions Roman-transliterates it);
+  // the old fall-through picked Hindi and burned it as Devanagari,
+  // or English and burned English. Auto prefers the original
+  // speech-recognition (asr) track in either language over a
+  // translated standard track.
   const pref =
     langPref === "english"
       ? ["en", "hi"]
-      : langPref === "hindi"
-        ? ["hi", "en"]
-        : ["hi", "en"];
-  const ordered = [...info.captionTracks].sort((a, b) => {
-    const ai = pref.indexOf(a.languageCode ?? "");
-    const bi = pref.indexOf(b.languageCode ?? "");
-    return (ai < 0 ? 9 : ai) - (bi < 0 ? 9 : bi);
-  });
+      : ["hi", "en"]; // hindi, hinglish, auto
+  const score = (t: { languageCode?: string; kind?: string }) => {
+    const langIdx = pref.indexOf((t.languageCode ?? "").split("-")[0]!);
+    const langScore = langIdx < 0 ? 9 : langIdx * 2;
+    const asrBonus = t.kind === "asr" ? 0 : 1;
+    // Auto: original track wins over language preference.
+    return langPref === "auto" ? asrBonus * 10 + langScore : langScore + asrBonus;
+  };
+  const ordered = [...info.captionTracks].sort((a, b) => score(a) - score(b));
   for (const track of ordered.slice(0, 2)) {
     if (!track.baseUrl) continue;
     const raw = await fetchTextCapped(withCaptionFmt(track.baseUrl, "json3"), 3000, {
@@ -1973,7 +1988,7 @@ async function fetchCues(
       : langPref === "hindi"
         ? ["hi-orig", "hi", "hi-IN", "en-orig", "en", "en-IN"]
         : langPref === "hinglish"
-          ? ["en-orig", "en", "en-IN", "hi-orig", "hi", "hi-IN"]
+          ? ["hi-orig", "hi", "hi-IN", "en-orig", "en", "en-IN"]
           : ["hi-orig", "en-orig", "hi", "en", "hi-IN", "en-IN", "en-US", "en-GB"];
   interface Candidate { lang: string; url: string; ext: string }
   const candidates: Candidate[] = [];
@@ -4582,6 +4597,108 @@ async function synthDubLine(opts: {
   return { error: errors.join(" | ").slice(0, 400) };
 }
 
+
+// ---------- caption script guard (last line of defence) ----------
+// Actions converts cues to the exact captionLang before render;
+// this guard only strips script leakage at burn time so a stale or
+// fallback cue can never burn Devanagari for hinglish/english, or
+// Latin words for hindi. Keep in sync with the full engine in
+// actions.ts (which owns proper Hinglish spelling/translation).
+const GUARD_CONS: Record<string, string> = {
+  "क": "k", "ख": "kh", "ग": "g", "घ": "gh", "ङ": "ng", "च": "ch",
+  "छ": "chh", "ज": "j", "झ": "jh", "ञ": "ny", "ट": "t", "ठ": "th",
+  "ड": "d", "ढ": "dh", "ण": "n", "त": "t", "थ": "th", "द": "d",
+  "ध": "dh", "न": "n", "प": "p", "फ": "ph", "ब": "b", "भ": "bh",
+  "म": "m", "य": "y", "र": "r", "ल": "l", "व": "v", "श": "sh",
+  "ष": "sh", "स": "s", "ह": "h", "क़": "q", "ख़": "kh", "ग़": "g",
+  "ज़": "z", "ड़": "d", "ढ़": "dh", "फ़": "f",
+};
+const GUARD_VOWEL: Record<string, string> = {
+  "अ": "a", "आ": "aa", "इ": "i", "ई": "ee", "उ": "u", "ऊ": "oo",
+  "ऋ": "ri", "ए": "e", "ऐ": "ai", "ओ": "o", "औ": "au", "ऑ": "o",
+};
+const GUARD_MATRA: Record<string, string> = {
+  "ा": "aa", "ि": "i", "ी": "ee", "ु": "u", "ू": "oo", "ृ": "ri",
+  "े": "e", "ै": "ai", "ो": "o", "ौ": "au", "ॉ": "o", "ॅ": "e",
+};
+const GUARD_OVERRIDES: Record<string, string> = {
+  "है": "hai", "हैं": "hain", "नहीं": "nahi", "मैं": "main", "में": "mein",
+  "भाई": "bhai", "यार": "yaar", "वाला": "wala", "वाली": "wali",
+  "क्या": "kya", "क्यों": "kyun", "अच्छा": "accha", "ठीक": "theek",
+  "बहुत": "bahut", "सीन": "scene", "मुझे": "mujhe", "ये": "ye",
+  "वो": "wo", "और": "aur", "भी": "bhi", "तो": "toh", "जल्दी": "jaldi",
+};
+function guardDevaToRoman(text: string): string {
+  return text.replace(/[\u0900-\u097F]+/g, (run) => {
+    if (GUARD_OVERRIDES[run]) return GUARD_OVERRIDES[run]!;
+    const chars = [...run];
+    // Aksharas with schwa flags, same deletion rules as actions.ts:
+    // final inherent "a" drops, medial schwa drops before an
+    // explicit-vowel syllable, final aa/ee/oo shorten.
+    const ak: { roman: string; schwa: boolean; cons: boolean }[] = [];
+    for (let i = 0; i < chars.length; i++) {
+      const ch = chars[i]!;
+      if (GUARD_VOWEL[ch]) { ak.push({ roman: GUARD_VOWEL[ch]!, schwa: false, cons: false }); continue; }
+      let cons = ch;
+      if (chars[i + 1] === "\u093C") { cons = ch + "\u093C"; i += 1; }
+      const base = GUARD_CONS[cons] ?? GUARD_CONS[ch];
+      if (base === undefined) {
+        if (ch === "ं" || ch === "ँ") { const prev = ak[ak.length - 1]; if (prev) prev.roman += "n"; }
+        else if (ch === "ः") { const prev = ak[ak.length - 1]; if (prev) prev.roman += "h"; }
+        else if (ch === "।" || ch === "॥") ak.push({ roman: ".", schwa: false, cons: false });
+        else if (/[०-९]/.test(ch)) ak.push({ roman: String("०१२३४५६७८९".indexOf(ch)), schwa: false, cons: false });
+        continue;
+      }
+      const next = chars[i + 1];
+      if (next === "्") { ak.push({ roman: base, schwa: false, cons: true }); i += 1; continue; }
+      if (next && GUARD_MATRA[next]) {
+        let roman = base + GUARD_MATRA[next]!;
+        i += 1;
+        if (chars[i + 1] === "ं" || chars[i + 1] === "ँ") { roman += "n"; i += 1; }
+        ak.push({ roman, schwa: false, cons: true });
+        continue;
+      }
+      if (next === "ं" || next === "ँ") {
+        ak.push({ roman: base + "an", schwa: false, cons: true });
+        i += 1;
+        continue;
+      }
+      ak.push({ roman: base + "a", schwa: true, cons: true });
+    }
+    for (let k = 0; k < ak.length; k++) {
+      const a = ak[k]!;
+      if (!a.schwa) continue;
+      const nextA = ak[k + 1];
+      if (k === ak.length - 1) {
+        if (ak.length > 1) a.roman = a.roman.slice(0, -1);
+      } else if (k > 0 && nextA && nextA.cons && !nextA.schwa && /[aeiou]$/.test(nextA.roman)) {
+        a.roman = a.roman.slice(0, -1);
+      }
+    }
+    let roman = ak.map((a) => a.roman).join("");
+    if (roman.length > 3) roman = roman.replace(/(aa|ee|oo)$/, (m) => m[0]!);
+    return roman;
+  });
+}
+function guardCaptionText(text: string, captionLang: string | undefined): string {
+  if (captionLang === "hinglish" || captionLang === "english")
+    return guardDevaToRoman(text).replace(/\s+/g, " ").trim();
+  if (captionLang === "hindi") {
+    // Drop Latin words except Capitalised names / acronyms / numbers.
+    return text
+      .split(/(\s+)/)
+      .filter((tok) => {
+        if (!/[A-Za-z]/.test(tok)) return true;
+        const w = tok.replace(/[^A-Za-z]/g, "");
+        return /^[A-Z]{2,}$/.test(w) || /^[A-Z][a-z]+$/.test(w);
+      })
+      .join("")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+  return text;
+}
+
 export const handlers = definePrivilegedHandlers(clipEngine, {
   async analyzeSource(args) {
     const empty = {
@@ -5092,11 +5209,21 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
       // file now and slice it to this chunk. This is the guarantee
       // that a captions-on clip never renders caption-less when the
       // phone track exists.
+      const captionLang =
+        args.captionLang === "english" ||
+        args.captionLang === "hindi" ||
+        args.captionLang === "hinglish"
+          ? args.captionLang
+          : "auto";
       let renderCues = args.cues;
       if (
         args.captionsOn &&
         renderCues.length === 0 &&
         !args.noCaptionFallback &&
+        // Explicit caption language: never resurrect raw phone cues
+        // (Devanagari burned for a Hinglish pick was the bug).
+        // Actions fetches + converts them before render instead.
+        captionLang === "auto" &&
         phoneUrl
       ) {
         const fromPhone = readPhoneCaptions(
@@ -5118,6 +5245,11 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
           console.log(
             `[renderClip] phone captions fallback n=${renderCues.length}`,
           );
+      }
+      if (args.captionsOn && renderCues.length > 0) {
+        renderCues = renderCues
+          .map((c) => ({ ...c, text: guardCaptionText(c.text, captionLang) }))
+          .filter((c) => c.text.length > 0);
       }
       if (args.captionsOn && renderCues.length > 0) {
         const assPath = join(args.cacheDir, `cap-${stamp}.ass`);
@@ -5232,11 +5364,19 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
       // Audio mix. The generated dub voice track (when present) is the
       // main track and the original is ducked under it by origGain;
       // original mode is just origGain (volume / mute) on the source.
+      // Hard guarantee: Original audio NEVER mixes a dub track,
+      // even if a stale caller still passes dubUrl/dubBase64.
+      const audioMode =
+        args.audioMode === "hindi" || args.audioMode === "english"
+          ? args.audioMode
+          : "original";
       let dubPath: string | null = null;
-      if (args.dubBase64) {
+      if (audioMode === "original" && (args.dubBase64 || args.dubUrl))
+        console.log("[renderClip] audioMode=original: ignoring passed dub track");
+      if (audioMode !== "original" && args.dubBase64) {
         dubPath = join(args.cacheDir, `dub-${stamp}.mp3`);
         writeFileSync(dubPath, Buffer.from(args.dubBase64, "base64"));
-      } else if (args.dubUrl) {
+      } else if (audioMode !== "original" && args.dubUrl) {
         try {
           const dubRes = await fetch(args.dubUrl, {
             signal: AbortSignal.timeout(20000),
@@ -5251,7 +5391,10 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
         }
       }
       const origGain = Math.min(1.5, Math.max(0, args.origGain ?? 1));
-      const voiceGain = Math.min(1.5, Math.max(0, args.voiceGain ?? 1));
+      const voiceGain =
+        audioMode === "original"
+          ? 0
+          : Math.min(1.5, Math.max(0, args.voiceGain ?? 1));
       // Validate the separate audio track before encoding: a missing
       // stream or a seek offset past the end of the audio file makes
       // ffmpeg emit digital silence (apad then pads it to full
@@ -5429,7 +5572,7 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
       // retryable instead of marking Ready-mute.
       const meanDb = await audioMeanDb(outPath, args.durationSec).catch(() => null);
       console.log(
-        `[renderClip] done ${Date.now() - started}ms cues=${args.captionsOn ? renderCues.length : 0} audioMeanDb=${meanDb ?? "-inf"} origGain=${origGain} dub=${!!dubPath}`,
+        `[renderClip] done ${Date.now() - started}ms cues=${args.captionsOn ? renderCues.length : 0} captionLang=${captionLang} audioMode=${audioMode} audioMeanDb=${meanDb ?? "-inf"} origGain=${origGain} dub=${!!dubPath}`,
       );
       if (soundExpected && meanDb === null) {
         return fail(
@@ -5479,7 +5622,13 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
         .map((l) => ({
           start: Math.max(0, l.start),
           end: Math.max(l.start + 0.4, l.end),
-          text: l.text.replace(/\s+/g, " ").trim().slice(0, 320),
+          // Exact dub language at synthesis: an English voice is
+          // never fed Devanagari (actions translates; this is the
+          // leakage guard), a Hindi voice keeps its Devanagari.
+          text: (args.lang === "en" ? guardDevaToRoman(l.text) : l.text)
+            .replace(/\s+/g, " ")
+            .trim()
+            .slice(0, 320),
         }))
         .filter((l) => l.text.length > 0)
         .sort((a, b) => a.start - b.start)
