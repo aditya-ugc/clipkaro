@@ -45,6 +45,11 @@ export const clipEngine = definePrivilegedContracts({
       liveSegDur: z.number().nullable(),
       viewers: z.number().nullable(),
       startedAtSec: z.number().nullable(),
+      // True when this device already uploaded a phone segment for
+      // the video: phone extraction is in play, so a phone caption
+      // track may land moments after the segment. Actions waits a
+      // bounded grace for it instead of rendering caption-less.
+      phoneSegment: z.boolean().optional(),
     }),
     timeoutMs: 45000,
   },
@@ -1351,6 +1356,7 @@ function readPhoneCaptionsUncached(
       } catch {
         // no sidecar: fall back to the file-name suffix
       }
+      if (cues.length === 0) continue;
       return {
         cues: cues.slice(0, 12000),
         lang:
@@ -4735,12 +4741,14 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
       // yt-dlp stream resolving on a bot-blocked IP — the dead click.
       if (args.captionsOnly && vid) {
         const fromPhone = readPhoneCaptions(args.cacheDir, vid, args.deviceId);
+        const phoneSegment = hasPhoneSegmentAny(args.cacheDir, vid, args.deviceId);
         if (fromPhone.cues.length > 0)
           return {
             ...empty,
             ok: true,
             cues: fromPhone.cues,
             captionLang: fromPhone.lang,
+            phoneSegment,
             thumbnailUrl: `https://i.ytimg.com/vi/${vid}/maxresdefault.jpg`,
           };
         const fast = await fastWatchInfo(args.url, 6000);
@@ -4767,6 +4775,7 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
           cues: fromWatch.cues,
           captionLang: fromWatch.lang,
           viewers: fast?.viewers ?? null,
+          phoneSegment,
         };
       }
       // Phone already uploaded a segment: skip yt-dlp entirely
@@ -4853,6 +4862,7 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
           dataUrls: dataUrls.length ? dataUrls : streamUrls,
           previewUrls,
           viewers: fast?.viewers ?? null,
+          phoneSegment: phoneFast,
         };
         if (base.streamUrls.length === 0) {
           return {
