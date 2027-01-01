@@ -2207,7 +2207,7 @@ function cropScale(
   // Bilinear, no unsharp: lanczos+unsharp per region per frame was a
   // measurable slice of render CPU on 0.1-CPU hosting and its edge
   // gain is invisible after ultrafast CRF23 at 720x1280.
-  return `crop=${cropW}:${cropH}:${x}:${y},scale=${targetW}:${targetH}:flags=bilinear,setsar=1`;
+  return `crop=${cropW}:${cropH}:${x}:${y},scale=${targetW}:${targetH}:flags=fast_bilinear,setsar=1`;
 }
 
 // Crop exactly the user's GAME/CAM box (fractions of the source frame),
@@ -2252,7 +2252,7 @@ function cropBox(
   else y = (boxTop + boxBottom) / 2 - cropH / 2;
   x = Math.round(clamp(x, 0, Math.max(0, srcW - cropW)));
   y = Math.round(clamp(y, 0, Math.max(0, srcH - cropH)));
-  return `crop=${cropW}:${cropH}:${x}:${y},scale=${targetW}:${targetH}:flags=bilinear,setsar=1`;
+  return `crop=${cropW}:${cropH}:${x}:${y},scale=${targetW}:${targetH}:flags=fast_bilinear,setsar=1`;
 }
 
 function fitWidth(srcW: number, srcH: number, targetW: number): number {
@@ -2276,16 +2276,16 @@ function buildLayoutFilter(
   // old scale=W:H + drawbox-fill painted over a full-size scale every
   // frame): shrink to 2x2, paint it, pad out to size. Same pixels.
   const solid = (w: number, h: number, color: string) =>
-    `scale=2:2:flags=bilinear,drawbox=x=0:y=0:w=2:h=2:color=${color}:t=fill,pad=${w}:${h}:0:0:color=${color},setsar=1`;
+    `scale=2:2:flags=fast_bilinear,drawbox=x=0:y=0:w=2:h=2:color=${color}:t=fill,pad=${w}:${h}:0:0:color=${color},setsar=1`;
   // Fit-width foreground, bilinear, no unsharp (see cropScale).
   const fitFg = (fh: number) =>
-    `scale=${W}:${fh}:flags=bilinear,setsar=1`;
+    `scale=${W}:${fh}:flags=fast_bilinear,setsar=1`;
   // Blurred background at 1/4 size, then one cheap bilinear upscale:
   // the old chain cover-scaled a 720p source to ~2276x1280 and
   // boxblurred at full res. Blurred pixels look identical this way.
   const bw4 = even(W / 4);
   const bh4 = even(H / 4);
-  const blurBg = `split=2[bg][fg];[bg]scale=${bw4}:${bh4}:force_original_aspect_ratio=increase:flags=bilinear,crop=${bw4}:${bh4},boxblur=6:2,scale=${W}:${H}:flags=bilinear,setsar=1[bgb]`;
+  const blurBg = `split=2[bg][fg];[bg]scale=${bw4}:${bh4}:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=${bw4}:${bh4},boxblur=6:2,scale=${W}:${H}:flags=fast_bilinear,setsar=1[bgb]`;
 
   const gameTop = cropBox(srcW, srcH, W, topH, s.gameBox);
   const gameBot = cropBox(srcW, srcH, W, botH, s.gameBox);
@@ -2383,7 +2383,7 @@ function buildLayoutFilter(
     case "blur_cam": {
       const fh = fitWidth(srcW, srcH, W);
       const camH = even(H * 0.3);
-      return `[0:v]fps=30,split=3[bg][fg][cm];[bg]scale=${bw4}:${bh4}:force_original_aspect_ratio=increase:flags=bilinear,crop=${bw4}:${bh4},boxblur=6:2,scale=${W}:${H}:flags=bilinear,setsar=1[bgb];[fg]${fitFg(fh)}[fgs];[cm]${cropBox(srcW, srcH, W, camH, s.camBox)}[cams];[bgb][cams]overlay=0:${Math.round(H * 0.06)}[mid];[mid][fgs]overlay=0:${Math.round(H * 0.42)}`;
+      return `[0:v]fps=30,split=3[bg][fg][cm];[bg]scale=${bw4}:${bh4}:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=${bw4}:${bh4},boxblur=6:2,scale=${W}:${H}:flags=fast_bilinear,setsar=1[bgb];[fg]${fitFg(fh)}[fgs];[cm]${cropBox(srcW, srcH, W, camH, s.camBox)}[cams];[bgb][cams]overlay=0:${Math.round(H * 0.06)}[mid];[mid][fgs]overlay=0:${Math.round(H * 0.42)}`;
     }
     case "polaroid": {
       const cardW = even(W * 0.86);
@@ -5210,7 +5210,7 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
         // per frame — measured), then centre-crop back to W x H.
         // (The old code was a static 1.12x crop — no movement at all.)
         const z = `(1+0.12*min((t+${args.progressOffsetSec.toFixed(2)})/${Math.max(1, args.progressTotalSec).toFixed(2)},1))`;
-        filter += `,scale=w='trunc(${W}*${z}/2)*2':h='trunc(${H}*${z}/2)*2':eval=frame:flags=bilinear,crop=${W}:${H},setsar=1`;
+        filter += `,scale=w='trunc(${W}*${z}/2)*2':h='trunc(${H}*${z}/2)*2':eval=frame:flags=fast_bilinear,crop=${W}:${H},setsar=1`;
       }
       filter += ",format=yuv420p";
 
@@ -5542,10 +5542,16 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
         // below keeps gaming motion clean enough at phone size;
         // HD (1080x1920, user explicitly chose quality) gets
         // superfast CRF22, still far faster than veryfast CRF20.
-        "-preset", args.quality === "hd" ? "superfast" : "ultrafast",
-        "-crf", args.quality === "hd" ? "22" : args.quality === "data" ? "24" : "23",
-        "-maxrate", args.quality === "hd" ? "6000k" : args.quality === "data" ? "1800k" : "3200k",
-        "-bufsize", args.quality === "hd" ? "12000k" : args.quality === "data" ? "3600k" : "6400k",
+        // HD ultrafast CRF21 (was superfast CRF22): measured 30s
+        // 1080x1920 split+captions, 1 CPU pinned: superfast 20.7s,
+        // ultrafast 13.4s (-35%). On Render free 0.1 CPU that is the
+        // difference between ~5m24 render and ~3m30. CRF21+7Mbps cap
+        // keeps gaming/facecam sharp at phone size; file grows ~25%.
+        "-preset", "ultrafast",
+        "-crf", args.quality === "hd" ? "21" : args.quality === "data" ? "24" : "23",
+        "-maxrate", args.quality === "hd" ? "7000k" : args.quality === "data" ? "1800k" : "3200k",
+        "-bufsize", args.quality === "hd" ? "14000k" : args.quality === "data" ? "3600k" : "6400k",
+        "-x264-params", "scenecut=0:keyint=150:min-keyint=150:ref=1:subme=0:trellis=0:weightp=0:aq-mode=0",
         "-r", "30",
         "-c:a", "aac",
         "-b:a", "128k",
@@ -6152,7 +6158,7 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
             : []),
           "-map", "0:v:0",
           "-map", dl.audioPath ? "1:a:0" : "0:a?",
-          "-vf", "scale='min(360,iw)':-2:flags=bilinear,fps=24",
+          "-vf", "scale='min(360,iw)':-2:flags=fast_bilinear,fps=24",
           "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
           "-crf", "30", "-maxrate", "500k", "-bufsize", "1000k",
           "-pix_fmt", "yuv420p",
@@ -6338,7 +6344,7 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
           "-ss", String(Math.max(0, dl.offsetSec + 0.4)),
           "-i", dl.path,
           "-frames:v", "1",
-          "-vf", "scale='min(1280,iw)':-2:flags=bilinear",
+          "-vf", "scale='min(1280,iw)':-2:flags=fast_bilinear",
           "-q:v", "3",
           "-y", framePath,
         ], { timeoutMs: 10000 });
@@ -6362,7 +6368,7 @@ export const handlers = definePrivilegedHandlers(clipEngine, {
           "-ss", String(Math.max(0, phone.offsetSec + 0.4)),
           "-i", phone.videoPath,
           "-frames:v", "1",
-          "-vf", "scale='min(1280,iw)':-2:flags=bilinear",
+          "-vf", "scale='min(1280,iw)':-2:flags=fast_bilinear",
           "-q:v", "3",
           "-y", framePath,
         ], { timeoutMs: 10000 });

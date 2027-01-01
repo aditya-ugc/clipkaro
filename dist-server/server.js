@@ -9612,7 +9612,7 @@ function cropScale(srcW, srcH, targetW, targetH, region) {
   const cy = clamp(region.y, 0, 1) * srcH;
   const x = Math.round(clamp(cx - cropW / 2, 0, Math.max(0, srcW - cropW)));
   const y = Math.round(clamp(cy - cropH / 2, 0, Math.max(0, srcH - cropH)));
-  return `crop=${cropW}:${cropH}:${x}:${y},scale=${targetW}:${targetH}:flags=bilinear,setsar=1`;
+  return `crop=${cropW}:${cropH}:${x}:${y},scale=${targetW}:${targetH}:flags=fast_bilinear,setsar=1`;
 }
 function cropBox(srcW, srcH, targetW, targetH, box) {
   const bw = clamp(box.w, 0.08, 1);
@@ -9648,7 +9648,7 @@ function cropBox(srcW, srcH, targetW, targetH, box) {
     y = (boxTop + boxBottom) / 2 - cropH / 2;
   x = Math.round(clamp(x, 0, Math.max(0, srcW - cropW)));
   y = Math.round(clamp(y, 0, Math.max(0, srcH - cropH)));
-  return `crop=${cropW}:${cropH}:${x}:${y},scale=${targetW}:${targetH}:flags=bilinear,setsar=1`;
+  return `crop=${cropW}:${cropH}:${x}:${y},scale=${targetW}:${targetH}:flags=fast_bilinear,setsar=1`;
 }
 function fitWidth(srcW, srcH, targetW) {
   return even(targetW * srcH / srcW);
@@ -9658,11 +9658,11 @@ function buildLayoutFilter(layout, s, srcW, srcH, W, H) {
   const topH = even(H * split);
   const botH = H - topH;
   const stack = (top, bot) => `[0:v]fps=30,split=2[a][b];[a]${top}[top];[b]${bot}[bot];[top][bot]vstack=inputs=2`;
-  const solid = (w, h, color) => `scale=2:2:flags=bilinear,drawbox=x=0:y=0:w=2:h=2:color=${color}:t=fill,pad=${w}:${h}:0:0:color=${color},setsar=1`;
-  const fitFg = (fh) => `scale=${W}:${fh}:flags=bilinear,setsar=1`;
+  const solid = (w, h, color) => `scale=2:2:flags=fast_bilinear,drawbox=x=0:y=0:w=2:h=2:color=${color}:t=fill,pad=${w}:${h}:0:0:color=${color},setsar=1`;
+  const fitFg = (fh) => `scale=${W}:${fh}:flags=fast_bilinear,setsar=1`;
   const bw4 = even(W / 4);
   const bh4 = even(H / 4);
-  const blurBg = `split=2[bg][fg];[bg]scale=${bw4}:${bh4}:force_original_aspect_ratio=increase:flags=bilinear,crop=${bw4}:${bh4},boxblur=6:2,scale=${W}:${H}:flags=bilinear,setsar=1[bgb]`;
+  const blurBg = `split=2[bg][fg];[bg]scale=${bw4}:${bh4}:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=${bw4}:${bh4},boxblur=6:2,scale=${W}:${H}:flags=fast_bilinear,setsar=1[bgb]`;
   const gameTop = cropBox(srcW, srcH, W, topH, s.gameBox);
   const gameBot = cropBox(srcW, srcH, W, botH, s.gameBox);
   const camTop = cropBox(srcW, srcH, W, topH, s.camBox);
@@ -9746,7 +9746,7 @@ function buildLayoutFilter(layout, s, srcW, srcH, W, H) {
     case "blur_cam": {
       const fh = fitWidth(srcW, srcH, W);
       const camH = even(H * 0.3);
-      return `[0:v]fps=30,split=3[bg][fg][cm];[bg]scale=${bw4}:${bh4}:force_original_aspect_ratio=increase:flags=bilinear,crop=${bw4}:${bh4},boxblur=6:2,scale=${W}:${H}:flags=bilinear,setsar=1[bgb];[fg]${fitFg(fh)}[fgs];[cm]${cropBox(srcW, srcH, W, camH, s.camBox)}[cams];[bgb][cams]overlay=0:${Math.round(H * 0.06)}[mid];[mid][fgs]overlay=0:${Math.round(H * 0.42)}`;
+      return `[0:v]fps=30,split=3[bg][fg][cm];[bg]scale=${bw4}:${bh4}:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=${bw4}:${bh4},boxblur=6:2,scale=${W}:${H}:flags=fast_bilinear,setsar=1[bgb];[fg]${fitFg(fh)}[fgs];[cm]${cropBox(srcW, srcH, W, camH, s.camBox)}[cams];[bgb][cams]overlay=0:${Math.round(H * 0.06)}[mid];[mid][fgs]overlay=0:${Math.round(H * 0.42)}`;
     }
     case "polaroid": {
       const cardW = even(W * 0.86);
@@ -12194,7 +12194,7 @@ var handlers = definePrivilegedHandlers(clipEngine, {
       let filter = buildLayoutFilter(args.layout, ls, src.width, src.height, W, H);
       if (args.punchZoom) {
         const z = `(1+0.12*min((t+${args.progressOffsetSec.toFixed(2)})/${Math.max(1, args.progressTotalSec).toFixed(2)},1))`;
-        filter += `,scale=w='trunc(${W}*${z}/2)*2':h='trunc(${H}*${z}/2)*2':eval=frame:flags=bilinear,crop=${W}:${H},setsar=1`;
+        filter += `,scale=w='trunc(${W}*${z}/2)*2':h='trunc(${H}*${z}/2)*2':eval=frame:flags=fast_bilinear,crop=${W}:${H},setsar=1`;
       }
       filter += ",format=yuv420p";
       const extras = [];
@@ -12375,13 +12375,15 @@ var handlers = definePrivilegedHandlers(clipEngine, {
         "-c:v",
         "libx264",
         "-preset",
-        args.quality === "hd" ? "superfast" : "ultrafast",
+        "ultrafast",
         "-crf",
-        args.quality === "hd" ? "22" : args.quality === "data" ? "24" : "23",
+        args.quality === "hd" ? "21" : args.quality === "data" ? "24" : "23",
         "-maxrate",
-        args.quality === "hd" ? "6000k" : args.quality === "data" ? "1800k" : "3200k",
+        args.quality === "hd" ? "7000k" : args.quality === "data" ? "1800k" : "3200k",
         "-bufsize",
-        args.quality === "hd" ? "12000k" : args.quality === "data" ? "3600k" : "6400k",
+        args.quality === "hd" ? "14000k" : args.quality === "data" ? "3600k" : "6400k",
+        "-x264-params",
+        "scenecut=0:keyint=150:min-keyint=150:ref=1:subme=0:trellis=0:weightp=0:aq-mode=0",
         "-r",
         "30",
         "-c:a",
@@ -12925,7 +12927,7 @@ var handlers = definePrivilegedHandlers(clipEngine, {
           "-map",
           dl.audioPath ? "1:a:0" : "0:a?",
           "-vf",
-          "scale='min(360,iw)':-2:flags=bilinear,fps=24",
+          "scale='min(360,iw)':-2:flags=fast_bilinear,fps=24",
           "-c:v",
           "libx264",
           "-preset",
@@ -13104,7 +13106,7 @@ var handlers = definePrivilegedHandlers(clipEngine, {
           "-frames:v",
           "1",
           "-vf",
-          "scale='min(1280,iw)':-2:flags=bilinear",
+          "scale='min(1280,iw)':-2:flags=fast_bilinear",
           "-q:v",
           "3",
           "-y",
@@ -13131,7 +13133,7 @@ var handlers = definePrivilegedHandlers(clipEngine, {
           "-frames:v",
           "1",
           "-vf",
-          "scale='min(1280,iw)':-2:flags=bilinear",
+          "scale='min(1280,iw)':-2:flags=fast_bilinear",
           "-q:v",
           "3",
           "-y",
@@ -20470,7 +20472,7 @@ async function handleRequest(req) {
       return json({
         ok: true,
         service: "clipkaro",
-        version: "phone-segment-v15",
+        version: "phone-segment-v16",
         phoneLibrary: true,
         phoneCaptions: true,
         phoneTts: true,

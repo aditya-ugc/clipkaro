@@ -6792,10 +6792,10 @@ function CreateTab({
                   />
                   <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">
                     {quality === "hd"
-                      ? "Best: sharpest, 1080x1920. Slower, bigger download."
+                      ? "Best: sharpest, 1080x1920. A 30s clip takes about 3-4 minutes. Standard is much faster."
                       : quality === "data"
                         ? "Save data: smallest download, 720x1280. Fastest on slow networks."
-                        : "Standard: balanced speed and sharpness, 720x1280. Recommended for most clips."}
+                        : "Standard: balanced speed and sharpness, 720x1280. A 30s clip takes about 1-2 minutes. Recommended."}
                   </p>
                 </div>
                 <div>
