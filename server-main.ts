@@ -1170,9 +1170,14 @@ function maybeKickJobDriver(action: string, rawArgs: unknown, result: unknown) {
         typeof a.clipId === "number" ? a.clipId : undefined,
       );
     else if (
-      (action === "rerenderClip" || action === "joinClip") &&
       typeof a.clipId === "number" &&
-      (action === "rerenderClip" || r.done !== true)
+      (action === "rerenderClip" ||
+        // Phone render fell back / finished: drive any remaining
+        // server work now (claimed phone clips are skipped inside
+        // processStep). preparePhoneRender deliberately never kicks.
+        ((action === "phoneRenderFailed" || action === "markPhoneRendered") &&
+          r.ok === true) ||
+        (action === "joinClip" && r.done !== true))
     ) {
       const clipId = a.clipId;
       void db
@@ -2130,7 +2135,7 @@ async function handleRequest(req: Request): Promise<Response> {
         return json({
           ok: true,
           service: "clipkaro",
-          version: "phone-segment-v16",
+          version: "phone-segment-v17",
           phoneLibrary: true,
           phoneCaptions: true,
           phoneTts: true,
