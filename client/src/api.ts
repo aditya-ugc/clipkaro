@@ -4135,8 +4135,8 @@ export const api = new Proxy(rawApi, {
 export type { ApiRequest, ApiResponse } from "@hatch/space-sdk/client";
 
 // ---------- launch: account auth + update check ----------
-export const APP_VERSION_CODE = 21;
-export const APP_VERSION_NAME = "5.1";
+export const APP_VERSION_CODE = 22;
+export const APP_VERSION_NAME = "5.2";
 const AUTH_KEY = "clipkaro-auth-v1";
 export interface AuthUser { id: number; email: string | null; phone: string | null; accountDeviceId: string; createdAt: number; lastLoginAt: number | null }
 export interface AuthState { token: string; user: AuthUser }
@@ -4170,4 +4170,25 @@ export async function syncPhoneClipsToAccount() {
 }
 export async function checkForUpdate(): Promise<{ updateAvailable: boolean; latestVersionName: string; apkUrl: string; notes?: string } | null> {
   try { return await authFetch(`update-check?versionCode=${APP_VERSION_CODE}`); } catch { return null; }
+}
+
+// Owner config served by the server (env SUPPORT_QR_URL /
+// INSTAGRAM_URL / SUPPORT_NOTE) so the support QR and Instagram
+// link can be set or changed after deploy without a new APK.
+// Null = not configured yet; the UI shows an honest placeholder.
+export interface AppConfig {
+  supportQrUrl: string | null;
+  instagramUrl: string | null;
+  supportNote: string | null;
+}
+export async function fetchAppConfig(): Promise<AppConfig> {
+  const d = await authFetch("app-config");
+  return {
+    supportQrUrl: typeof d?.supportQrUrl === "string" && d.supportQrUrl ? d.supportQrUrl : null,
+    instagramUrl: typeof d?.instagramUrl === "string" && d.instagramUrl ? d.instagramUrl : null,
+    supportNote: typeof d?.supportNote === "string" && d.supportNote ? d.supportNote : null,
+  };
+}
+export async function submitFeatureRequest(title: string, detail: string) {
+  return authFetch("auth/feature-request", { method: "POST", body: JSON.stringify({ title, detail }) });
 }
