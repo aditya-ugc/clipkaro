@@ -95,6 +95,37 @@ async function ownClip(
   return { clip, job };
 }
 
+// ---------- phone render (LANE B) ----------
+// preparePhoneRender claims a clip for on-device rendering: the stage
+// below is the claim, and processStep skips a freshly claimed clip so
+// the server driver never renders the same clip at the same time. The
+// claim expires (phone died / app closed) and the server path resumes
+// on its own. A phone-rendered clip has no server blob: its MP4 lives
+// in the phone gallery, and the file name is stored in the existing
+// segmentCachePath column under this marker (no schema migration;
+// that column otherwise only holds a live-capture path, and live /
+// upload clips never phone-render). listClips exposes it as
+// savedOnPhone + phoneFileName with videoUrl null.
+const PHONE_RENDER_STAGE = "Rendering on your phone";
+const PHONE_RENDER_CLAIM_MS = 10 * 60 * 1000;
+const PHONE_RENDER_MARKER = "phone-render://";
+
+function phoneRenderedFileName(clip: ClipRow): string | null {
+  if (clip.status !== "ready" || clip.videoBlobKey) return null;
+  const path = clip.segmentCachePath;
+  if (!path || !path.startsWith(PHONE_RENDER_MARKER)) return null;
+  const name = path.slice(PHONE_RENDER_MARKER.length).trim();
+  return name || null;
+}
+
+function isPhoneRenderClaimed(clip: ClipRow, now = Date.now()): boolean {
+  return (
+    clip.status === "processing" &&
+    clip.stage === PHONE_RENDER_STAGE &&
+    now - clip.updatedAt.getTime() < PHONE_RENDER_CLAIM_MS
+  );
+}
+
 // Public abuse basics: one device can run a few jobs at once and create a
 // generous number per day; beyond that it waits instead of flooding the
 // shared render engine.
@@ -183,6 +214,10 @@ const clipSchema = z.object({
   stage: z.string().nullable(),
   videoUrl: z.string().nullable(),
   videoSizeBytes: z.number().nullable(),
+  // Phone-rendered Ready clip: videoUrl is null (no server blob),
+  // the MP4 is in the phone gallery under phoneFileName.
+  savedOnPhone: z.boolean(),
+  phoneFileName: z.string().nullable(),
   coverUrl: z.string().nullable(),
   seoCaption: z.string().nullable(),
   captionText: z.string().nullable(),
@@ -283,6 +318,8 @@ async function clipToClient(ctx: Ctx, clip: ClipRow, job: JobRow | undefined) {
       ? await ctx.blobs.getUrl(clip.videoBlobKey).catch(() => null)
       : null,
     videoSizeBytes: clip.videoSizeBytes,
+    savedOnPhone: phoneRenderedFileName(clip) !== null,
+    phoneFileName: phoneRenderedFileName(clip),
     coverUrl: clip.coverBlobKey
       ? await ctx.blobs.getUrl(clip.coverBlobKey).catch(() => null)
       : null,
@@ -3970,11 +4007,11 @@ async function joinClipInternal(
       updatedAt: new Date(),
     })
     .where(eq(schema.clips.id, clip.id));
-  const clips = await db
+  const clips = (await db
     .select()
     .from(schema.clips)
     .where(eq(schema.clips.jobId, job.id))
-    .orderBy(asc(schema.clips.slotIndex));
+    .orderBy(asc(schema.clips.slotIndex))) as ClipRow[];
   const clipIndex = clips.findIndex((c) => c.id === clip.id);
   await setJobProgress(
     ctx,
@@ -4076,10 +4113,36 @@ async function processStepInternal(
   if (focusClipId && !pending.some((c) => c.id === focusClipId)) {
     return step({ ok: true, done: true, note: "Clip lane finished.", clipId: focusClipId });
   }
+  // Phone-render claim: a clip preparePhoneRender handed to the phone
+  // must not also render here (duplicate work, and markPhoneRendered
+  // would race the server blob). Skip freshly claimed clips; an
+  // expired claim falls back to the server path automatically.
+  const claimed = pending.filter((c) => isPhoneRenderClaimed(c));
+  if (focusClipId && claimed.some((c) => c.id === focusClipId)) {
+    return step({
+      ok: true, done: false,
+      note: "busy: rendering on your phone",
+      clipId: focusClipId,
+    });
+  }
+  const unclaimed = pending.filter((c) => !isPhoneRenderClaimed(c));
+  const runnable = unclaimed.filter(
+    (c) => c.status === "processing" || c.status === "queued",
+  );
+  if (runnable.length === 0 && !(focusClipId && unclaimed.some((c) => c.id === focusClipId))) {
+    if (claimed.length > 0)
+      return step({
+        ok: true, done: false,
+        note: "busy: rendering on your phone",
+        clipId: claimed[0]!.id,
+      });
+    await recomputeJobStatus(ctx, jobId);
+    return step({ ok: false, done: true, note: "Clips need attention." });
+  }
   const target =
-    (focusClipId ? pending.find((c) => c.id === focusClipId) : undefined) ??
-    pending.find((c) => c.status === "processing" || c.status === "queued") ??
-    pending[0]!;
+    (focusClipId ? unclaimed.find((c) => c.id === focusClipId) : undefined) ??
+    runnable[0] ??
+    unclaimed[0]!;
   if (
     target.stage === "Finishing in background" &&
     Date.now() - target.updatedAt.getTime() < 10 * 60 * 1000
@@ -4249,6 +4312,697 @@ function sanitizeTemplateSettings(raw: string): string {
 }
 
 // ---------- actions ----------
+
+// ---------- phone render actions (prepare / mark / failed) ----------
+//
+// The phone extracts the segment and renders the 9:16 MP4 on-device
+// (fast, no server ffmpeg, file lands straight in the gallery). The
+// server still owns everything that must be exact: the clip range,
+// layout/caption/hook/audio settings, caption cues converted to the
+// chosen captionLang (resolveRenderCues, same as the server render),
+// and dub lines in the chosen voice language. If the phone cannot
+// finish, phoneRenderFailed re-queues the clip for the server path —
+// never a terminal failure.
+
+const cueSchema = z.object({
+  start: z.number(),
+  end: z.number(),
+  text: z.string(),
+});
+const jsonObjectSchema = z.record(z.string(), z.unknown());
+const audioSettingsSchema = z.object({
+  gender: z.enum(["male", "female"]),
+  speed: z.number(),
+  voiceVol: z.number(),
+  bgVol: z.number(),
+  muteOriginal: z.boolean(),
+  originalVol: z.number(),
+  mute: z.boolean(),
+  censor: z.boolean(),
+});
+const phoneRenderSpecSchema = z.object({
+  ok: z.boolean(),
+  error: z.string().nullable(),
+  note: z.string().nullable(),
+  clipId: z.number(),
+  jobId: z.number(),
+  url: z.string(),
+  videoId: z.string().nullable(),
+  platform: z.enum(["youtube", "twitch", "kick", "upload"]),
+  startSec: z.number(),
+  endSec: z.number(),
+  durationSec: z.number(),
+  quality: z.enum(["data", "fast", "hd"]),
+  width: z.number(),
+  height: z.number(),
+  layout: layoutSchema,
+  // Parsed settings objects (not JSON strings), clip override first,
+  // job fallback — exactly what the server render would use.
+  layoutSettings: jsonObjectSchema,
+  captionsOn: z.boolean(),
+  captionTemplate: captionTemplateSchema,
+  captionSettings: jsonObjectSchema,
+  captionLang: z.string(),
+  // Burned-caption cues, clip-relative seconds, already converted to
+  // the exact captionLang (english pure English, hindi Devanagari,
+  // hinglish Roman, auto = source / dub lines like the server burn).
+  cues: z.array(cueSchema),
+  hook: z.object({
+    text: z.string(),
+    seconds: z.number(),
+    style: z.string(),
+    template: z.string().nullable(),
+    settings: jsonObjectSchema,
+  }),
+  watermark: z.string().nullable(),
+  progressBar: z.boolean(),
+  normalizeAudio: z.boolean(),
+  punchZoom: z.boolean(),
+  audioMode: z.enum(AUDIO_MODES),
+  audioSettings: audioSettingsSchema,
+  // Spoken dub lines, clip-relative, in the dub language/script.
+  // Empty for Original, and empty with note=NO_SPEECH when there is
+  // no speech to dub (phone then keeps the original sound, same
+  // honest fallback as the server render).
+  dubLines: z.array(cueSchema),
+  title: z.string(),
+  seoCaption: z.string().nullable(),
+  fileName: z.string(),
+});
+type PhoneRenderSpec = z.infer<typeof phoneRenderSpecSchema>;
+
+function emptyPhoneRenderSpec(clipId: number, error: string): PhoneRenderSpec {
+  return {
+    ok: false,
+    error,
+    note: null,
+    clipId,
+    jobId: 0,
+    url: "",
+    videoId: null,
+    platform: "youtube",
+    startSec: 0,
+    endSec: 0,
+    durationSec: 0,
+    quality: "fast",
+    width: 720,
+    height: 1280,
+    layout: "gaming_pro",
+    layoutSettings: {},
+    captionsOn: false,
+    captionTemplate: "bold-yellow",
+    captionSettings: {},
+    captionLang: "auto",
+    cues: [],
+    hook: { text: "", seconds: 3, style: "banner", template: null, settings: {} },
+    watermark: null,
+    progressBar: false,
+    normalizeAudio: true,
+    punchZoom: false,
+    audioMode: "original",
+    audioSettings: { ...DEFAULT_AUDIO },
+    dubLines: [],
+    title: "",
+    seoCaption: null,
+    fileName: `clipkaro-${clipId}.mp4`,
+  };
+}
+
+function parseJsonObject(raw: string | null | undefined): Record<string, unknown> {
+  if (!raw) return {};
+  try {
+    const data = JSON.parse(raw) as unknown;
+    return data && typeof data === "object" && !Array.isArray(data)
+      ? (data as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function youtubeVideoId(url: string): string | null {
+  return (
+    url.match(
+      /(?:youtu\.be\/|youtube\.com\/(?:watch\?[^#]*v=|shorts\/|live\/|embed\/|v\/|clip\/))([A-Za-z0-9_-]{11})/,
+    )?.[1] ?? null
+  );
+}
+
+// Same naming family as the gallery auto-save (api.ts
+// clipAutoSaveFileName) but deterministic per clip, so a re-render
+// overwrites the same gallery file instead of piling up copies.
+function phoneClipFileName(clip: ClipRow, job: JobRow): string {
+  const slug = String(clip.hook || clip.title || job.hookTitle || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 40)
+    .replace(/-+$/, "");
+  return slug ? `clipkaro-${clip.id}-${slug}.mp4` : `clipkaro-${clip.id}.mp4`;
+}
+
+function sanitizePhoneFileName(raw: string): string | null {
+  const base = raw.split(/[\\/]/).pop() ?? "";
+  let name = base
+    .replace(/[^A-Za-z0-9._-]/g, "-")
+    .replace(/^\.+/, "")
+    .trim();
+  if (!name || name === ".mp4") return null;
+  if (!/\.mp4$/i.test(name)) name = `${name.replace(/\.[A-Za-z0-9]{1,5}$/, "")}.mp4`;
+  if (name.length > 120) name = `${name.slice(0, 116).replace(/-+$/, "")}.mp4`;
+  return name;
+}
+
+// Source cues for the phone spec, mirroring clipStep: stored cues
+// first; if the clip has none, read the source track now
+// (phone-uploaded track first via analyzeSource captionsOnly), with
+// the same bounded CAPTION_WAIT_MS grace when phone extraction is in
+// play but the caption track POST has not landed yet. Returns the
+// clip row to read cues from (fetched cues persisted on the clip).
+async function phoneRenderClipForCues(
+  ctx: Ctx,
+  job: JobRow,
+  clip: ClipRow,
+  start: number,
+  end: number,
+): Promise<ClipRow> {
+  if (clip.captionCues === "[]") return clip; // user cleared captions
+  if (clipCues(clip).length > 0) return clip;
+  if (job.platform !== "youtube" || job.isLive) return clip;
+  const db = ctx.db<typeof schema>();
+  for (;;) {
+    let trackSeen = false;
+    let phoneInPlay = false;
+    try {
+      const info = await ctx.executePrivileged(clipEngine.analyzeSource, {
+        url: job.sourceUrl,
+        cacheDir: cacheDir(ctx),
+        quality: "data",
+        captionLang: "auto",
+        captionsOn: true,
+        captionsOnly: true,
+        deviceId: job.deviceId ?? undefined,
+      });
+      trackSeen = info.cues.length > 0;
+      phoneInPlay = info.phoneSegment === true;
+      const fetched = cuesForRange(info.cues, start, end);
+      if (fetched.length > 0) {
+        const updated = {
+          ...clip,
+          captionCues: JSON.stringify(fetched),
+          captionText: fetched.map((c) => c.text).join("\n"),
+        };
+        await db
+          .update(schema.clips)
+          .set({
+            captionCues: updated.captionCues,
+            captionText: updated.captionText,
+            updatedAt: new Date(),
+          })
+          .where(eq(schema.clips.id, clip.id))
+          .catch(() => undefined);
+        return updated;
+      }
+    } catch {
+      // No cues right now; the wait below still applies only when
+      // the phone segment proves extraction is in play.
+    }
+    if (trackSeen || !phoneInPlay) return clip;
+    const now = Date.now();
+    const startedAt = captionWaitStartedAt.get(job.id) ?? now;
+    captionWaitStartedAt.set(job.id, startedAt);
+    if (now - startedAt >= CAPTION_WAIT_MS) {
+      console.log(
+        `[captions] job ${job.id} clip ${clip.id}: no phone caption track after ${CAPTION_WAIT_MS}ms grace, phone spec without burned captions`,
+      );
+      return clip;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 2500));
+  }
+}
+
+// Dub lines for the phone spec: the stored dub script when it is
+// really in the chosen language, otherwise derived exactly like
+// previewDub/ensureDub (merge source cues to spoken lines, translate,
+// persist the script — but no server voice generation; the phone
+// speaks the lines itself). Throws when translation fails so the
+// caller can fall back to the server render instead of shipping
+// wrong-language audio.
+async function derivePhoneDubLines(
+  ctx: Ctx,
+  job: JobRow,
+  clip: ClipRow,
+  clipForCues: ClipRow,
+  mode: "hindi" | "english",
+  settings: AudioSettings,
+): Promise<{ lines: Cue[]; note: string | null }> {
+  const db = ctx.db<typeof schema>();
+  let script = parseDubScript(clip.dubScript);
+  if (script.length > 0) {
+    // Same stale-script guard as ensureDub: mode match plus the
+    // script's actual language (Hindi = Devanagari, English = Latin).
+    const joined = script.map((l) => l.text).join(" ");
+    const devanagari = (joined.match(/[\u0900-\u097F]/g) ?? []).length;
+    const letters = (joined.match(/[A-Za-z\u0900-\u097F]/g) ?? []).length || 1;
+    const scriptIsHindi = devanagari / letters > 0.5;
+    if (
+      (clip.audioMode && clip.audioMode !== mode) ||
+      (mode === "english" && scriptIsHindi) ||
+      (mode === "hindi" && !scriptIsHindi && devanagari === 0)
+    )
+      script = [];
+  }
+  if (script.length === 0) {
+    let cues = clipCues(clipForCues);
+    if (cues.length === 0 && job.platform !== "upload") {
+      try {
+        const info = await ctx.executePrivileged(clipEngine.analyzeSource, {
+          url: job.sourceUrl,
+          cacheDir: cacheDir(ctx),
+          quality: "data",
+          captionLang: "auto",
+          captionsOn: true,
+          captionsOnly: true,
+          deviceId: job.deviceId ?? undefined,
+        });
+        cues = cuesForRange(
+          info.cues,
+          clip.startSec ?? 0,
+          clip.endSec ?? (clip.startSec ?? 0) + 45,
+        );
+        if (cues.length > 0 && !clip.captionCues) {
+          await db
+            .update(schema.clips)
+            .set({
+              captionCues: JSON.stringify(cues),
+              captionText: cues.map((c) => c.text).join("\n"),
+              updatedAt: new Date(),
+            })
+            .where(eq(schema.clips.id, clip.id))
+            .catch(() => undefined);
+        }
+      } catch {
+        // fall through to the honest no-speech result
+      }
+    }
+    const spoken = mergeCuesToLines(cues);
+    if (spoken.length === 0) {
+      await db
+        .update(schema.clips)
+        .set({ dubNote: NO_SPEECH_NOTE, updatedAt: new Date() })
+        .where(eq(schema.clips.id, clip.id))
+        .catch(() => undefined);
+      return { lines: [], note: NO_SPEECH_NOTE };
+    }
+    script = await translateLines(ctx, spoken, mode, settings.censor);
+    await db
+      .update(schema.clips)
+      .set({
+        // Script only: audioMode is persisted by createJob /
+        // rerenderClip (the user's explicit choice), never here.
+        dubScript: JSON.stringify(script),
+        updatedAt: new Date(),
+      })
+      .where(eq(schema.clips.id, clip.id))
+      .catch(() => undefined);
+  }
+  return {
+    lines: script.map((l) => ({ ...l, text: enforceScript(l.text, mode) })),
+    note: null,
+  };
+}
+
+async function preparePhoneRenderInternal(
+  ctx: Ctx,
+  clipId: number,
+  deviceId: string | undefined,
+): Promise<PhoneRenderSpec> {
+  const db = ctx.db<typeof schema>();
+  const owned = await ownClip(ctx, clipId, deviceId);
+  if (!owned)
+    return emptyPhoneRenderSpec(clipId, "This clip was not found on this device.");
+  let { clip, job } = owned;
+  if (await isCancelled(ctx, job.id))
+    return emptyPhoneRenderSpec(clipId, "This job was cancelled.");
+  if (clip.status === "ready")
+    return emptyPhoneRenderSpec(
+      clipId,
+      phoneRenderedFileName(clip)
+        ? "This clip is already ready on your phone."
+        : "This clip is already ready.",
+    );
+  if (job.platform === "upload")
+    return emptyPhoneRenderSpec(
+      clipId,
+      "Uploaded videos render on the server, not on the phone.",
+    );
+  if (job.isLive)
+    return emptyPhoneRenderSpec(
+      clipId,
+      "Live clips render on the server, not on the phone.",
+    );
+  // Auto jobs pick their ranges in analyze; run that one step here
+  // (same as the first processStep) so the spec always carries a
+  // real range. Manual / picked ranges are already on the clip.
+  if (!job.analyzed) {
+    await analyzeStep(ctx, job);
+    const again = await ownClip(ctx, clipId, deviceId);
+    if (!again)
+      return emptyPhoneRenderSpec(clipId, "This clip was not found on this device.");
+    clip = again.clip;
+    job = again.job;
+    if (clip.status === "ready")
+      return emptyPhoneRenderSpec(clipId, "This clip is already ready.");
+  }
+  const start = clip.startSec;
+  const end = clip.endSec;
+  if (start === null || end === null || end <= start)
+    return emptyPhoneRenderSpec(
+      clipId,
+      clip.statusNote ??
+        "The best moment for this clip has not been picked yet. Let the server finish checking the link, then try again.",
+    );
+
+  // Claim before the slow work (caption wait / translation) so the
+  // server driver skips this clip from this moment on.
+  await db
+    .update(schema.clips)
+    .set({
+      status: "processing",
+      stage: PHONE_RENDER_STAGE,
+      statusNote: "Rendering on your phone. Keep the app open...",
+      updatedAt: new Date(),
+    })
+    .where(eq(schema.clips.id, clip.id));
+  await db
+    .update(schema.jobs)
+    .set({ status: "processing", finishedAt: null, updatedAt: new Date() })
+    .where(eq(schema.jobs.id, job.id));
+  ctx.invalidateQueries();
+
+  try {
+    const audio = effectiveAudio(job, clip);
+    const captionLang = normalizeCaptionLang(job.captionLang);
+    const needCues = job.captions || audio.mode !== "original";
+    const clipForCues = needCues
+      ? await phoneRenderClipForCues(ctx, job, clip, start, end)
+      : clip;
+
+    let dubLines: Cue[] = [];
+    let note: string | null = null;
+    if (audio.mode === "hindi" || audio.mode === "english") {
+      const derived = await derivePhoneDubLines(
+        ctx, job, clip, clipForCues, audio.mode, audio.settings,
+      );
+      dubLines = derived.lines;
+      note = derived.note;
+    }
+
+    const cues = job.captions
+      ? await resolveRenderCues(ctx, job, clipForCues, audio.mode, dubLines)
+      : [];
+    if (job.captions && cues.length === 0 && clip.captionCues !== "[]")
+      note = [
+        note,
+        "No caption track was found for this part of the video, so this clip has no burned captions. Add caption text in the clip editor and re-render.",
+      ]
+        .filter(Boolean)
+        .join(" ");
+    // Persist what will burn (same guard as the server render) so
+    // Fix captions / .srt show the exact-language lines afterwards.
+    if (
+      cues.length > 0 &&
+      (audio.mode === "original" || captionLang !== "auto")
+    )
+      await db
+        .update(schema.clips)
+        .set({
+          captionCues: JSON.stringify(cues),
+          captionText: cues.map((c) => c.text).join("\n"),
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.clips.id, clip.id))
+        .catch(() => undefined);
+
+    const hookStyle = clip.hookStyle ?? job.hookStyle ?? "banner";
+    const hookSettings = parseJsonObject(clip.hookSettings ?? job.hookSettings);
+    const hookSecondsRaw = hookSettings.seconds;
+    const hookSeconds = Math.min(
+      8,
+      Math.max(1, typeof hookSecondsRaw === "number" ? hookSecondsRaw : 3),
+    );
+    const title =
+      clip.title ?? job.hookTitle ?? job.sourceTitle ?? `Clip ${clip.slotIndex + 1}`;
+    const spec: PhoneRenderSpec = {
+      ok: true,
+      error: null,
+      note,
+      clipId: clip.id,
+      jobId: job.id,
+      url: job.sourceUrl,
+      videoId: job.platform === "youtube" ? youtubeVideoId(job.sourceUrl) : null,
+      platform: job.platform,
+      startSec: start,
+      endSec: end,
+      durationSec: end - start,
+      quality: job.quality,
+      // Output size matches the server render (privileged renderClip):
+      // HD 1080x1920, data/fast 720x1280.
+      width: job.quality === "hd" ? 1080 : 720,
+      height: job.quality === "hd" ? 1920 : 1280,
+      layout: clip.layout ?? job.layout,
+      layoutSettings: parseJsonObject(clip.layoutSettings ?? job.layoutSettings),
+      captionsOn: job.captions,
+      captionTemplate: clip.captionTemplate ?? job.captionTemplate,
+      captionSettings: parseJsonObject(
+        clip.captionSettings ?? job.captionSettings,
+      ),
+      captionLang,
+      cues,
+      hook: {
+        text:
+          hookStyle === "none"
+            ? ""
+            : (clip.hook ?? job.hookTitle ?? "").slice(0, 80),
+        seconds: hookSeconds,
+        style: hookStyle,
+        template: clip.hookTemplate ?? job.hookTemplate ?? null,
+        settings: hookSettings,
+      },
+      watermark: job.watermark,
+      progressBar: job.progressBar,
+      normalizeAudio: job.normalizeAudio,
+      punchZoom: job.punchZoom,
+      audioMode: audio.mode,
+      audioSettings: audio.settings,
+      dubLines,
+      title,
+      seoCaption: clip.seoCaption ?? job.seoCaption,
+      fileName: phoneClipFileName(clip, job),
+    };
+    // Restart the claim window now: the phone starts rendering when
+    // it receives this spec, not when prepare began waiting.
+    await db
+      .update(schema.clips)
+      .set({ updatedAt: new Date() })
+      .where(
+        and(
+          eq(schema.clips.id, clip.id),
+          eq(schema.clips.stage, PHONE_RENDER_STAGE),
+        ),
+      )
+      .catch(() => undefined);
+    ctx.invalidateQueries();
+    return spec;
+  } catch (e) {
+    // Release the claim for the server fallback; never terminal.
+    const reason = friendlyError(
+      e instanceof Error ? e.message : "Phone render could not start.",
+    );
+    await db
+      .update(schema.clips)
+      .set({
+        status: "queued",
+        stage: "Queued",
+        statusNote: `Phone render could not start (${reason}) Making it on the server instead — keep the app open.`,
+        updatedAt: new Date(),
+      })
+      .where(
+        and(
+          eq(schema.clips.id, clip.id),
+          eq(schema.clips.stage, PHONE_RENDER_STAGE),
+        ),
+      )
+      .catch(() => undefined);
+    ctx.invalidateQueries();
+    return emptyPhoneRenderSpec(clipId, reason);
+  }
+}
+
+async function jobClipCounts(
+  ctx: Ctx,
+  jobId: number,
+): Promise<{ readyClips: number; totalClips: number }> {
+  const db = ctx.db<typeof schema>();
+  const rows = (await db
+    .select()
+    .from(schema.clips)
+    .where(eq(schema.clips.jobId, jobId))) as ClipRow[];
+  return {
+    readyClips: rows.filter((c) => c.status === "ready").length,
+    totalClips: rows.length,
+  };
+}
+
+async function markPhoneRenderedInternal(
+  ctx: Ctx,
+  clipId: number,
+  deviceId: string | undefined,
+  rawFileName: string,
+  sizeBytes: number,
+): Promise<{
+  ok: boolean;
+  error: string | null;
+  note: string;
+  clipId: number;
+  jobId: number;
+  status: Status;
+  fileName: string | null;
+  savedOnPhone: boolean;
+  readyClips: number;
+  totalClips: number;
+}> {
+  const db = ctx.db<typeof schema>();
+  const fail = (error: string) => ({
+    ok: false, error, note: error, clipId, jobId: 0,
+    status: "queued" as Status, fileName: null, savedOnPhone: false,
+    readyClips: 0, totalClips: 0,
+  });
+  const owned = await ownClip(ctx, clipId, deviceId);
+  if (!owned) return fail("This clip was not found on this device.");
+  const { clip, job } = owned;
+  const fileName = sanitizePhoneFileName(rawFileName);
+  if (!fileName) return fail("The phone file name was not valid.");
+  if (await isCancelled(ctx, job.id)) return fail("This job was cancelled.");
+  // Race: the server finished first and holds a playable blob.
+  // Keep it — clearing videoUrl for the phone copy would only lose
+  // in-app playback; the phone file still exists in the gallery.
+  if (clip.status === "ready" && clip.videoBlobKey) {
+    const counts = await jobClipCounts(ctx, job.id);
+    return {
+      ok: true, error: null,
+      note: "This clip is already ready on the server.",
+      clipId, jobId: job.id, status: "ready", fileName,
+      savedOnPhone: false, ...counts,
+    };
+  }
+  await db
+    .update(schema.clips)
+    .set({
+      status: "ready",
+      stage: "Ready",
+      statusNote: `Saved on your phone · Movies/clipkaro/${fileName}`,
+      // No server blob for a phone render. Clearing any stale blob
+      // key from a previous cut stops listClips serving the old
+      // version as this clip's videoUrl (the old blob bytes are
+      // deliberately not deleted — retention rule).
+      videoBlobKey: null,
+      videoSizeBytes: sizeBytes,
+      segmentCachePath: `${PHONE_RENDER_MARKER}${fileName}`,
+      partPaths: null,
+      chunkPaths: null,
+      updatedAt: new Date(),
+    })
+    .where(eq(schema.clips.id, clip.id));
+  // Job progress + ready counts exactly like a server render
+  // completion (joinClipInternal / recomputeJobStatus).
+  const clips = (await db
+    .select()
+    .from(schema.clips)
+    .where(eq(schema.clips.jobId, job.id))
+    .orderBy(asc(schema.clips.slotIndex))) as ClipRow[];
+  const clipIndex = clips.findIndex((c) => c.id === clip.id);
+  await setJobProgress(
+    ctx,
+    job.id,
+    `Clip ${clipIndex + 1} of ${clips.length} ready`,
+    14 + ((clipIndex + 1) / Math.max(1, clips.length)) * 84,
+    clipIndex + 1 < clips.length
+      ? `Clip ${clipIndex + 1} is ready in My clips. Making the next one...`
+      : undefined,
+  );
+  await recomputeJobStatus(ctx, job.id);
+  ctx.invalidateQueries();
+  const counts = await jobClipCounts(ctx, job.id);
+  return {
+    ok: true, error: null,
+    note: `Saved on your phone · Movies/clipkaro/${fileName}`,
+    clipId, jobId: job.id, status: "ready", fileName,
+    savedOnPhone: true, ...counts,
+  };
+}
+
+async function phoneRenderFailedInternal(
+  ctx: Ctx,
+  clipId: number,
+  deviceId: string | undefined,
+  rawReason: string,
+): Promise<{
+  ok: boolean;
+  error: string | null;
+  note: string;
+  clipId: number;
+  jobId: number;
+  status: Status;
+}> {
+  const db = ctx.db<typeof schema>();
+  const owned = await ownClip(ctx, clipId, deviceId);
+  if (!owned)
+    return {
+      ok: false, error: "This clip was not found on this device.",
+      note: "This clip was not found on this device.",
+      clipId, jobId: 0, status: "queued",
+    };
+  const { clip, job } = owned;
+  if (clip.status === "ready")
+    return {
+      ok: true, error: null, note: "This clip is already ready.",
+      clipId, jobId: job.id, status: "ready",
+    };
+  const reason = friendlyError(rawReason.trim() || "Phone render failed.");
+  const note = `Phone render could not finish (${reason}) Making it on the server instead — keep the app open.`;
+  await db
+    .update(schema.clips)
+    .set({
+      // Back to queued for the server fallback, never terminal.
+      // attempts/parts reset so the server takes its whole-clip
+      // one-pass path, not the degraded parts path.
+      status: "queued",
+      stage: "Queued",
+      statusNote: note,
+      attempts: 0,
+      partsDone: 0,
+      partPaths: null,
+      chunkPaths: null,
+      segmentCachePath: clip.segmentCachePath?.startsWith(PHONE_RENDER_MARKER)
+        ? null
+        : clip.segmentCachePath,
+      updatedAt: new Date(),
+    })
+    .where(eq(schema.clips.id, clip.id));
+  await db
+    .update(schema.jobs)
+    .set({
+      status: "processing",
+      stage: "Making on server",
+      statusNote: note,
+      finishedAt: null,
+      updatedAt: new Date(),
+    })
+    .where(eq(schema.jobs.id, job.id));
+  ctx.invalidateQueries();
+  return { ok: true, error: null, note, clipId, jobId: job.id, status: "queued" };
+}
 
 export const captionAudioInternals = {
   normalizeCaptionLang,
@@ -4951,6 +5705,70 @@ export const Actions = {
       if (!(await ownClip(ctx, args.clipId, args.deviceId))) return { ok: false };
       await failClip(ctx, args.clipId, args.note);
       return { ok: true };
+    },
+  }),
+
+  preparePhoneRender: defineAction({
+    description:
+      "Claims one clip for on-device rendering and returns the full render spec: source url/videoId, range, output size, layout + parsed layoutSettings, caption template/settings with cues already converted to the exact captionLang (clip-relative), hook, watermark, progress bar, audio mode/settings and dub lines for Hindi/English voice. The server driver skips the claimed clip; call markPhoneRendered on success or phoneRenderFailed to fall back to the server render.",
+    request: z.object({
+      ...authShape,
+      clipId: z.number().int().positive(),
+    }),
+    response: phoneRenderSpecSchema,
+    privileged: [clipEngine.analyzeSource, clipEngine.energyMoments],
+    async handler(ctx, args) {
+      return preparePhoneRenderInternal(ctx, args.clipId, args.deviceId);
+    },
+  }),
+
+  markPhoneRendered: defineAction({
+    description:
+      "Marks a clip Ready after the phone rendered it and saved the MP4 to the gallery (Movies/clipkaro/<fileName>). No server blob is stored: listClips reports videoUrl null with savedOnPhone true and phoneFileName set. Job ready counts update like a server render completion.",
+    request: z.object({
+      ...authShape,
+      clipId: z.number().int().positive(),
+      fileName: z.string().trim().min(1).max(200),
+      sizeBytes: z.number().int().positive().max(2_000_000_000),
+      durationSec: z.number().positive().max(3600),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().nullable(),
+      note: z.string(),
+      clipId: z.number(),
+      jobId: z.number(),
+      status: statusSchema,
+      fileName: z.string().nullable(),
+      savedOnPhone: z.boolean(),
+      readyClips: z.number(),
+      totalClips: z.number(),
+    }),
+    async handler(ctx, args) {
+      return markPhoneRenderedInternal(
+        ctx, args.clipId, args.deviceId, args.fileName, args.sizeBytes,
+      );
+    },
+  }),
+
+  phoneRenderFailed: defineAction({
+    description:
+      "Reports that on-device rendering could not finish. The clip goes back to queued for the server render fallback with the reason noted — never a terminal failure.",
+    request: z.object({
+      ...authShape,
+      clipId: z.number().int().positive(),
+      reason: z.string().trim().min(1).max(300),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().nullable(),
+      note: z.string(),
+      clipId: z.number(),
+      jobId: z.number(),
+      status: statusSchema,
+    }),
+    async handler(ctx, args) {
+      return phoneRenderFailedInternal(ctx, args.clipId, args.deviceId, args.reason);
     },
   }),
 

@@ -5947,6 +5947,132 @@ function handleIntersectionResults(result, left, right) {
   result.value = merged.data;
   return result;
 }
+var $ZodRecord = /* @__PURE__ */ $constructor("$ZodRecord", (inst, def) => {
+  $ZodType.init(inst, def);
+  inst._zod.parse = (payload, ctx) => {
+    const input = payload.value;
+    if (!isPlainObject(input)) {
+      payload.issues.push({
+        expected: "record",
+        code: "invalid_type",
+        input,
+        inst
+      });
+      return payload;
+    }
+    const proms = [];
+    const values = def.keyType._zod.values;
+    if (values) {
+      payload.value = {};
+      const recordKeys = new Set;
+      for (const key of values) {
+        if (typeof key === "string" || typeof key === "number" || typeof key === "symbol") {
+          recordKeys.add(typeof key === "number" ? key.toString() : key);
+          const keyResult = def.keyType._zod.run({ value: key, issues: [] }, ctx);
+          if (keyResult instanceof Promise) {
+            throw new Error("Async schemas not supported in object keys currently");
+          }
+          if (keyResult.issues.length) {
+            payload.issues.push({
+              code: "invalid_key",
+              origin: "record",
+              issues: keyResult.issues.map((iss) => finalizeIssue(iss, ctx, config())),
+              input: key,
+              path: [key],
+              inst
+            });
+            continue;
+          }
+          const outKey = keyResult.value;
+          const result = def.valueType._zod.run({ value: input[key], issues: [] }, ctx);
+          if (result instanceof Promise) {
+            proms.push(result.then((result) => {
+              if (result.issues.length) {
+                payload.issues.push(...prefixIssues(key, result.issues));
+              }
+              payload.value[outKey] = result.value;
+            }));
+          } else {
+            if (result.issues.length) {
+              payload.issues.push(...prefixIssues(key, result.issues));
+            }
+            payload.value[outKey] = result.value;
+          }
+        }
+      }
+      let unrecognized;
+      for (const key in input) {
+        if (!recordKeys.has(key)) {
+          unrecognized = unrecognized ?? [];
+          unrecognized.push(key);
+        }
+      }
+      if (unrecognized && unrecognized.length > 0) {
+        payload.issues.push({
+          code: "unrecognized_keys",
+          input,
+          inst,
+          keys: unrecognized
+        });
+      }
+    } else {
+      payload.value = {};
+      for (const key of Reflect.ownKeys(input)) {
+        if (key === "__proto__")
+          continue;
+        if (!Object.prototype.propertyIsEnumerable.call(input, key))
+          continue;
+        let keyResult = def.keyType._zod.run({ value: key, issues: [] }, ctx);
+        if (keyResult instanceof Promise) {
+          throw new Error("Async schemas not supported in object keys currently");
+        }
+        const checkNumericKey = typeof key === "string" && number.test(key) && keyResult.issues.length;
+        if (checkNumericKey) {
+          const retryResult = def.keyType._zod.run({ value: Number(key), issues: [] }, ctx);
+          if (retryResult instanceof Promise) {
+            throw new Error("Async schemas not supported in object keys currently");
+          }
+          if (retryResult.issues.length === 0) {
+            keyResult = retryResult;
+          }
+        }
+        if (keyResult.issues.length) {
+          if (def.mode === "loose") {
+            payload.value[key] = input[key];
+          } else {
+            payload.issues.push({
+              code: "invalid_key",
+              origin: "record",
+              issues: keyResult.issues.map((iss) => finalizeIssue(iss, ctx, config())),
+              input: key,
+              path: [key],
+              inst
+            });
+          }
+          continue;
+        }
+        const result = def.valueType._zod.run({ value: input[key], issues: [] }, ctx);
+        if (result instanceof Promise) {
+          proms.push(result.then((result) => {
+            if (result.issues.length) {
+              payload.issues.push(...prefixIssues(key, result.issues));
+            }
+            payload.value[keyResult.value] = result.value;
+          }));
+        } else {
+          if (result.issues.length) {
+            payload.issues.push(...prefixIssues(key, result.issues));
+          }
+          payload.value[keyResult.value] = result.value;
+        }
+      }
+    }
+    if (proms.length) {
+      return Promise.all(proms).then(() => payload);
+    }
+    return payload;
+  };
+});
 var $ZodEnum = /* @__PURE__ */ $constructor("$ZodEnum", (inst, def) => {
   $ZodType.init(inst, def);
   const values = getEnumValues(def.entries);
@@ -7262,6 +7388,42 @@ var intersectionProcessor = (schema, ctx, json, params) => {
   ];
   json.allOf = allOf;
 };
+var recordProcessor = (schema, ctx, _json, params) => {
+  const json = _json;
+  const def = schema._zod.def;
+  json.type = "object";
+  const keyType = def.keyType;
+  const keyBag = keyType._zod.bag;
+  const patterns = keyBag?.patterns;
+  if (def.mode === "loose" && patterns && patterns.size > 0) {
+    const valueSchema = process2(def.valueType, ctx, {
+      ...params,
+      path: [...params.path, "patternProperties", "*"]
+    });
+    json.patternProperties = {};
+    for (const pattern of patterns) {
+      json.patternProperties[pattern.source] = valueSchema;
+    }
+  } else {
+    if (ctx.target === "draft-07" || ctx.target === "draft-2020-12") {
+      json.propertyNames = process2(def.keyType, ctx, {
+        ...params,
+        path: [...params.path, "propertyNames"]
+      });
+    }
+    json.additionalProperties = process2(def.valueType, ctx, {
+      ...params,
+      path: [...params.path, "additionalProperties"]
+    });
+  }
+  const keyValues = keyType._zod.values;
+  if (keyValues) {
+    const validKeyValues = [...keyValues].filter((v) => typeof v === "string" || typeof v === "number");
+    if (validKeyValues.length > 0) {
+      json.required = validKeyValues;
+    }
+  }
+};
 var nullableProcessor = (schema, ctx, json, params) => {
   const def = schema._zod.def;
   const inner = process2(def.innerType, ctx, params);
@@ -7941,6 +8103,29 @@ function intersection(left, right) {
     type: "intersection",
     left,
     right
+  });
+}
+var ZodRecord = /* @__PURE__ */ $constructor("ZodRecord", (inst, def) => {
+  $ZodRecord.init(inst, def);
+  ZodType.init(inst, def);
+  inst._zod.processJSONSchema = (ctx, json, params) => recordProcessor(inst, ctx, json, params);
+  inst.keyType = def.keyType;
+  inst.valueType = def.valueType;
+});
+function record(keyType, valueType, params) {
+  if (!valueType || !valueType._zod) {
+    return new ZodRecord({
+      type: "record",
+      keyType: string2(),
+      valueType: keyType,
+      ...normalizeParams(valueType)
+    });
+  }
+  return new ZodRecord({
+    type: "record",
+    keyType,
+    valueType,
+    ...normalizeParams(params)
   });
 }
 var ZodEnum = /* @__PURE__ */ $constructor("ZodEnum", (inst, def) => {
@@ -13653,6 +13838,21 @@ async function ownClip(ctx, clipId, deviceId) {
     return null;
   return { clip, job };
 }
+var PHONE_RENDER_STAGE = "Rendering on your phone";
+var PHONE_RENDER_CLAIM_MS = 10 * 60 * 1000;
+var PHONE_RENDER_MARKER = "phone-render://";
+function phoneRenderedFileName(clip) {
+  if (clip.status !== "ready" || clip.videoBlobKey)
+    return null;
+  const path = clip.segmentCachePath;
+  if (!path || !path.startsWith(PHONE_RENDER_MARKER))
+    return null;
+  const name = path.slice(PHONE_RENDER_MARKER.length).trim();
+  return name || null;
+}
+function isPhoneRenderClaimed(clip, now = Date.now()) {
+  return clip.status === "processing" && clip.stage === PHONE_RENDER_STAGE && now - clip.updatedAt.getTime() < PHONE_RENDER_CLAIM_MS;
+}
 async function deviceJobLimitError(ctx, device) {
   const db = ctx.db();
   const mine = await db.select().from(jobs).where(eq(jobs.deviceId, device));
@@ -13728,6 +13928,8 @@ var clipSchema = object({
   stage: string2().nullable(),
   videoUrl: string2().nullable(),
   videoSizeBytes: number2().nullable(),
+  savedOnPhone: boolean2(),
+  phoneFileName: string2().nullable(),
   coverUrl: string2().nullable(),
   seoCaption: string2().nullable(),
   captionText: string2().nullable(),
@@ -13822,6 +14024,8 @@ async function clipToClient(ctx, clip, job) {
     stage: clip.stage,
     videoUrl: clip.videoBlobKey ? await ctx.blobs.getUrl(clip.videoBlobKey).catch(() => null) : null,
     videoSizeBytes: clip.videoSizeBytes,
+    savedOnPhone: phoneRenderedFileName(clip) !== null,
+    phoneFileName: phoneRenderedFileName(clip),
     coverUrl: clip.coverBlobKey ? await ctx.blobs.getUrl(clip.coverBlobKey).catch(() => null) : null,
     seoCaption: clip.seoCaption,
     captionText: clip.captionText,
@@ -16986,7 +17190,29 @@ async function processStepInternal(ctx, jobId, focusClipId, heldParts = [], sour
   if (focusClipId && !pending.some((c) => c.id === focusClipId)) {
     return step({ ok: true, done: true, note: "Clip lane finished.", clipId: focusClipId });
   }
-  const target = (focusClipId ? pending.find((c) => c.id === focusClipId) : undefined) ?? pending.find((c) => c.status === "processing" || c.status === "queued") ?? pending[0];
+  const claimed = pending.filter((c) => isPhoneRenderClaimed(c));
+  if (focusClipId && claimed.some((c) => c.id === focusClipId)) {
+    return step({
+      ok: true,
+      done: false,
+      note: "busy: rendering on your phone",
+      clipId: focusClipId
+    });
+  }
+  const unclaimed = pending.filter((c) => !isPhoneRenderClaimed(c));
+  const runnable = unclaimed.filter((c) => c.status === "processing" || c.status === "queued");
+  if (runnable.length === 0 && !(focusClipId && unclaimed.some((c) => c.id === focusClipId))) {
+    if (claimed.length > 0)
+      return step({
+        ok: true,
+        done: false,
+        note: "busy: rendering on your phone",
+        clipId: claimed[0].id
+      });
+    await recomputeJobStatus(ctx, jobId);
+    return step({ ok: false, done: true, note: "Clips need attention." });
+  }
+  const target = (focusClipId ? unclaimed.find((c) => c.id === focusClipId) : undefined) ?? runnable[0] ?? unclaimed[0];
   if (target.stage === "Finishing in background" && Date.now() - target.updatedAt.getTime() < 10 * 60 * 1000) {
     return step({
       ok: true,
@@ -17117,6 +17343,482 @@ function sanitizeTemplateSettings(raw) {
   } catch {
     return raw;
   }
+}
+var cueSchema = object({
+  start: number2(),
+  end: number2(),
+  text: string2()
+});
+var jsonObjectSchema = record(string2(), unknown());
+var audioSettingsSchema = object({
+  gender: _enum(["male", "female"]),
+  speed: number2(),
+  voiceVol: number2(),
+  bgVol: number2(),
+  muteOriginal: boolean2(),
+  originalVol: number2(),
+  mute: boolean2(),
+  censor: boolean2()
+});
+var phoneRenderSpecSchema = object({
+  ok: boolean2(),
+  error: string2().nullable(),
+  note: string2().nullable(),
+  clipId: number2(),
+  jobId: number2(),
+  url: string2(),
+  videoId: string2().nullable(),
+  platform: _enum(["youtube", "twitch", "kick", "upload"]),
+  startSec: number2(),
+  endSec: number2(),
+  durationSec: number2(),
+  quality: _enum(["data", "fast", "hd"]),
+  width: number2(),
+  height: number2(),
+  layout: layoutSchema,
+  layoutSettings: jsonObjectSchema,
+  captionsOn: boolean2(),
+  captionTemplate: captionTemplateSchema,
+  captionSettings: jsonObjectSchema,
+  captionLang: string2(),
+  cues: array(cueSchema),
+  hook: object({
+    text: string2(),
+    seconds: number2(),
+    style: string2(),
+    template: string2().nullable(),
+    settings: jsonObjectSchema
+  }),
+  watermark: string2().nullable(),
+  progressBar: boolean2(),
+  normalizeAudio: boolean2(),
+  punchZoom: boolean2(),
+  audioMode: _enum(AUDIO_MODES),
+  audioSettings: audioSettingsSchema,
+  dubLines: array(cueSchema),
+  title: string2(),
+  seoCaption: string2().nullable(),
+  fileName: string2()
+});
+function emptyPhoneRenderSpec(clipId, error) {
+  return {
+    ok: false,
+    error,
+    note: null,
+    clipId,
+    jobId: 0,
+    url: "",
+    videoId: null,
+    platform: "youtube",
+    startSec: 0,
+    endSec: 0,
+    durationSec: 0,
+    quality: "fast",
+    width: 720,
+    height: 1280,
+    layout: "gaming_pro",
+    layoutSettings: {},
+    captionsOn: false,
+    captionTemplate: "bold-yellow",
+    captionSettings: {},
+    captionLang: "auto",
+    cues: [],
+    hook: { text: "", seconds: 3, style: "banner", template: null, settings: {} },
+    watermark: null,
+    progressBar: false,
+    normalizeAudio: true,
+    punchZoom: false,
+    audioMode: "original",
+    audioSettings: { ...DEFAULT_AUDIO },
+    dubLines: [],
+    title: "",
+    seoCaption: null,
+    fileName: `clipkaro-${clipId}.mp4`
+  };
+}
+function parseJsonObject(raw) {
+  if (!raw)
+    return {};
+  try {
+    const data = JSON.parse(raw);
+    return data && typeof data === "object" && !Array.isArray(data) ? data : {};
+  } catch {
+    return {};
+  }
+}
+function youtubeVideoId2(url) {
+  return url.match(/(?:youtu\.be\/|youtube\.com\/(?:watch\?[^#]*v=|shorts\/|live\/|embed\/|v\/|clip\/))([A-Za-z0-9_-]{11})/)?.[1] ?? null;
+}
+function phoneClipFileName(clip, job) {
+  const slug = String(clip.hook || clip.title || job.hookTitle || "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40).replace(/-+$/, "");
+  return slug ? `clipkaro-${clip.id}-${slug}.mp4` : `clipkaro-${clip.id}.mp4`;
+}
+function sanitizePhoneFileName(raw) {
+  const base = raw.split(/[\\/]/).pop() ?? "";
+  let name = base.replace(/[^A-Za-z0-9._-]/g, "-").replace(/^\.+/, "").trim();
+  if (!name || name === ".mp4")
+    return null;
+  if (!/\.mp4$/i.test(name))
+    name = `${name.replace(/\.[A-Za-z0-9]{1,5}$/, "")}.mp4`;
+  if (name.length > 120)
+    name = `${name.slice(0, 116).replace(/-+$/, "")}.mp4`;
+  return name;
+}
+async function phoneRenderClipForCues(ctx, job, clip, start, end) {
+  if (clip.captionCues === "[]")
+    return clip;
+  if (clipCues(clip).length > 0)
+    return clip;
+  if (job.platform !== "youtube" || job.isLive)
+    return clip;
+  const db = ctx.db();
+  for (;; ) {
+    let trackSeen = false;
+    let phoneInPlay = false;
+    try {
+      const info = await ctx.executePrivileged(clipEngine.analyzeSource, {
+        url: job.sourceUrl,
+        cacheDir: cacheDir(ctx),
+        quality: "data",
+        captionLang: "auto",
+        captionsOn: true,
+        captionsOnly: true,
+        deviceId: job.deviceId ?? undefined
+      });
+      trackSeen = info.cues.length > 0;
+      phoneInPlay = info.phoneSegment === true;
+      const fetched = cuesForRange(info.cues, start, end);
+      if (fetched.length > 0) {
+        const updated = {
+          ...clip,
+          captionCues: JSON.stringify(fetched),
+          captionText: fetched.map((c) => c.text).join(`
+`)
+        };
+        await db.update(clips).set({
+          captionCues: updated.captionCues,
+          captionText: updated.captionText,
+          updatedAt: new Date
+        }).where(eq(clips.id, clip.id)).catch(() => {
+          return;
+        });
+        return updated;
+      }
+    } catch {}
+    if (trackSeen || !phoneInPlay)
+      return clip;
+    const now = Date.now();
+    const startedAt = captionWaitStartedAt.get(job.id) ?? now;
+    captionWaitStartedAt.set(job.id, startedAt);
+    if (now - startedAt >= CAPTION_WAIT_MS) {
+      console.log(`[captions] job ${job.id} clip ${clip.id}: no phone caption track after ${CAPTION_WAIT_MS}ms grace, phone spec without burned captions`);
+      return clip;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 2500));
+  }
+}
+async function derivePhoneDubLines(ctx, job, clip, clipForCues, mode, settings) {
+  const db = ctx.db();
+  let script = parseDubScript(clip.dubScript);
+  if (script.length > 0) {
+    const joined = script.map((l) => l.text).join(" ");
+    const devanagari = (joined.match(/[\u0900-\u097F]/g) ?? []).length;
+    const letters = (joined.match(/[A-Za-z\u0900-\u097F]/g) ?? []).length || 1;
+    const scriptIsHindi = devanagari / letters > 0.5;
+    if (clip.audioMode && clip.audioMode !== mode || mode === "english" && scriptIsHindi || mode === "hindi" && !scriptIsHindi && devanagari === 0)
+      script = [];
+  }
+  if (script.length === 0) {
+    let cues = clipCues(clipForCues);
+    if (cues.length === 0 && job.platform !== "upload") {
+      try {
+        const info = await ctx.executePrivileged(clipEngine.analyzeSource, {
+          url: job.sourceUrl,
+          cacheDir: cacheDir(ctx),
+          quality: "data",
+          captionLang: "auto",
+          captionsOn: true,
+          captionsOnly: true,
+          deviceId: job.deviceId ?? undefined
+        });
+        cues = cuesForRange(info.cues, clip.startSec ?? 0, clip.endSec ?? (clip.startSec ?? 0) + 45);
+        if (cues.length > 0 && !clip.captionCues) {
+          await db.update(clips).set({
+            captionCues: JSON.stringify(cues),
+            captionText: cues.map((c) => c.text).join(`
+`),
+            updatedAt: new Date
+          }).where(eq(clips.id, clip.id)).catch(() => {
+            return;
+          });
+        }
+      } catch {}
+    }
+    const spoken = mergeCuesToLines(cues);
+    if (spoken.length === 0) {
+      await db.update(clips).set({ dubNote: NO_SPEECH_NOTE, updatedAt: new Date }).where(eq(clips.id, clip.id)).catch(() => {
+        return;
+      });
+      return { lines: [], note: NO_SPEECH_NOTE };
+    }
+    script = await translateLines(ctx, spoken, mode, settings.censor);
+    await db.update(clips).set({
+      dubScript: JSON.stringify(script),
+      updatedAt: new Date
+    }).where(eq(clips.id, clip.id)).catch(() => {
+      return;
+    });
+  }
+  return {
+    lines: script.map((l) => ({ ...l, text: enforceScript(l.text, mode) })),
+    note: null
+  };
+}
+async function preparePhoneRenderInternal(ctx, clipId, deviceId) {
+  const db = ctx.db();
+  const owned = await ownClip(ctx, clipId, deviceId);
+  if (!owned)
+    return emptyPhoneRenderSpec(clipId, "This clip was not found on this device.");
+  let { clip, job } = owned;
+  if (await isCancelled(ctx, job.id))
+    return emptyPhoneRenderSpec(clipId, "This job was cancelled.");
+  if (clip.status === "ready")
+    return emptyPhoneRenderSpec(clipId, phoneRenderedFileName(clip) ? "This clip is already ready on your phone." : "This clip is already ready.");
+  if (job.platform === "upload")
+    return emptyPhoneRenderSpec(clipId, "Uploaded videos render on the server, not on the phone.");
+  if (job.isLive)
+    return emptyPhoneRenderSpec(clipId, "Live clips render on the server, not on the phone.");
+  if (!job.analyzed) {
+    await analyzeStep(ctx, job);
+    const again = await ownClip(ctx, clipId, deviceId);
+    if (!again)
+      return emptyPhoneRenderSpec(clipId, "This clip was not found on this device.");
+    clip = again.clip;
+    job = again.job;
+    if (clip.status === "ready")
+      return emptyPhoneRenderSpec(clipId, "This clip is already ready.");
+  }
+  const start = clip.startSec;
+  const end = clip.endSec;
+  if (start === null || end === null || end <= start)
+    return emptyPhoneRenderSpec(clipId, clip.statusNote ?? "The best moment for this clip has not been picked yet. Let the server finish checking the link, then try again.");
+  await db.update(clips).set({
+    status: "processing",
+    stage: PHONE_RENDER_STAGE,
+    statusNote: "Rendering on your phone. Keep the app open...",
+    updatedAt: new Date
+  }).where(eq(clips.id, clip.id));
+  await db.update(jobs).set({ status: "processing", finishedAt: null, updatedAt: new Date }).where(eq(jobs.id, job.id));
+  ctx.invalidateQueries();
+  try {
+    const audio = effectiveAudio(job, clip);
+    const captionLang = normalizeCaptionLang(job.captionLang);
+    const needCues = job.captions || audio.mode !== "original";
+    const clipForCues = needCues ? await phoneRenderClipForCues(ctx, job, clip, start, end) : clip;
+    let dubLines = [];
+    let note = null;
+    if (audio.mode === "hindi" || audio.mode === "english") {
+      const derived = await derivePhoneDubLines(ctx, job, clip, clipForCues, audio.mode, audio.settings);
+      dubLines = derived.lines;
+      note = derived.note;
+    }
+    const cues = job.captions ? await resolveRenderCues(ctx, job, clipForCues, audio.mode, dubLines) : [];
+    if (job.captions && cues.length === 0 && clip.captionCues !== "[]")
+      note = [
+        note,
+        "No caption track was found for this part of the video, so this clip has no burned captions. Add caption text in the clip editor and re-render."
+      ].filter(Boolean).join(" ");
+    if (cues.length > 0 && (audio.mode === "original" || captionLang !== "auto"))
+      await db.update(clips).set({
+        captionCues: JSON.stringify(cues),
+        captionText: cues.map((c) => c.text).join(`
+`),
+        updatedAt: new Date
+      }).where(eq(clips.id, clip.id)).catch(() => {
+        return;
+      });
+    const hookStyle = clip.hookStyle ?? job.hookStyle ?? "banner";
+    const hookSettings = parseJsonObject(clip.hookSettings ?? job.hookSettings);
+    const hookSecondsRaw = hookSettings.seconds;
+    const hookSeconds = Math.min(8, Math.max(1, typeof hookSecondsRaw === "number" ? hookSecondsRaw : 3));
+    const title = clip.title ?? job.hookTitle ?? job.sourceTitle ?? `Clip ${clip.slotIndex + 1}`;
+    const spec = {
+      ok: true,
+      error: null,
+      note,
+      clipId: clip.id,
+      jobId: job.id,
+      url: job.sourceUrl,
+      videoId: job.platform === "youtube" ? youtubeVideoId2(job.sourceUrl) : null,
+      platform: job.platform,
+      startSec: start,
+      endSec: end,
+      durationSec: end - start,
+      quality: job.quality,
+      width: job.quality === "hd" ? 1080 : 720,
+      height: job.quality === "hd" ? 1920 : 1280,
+      layout: clip.layout ?? job.layout,
+      layoutSettings: parseJsonObject(clip.layoutSettings ?? job.layoutSettings),
+      captionsOn: job.captions,
+      captionTemplate: clip.captionTemplate ?? job.captionTemplate,
+      captionSettings: parseJsonObject(clip.captionSettings ?? job.captionSettings),
+      captionLang,
+      cues,
+      hook: {
+        text: hookStyle === "none" ? "" : (clip.hook ?? job.hookTitle ?? "").slice(0, 80),
+        seconds: hookSeconds,
+        style: hookStyle,
+        template: clip.hookTemplate ?? job.hookTemplate ?? null,
+        settings: hookSettings
+      },
+      watermark: job.watermark,
+      progressBar: job.progressBar,
+      normalizeAudio: job.normalizeAudio,
+      punchZoom: job.punchZoom,
+      audioMode: audio.mode,
+      audioSettings: audio.settings,
+      dubLines,
+      title,
+      seoCaption: clip.seoCaption ?? job.seoCaption,
+      fileName: phoneClipFileName(clip, job)
+    };
+    await db.update(clips).set({ updatedAt: new Date }).where(and(eq(clips.id, clip.id), eq(clips.stage, PHONE_RENDER_STAGE))).catch(() => {
+      return;
+    });
+    ctx.invalidateQueries();
+    return spec;
+  } catch (e) {
+    const reason = friendlyError(e instanceof Error ? e.message : "Phone render could not start.");
+    await db.update(clips).set({
+      status: "queued",
+      stage: "Queued",
+      statusNote: `Phone render could not start (${reason}) Making it on the server instead \u2014 keep the app open.`,
+      updatedAt: new Date
+    }).where(and(eq(clips.id, clip.id), eq(clips.stage, PHONE_RENDER_STAGE))).catch(() => {
+      return;
+    });
+    ctx.invalidateQueries();
+    return emptyPhoneRenderSpec(clipId, reason);
+  }
+}
+async function jobClipCounts(ctx, jobId) {
+  const db = ctx.db();
+  const rows = await db.select().from(clips).where(eq(clips.jobId, jobId));
+  return {
+    readyClips: rows.filter((c) => c.status === "ready").length,
+    totalClips: rows.length
+  };
+}
+async function markPhoneRenderedInternal(ctx, clipId, deviceId, rawFileName, sizeBytes) {
+  const db = ctx.db();
+  const fail = (error) => ({
+    ok: false,
+    error,
+    note: error,
+    clipId,
+    jobId: 0,
+    status: "queued",
+    fileName: null,
+    savedOnPhone: false,
+    readyClips: 0,
+    totalClips: 0
+  });
+  const owned = await ownClip(ctx, clipId, deviceId);
+  if (!owned)
+    return fail("This clip was not found on this device.");
+  const { clip, job } = owned;
+  const fileName = sanitizePhoneFileName(rawFileName);
+  if (!fileName)
+    return fail("The phone file name was not valid.");
+  if (await isCancelled(ctx, job.id))
+    return fail("This job was cancelled.");
+  if (clip.status === "ready" && clip.videoBlobKey) {
+    const counts = await jobClipCounts(ctx, job.id);
+    return {
+      ok: true,
+      error: null,
+      note: "This clip is already ready on the server.",
+      clipId,
+      jobId: job.id,
+      status: "ready",
+      fileName,
+      savedOnPhone: false,
+      ...counts
+    };
+  }
+  await db.update(clips).set({
+    status: "ready",
+    stage: "Ready",
+    statusNote: `Saved on your phone \xB7 Movies/clipkaro/${fileName}`,
+    videoBlobKey: null,
+    videoSizeBytes: sizeBytes,
+    segmentCachePath: `${PHONE_RENDER_MARKER}${fileName}`,
+    partPaths: null,
+    chunkPaths: null,
+    updatedAt: new Date
+  }).where(eq(clips.id, clip.id));
+  const clips2 = await db.select().from(clips).where(eq(clips.jobId, job.id)).orderBy(asc(clips.slotIndex));
+  const clipIndex = clips2.findIndex((c) => c.id === clip.id);
+  await setJobProgress(ctx, job.id, `Clip ${clipIndex + 1} of ${clips2.length} ready`, 14 + (clipIndex + 1) / Math.max(1, clips2.length) * 84, clipIndex + 1 < clips2.length ? `Clip ${clipIndex + 1} is ready in My clips. Making the next one...` : undefined);
+  await recomputeJobStatus(ctx, job.id);
+  ctx.invalidateQueries();
+  const counts = await jobClipCounts(ctx, job.id);
+  return {
+    ok: true,
+    error: null,
+    note: `Saved on your phone \xB7 Movies/clipkaro/${fileName}`,
+    clipId,
+    jobId: job.id,
+    status: "ready",
+    fileName,
+    savedOnPhone: true,
+    ...counts
+  };
+}
+async function phoneRenderFailedInternal(ctx, clipId, deviceId, rawReason) {
+  const db = ctx.db();
+  const owned = await ownClip(ctx, clipId, deviceId);
+  if (!owned)
+    return {
+      ok: false,
+      error: "This clip was not found on this device.",
+      note: "This clip was not found on this device.",
+      clipId,
+      jobId: 0,
+      status: "queued"
+    };
+  const { clip, job } = owned;
+  if (clip.status === "ready")
+    return {
+      ok: true,
+      error: null,
+      note: "This clip is already ready.",
+      clipId,
+      jobId: job.id,
+      status: "ready"
+    };
+  const reason = friendlyError(rawReason.trim() || "Phone render failed.");
+  const note = `Phone render could not finish (${reason}) Making it on the server instead \u2014 keep the app open.`;
+  await db.update(clips).set({
+    status: "queued",
+    stage: "Queued",
+    statusNote: note,
+    attempts: 0,
+    partsDone: 0,
+    partPaths: null,
+    chunkPaths: null,
+    segmentCachePath: clip.segmentCachePath?.startsWith(PHONE_RENDER_MARKER) ? null : clip.segmentCachePath,
+    updatedAt: new Date
+  }).where(eq(clips.id, clip.id));
+  await db.update(jobs).set({
+    status: "processing",
+    stage: "Making on server",
+    statusNote: note,
+    finishedAt: null,
+    updatedAt: new Date
+  }).where(eq(jobs.id, job.id));
+  ctx.invalidateQueries();
+  return { ok: true, error: null, note, clipId, jobId: job.id, status: "queued" };
 }
 var Actions = {
   listJobs: defineAction({
@@ -17776,6 +18478,62 @@ var Actions = {
         return { ok: false };
       await failClip(ctx, args.clipId, args.note);
       return { ok: true };
+    }
+  }),
+  preparePhoneRender: defineAction({
+    description: "Claims one clip for on-device rendering and returns the full render spec: source url/videoId, range, output size, layout + parsed layoutSettings, caption template/settings with cues already converted to the exact captionLang (clip-relative), hook, watermark, progress bar, audio mode/settings and dub lines for Hindi/English voice. The server driver skips the claimed clip; call markPhoneRendered on success or phoneRenderFailed to fall back to the server render.",
+    request: object({
+      ...authShape,
+      clipId: number2().int().positive()
+    }),
+    response: phoneRenderSpecSchema,
+    privileged: [clipEngine.analyzeSource, clipEngine.energyMoments],
+    async handler(ctx, args) {
+      return preparePhoneRenderInternal(ctx, args.clipId, args.deviceId);
+    }
+  }),
+  markPhoneRendered: defineAction({
+    description: "Marks a clip Ready after the phone rendered it and saved the MP4 to the gallery (Movies/clipkaro/<fileName>). No server blob is stored: listClips reports videoUrl null with savedOnPhone true and phoneFileName set. Job ready counts update like a server render completion.",
+    request: object({
+      ...authShape,
+      clipId: number2().int().positive(),
+      fileName: string2().trim().min(1).max(200),
+      sizeBytes: number2().int().positive().max(2000000000),
+      durationSec: number2().positive().max(3600)
+    }),
+    response: object({
+      ok: boolean2(),
+      error: string2().nullable(),
+      note: string2(),
+      clipId: number2(),
+      jobId: number2(),
+      status: statusSchema,
+      fileName: string2().nullable(),
+      savedOnPhone: boolean2(),
+      readyClips: number2(),
+      totalClips: number2()
+    }),
+    async handler(ctx, args) {
+      return markPhoneRenderedInternal(ctx, args.clipId, args.deviceId, args.fileName, args.sizeBytes);
+    }
+  }),
+  phoneRenderFailed: defineAction({
+    description: "Reports that on-device rendering could not finish. The clip goes back to queued for the server render fallback with the reason noted \u2014 never a terminal failure.",
+    request: object({
+      ...authShape,
+      clipId: number2().int().positive(),
+      reason: string2().trim().min(1).max(300)
+    }),
+    response: object({
+      ok: boolean2(),
+      error: string2().nullable(),
+      note: string2(),
+      clipId: number2(),
+      jobId: number2(),
+      status: statusSchema
+    }),
+    async handler(ctx, args) {
+      return phoneRenderFailedInternal(ctx, args.clipId, args.deviceId, args.reason);
     }
   }),
   joinClipChunk: defineAction({
@@ -19842,7 +20600,7 @@ function maybeKickJobDriver(action, rawArgs, result) {
       kickJobDriver(a.jobId, deviceId);
     else if (action === "processStep" && typeof a.jobId === "number" && r.done !== true)
       kickJobDriver(a.jobId, deviceId, typeof a.clipId === "number" ? a.clipId : undefined);
-    else if ((action === "rerenderClip" || action === "joinClip") && typeof a.clipId === "number" && (action === "rerenderClip" || r.done !== true)) {
+    else if (typeof a.clipId === "number" && (action === "rerenderClip" || (action === "phoneRenderFailed" || action === "markPhoneRendered") && r.ok === true || action === "joinClip" && r.done !== true)) {
       const clipId = a.clipId;
       db.select({ jobId: clips.jobId }).from(clips).where(eq(clips.id, clipId)).then(([clip]) => {
         if (clip)
@@ -20472,7 +21230,7 @@ async function handleRequest(req) {
       return json({
         ok: true,
         service: "clipkaro",
-        version: "phone-segment-v16",
+        version: "phone-segment-v17",
         phoneLibrary: true,
         phoneCaptions: true,
         phoneTts: true,
