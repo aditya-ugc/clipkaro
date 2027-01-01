@@ -2172,12 +2172,31 @@ function userStats(user: AuthUser) {
   return { jobs, clipsTotal, clipsReady, making, phoneClips, history, recentJobs };
 }
 function publicUser(u: AuthUser) { return { id: u.id, email: u.email, phone: u.phone, accountDeviceId: u.account_device_id, createdAt: u.created_at, lastLoginAt: u.last_login_at }; }
+function ensureFeatureTable(): void {
+  // Migration 0012 creates this on boot; this guard keeps the
+  // endpoint working even if a deploy misses the migration file.
+  sqlite.exec("CREATE TABLE IF NOT EXISTS feature_requests (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, identifier TEXT, title TEXT NOT NULL, detail TEXT, created_at INTEGER NOT NULL)");
+}
+function httpsUrlOrNull(v: string | undefined): string | null {
+  const s = (v || "").trim();
+  return /^https:\/\/[^\s]+$/i.test(s) ? s : null;
+}
 async function handleAuth(req: Request, url: URL): Promise<Response> {
   const path = url.pathname;
+  if (path === "/app-config" && req.method === "GET") {
+    // Owner-set links (Render env) so the support QR / Instagram
+    // can change after deploy without a new APK. Null = not set
+    // yet; the app shows an honest placeholder, never a fake QR.
+    return json({
+      supportQrUrl: httpsUrlOrNull(process.env.SUPPORT_QR_URL),
+      instagramUrl: httpsUrlOrNull(process.env.INSTAGRAM_URL),
+      supportNote: (process.env.SUPPORT_NOTE || "").trim().slice(0, 300) || null,
+    });
+  }
   if (path === "/update-check" && req.method === "GET") {
     const current = Number(url.searchParams.get("versionCode") || 0);
-    const latest = Number(process.env.LATEST_VERSION_CODE || 20);
-    return json({ updateAvailable: latest > current, latestVersionCode: latest, latestVersionName: process.env.LATEST_VERSION_NAME || "5.0", apkUrl: process.env.LATEST_APK_URL || "https://github.com/aditya-ugc/clipkaro-final/releases/tag/v1.0", notes: process.env.LATEST_UPDATE_NOTES || "Login, account history and updates." });
+    const latest = Number(process.env.LATEST_VERSION_CODE || 22);
+    return json({ updateAvailable: latest > current, latestVersionCode: latest, latestVersionName: process.env.LATEST_VERSION_NAME || "5.2", apkUrl: process.env.LATEST_APK_URL || "https://github.com/aditya-ugc/clipkaro-final/releases/tag/v1.0", notes: process.env.LATEST_UPDATE_NOTES || "Login first, account page, request a feature and support." });
   }
   if (path === "/admin" && req.method === "GET") return new Response(ADMIN_HTML, { headers: { "content-type": "text/html; charset=utf-8" } });
   if (path.startsWith("/admin/")) {
@@ -2195,6 +2214,10 @@ async function handleAuth(req: Request, url: URL): Promise<Response> {
       return json({ users, totals });
     }
     if (path === "/admin/logins") return json({ logins: sqlite.query("SELECT identifier,channel,created_at FROM login_events ORDER BY id DESC LIMIT 100").all() });
+    if (path === "/admin/feature-requests") {
+      ensureFeatureTable();
+      return json({ featureRequests: sqlite.query("SELECT f.id,f.title,f.detail,f.created_at,COALESCE(u.email,u.phone,f.identifier) identifier FROM feature_requests f LEFT JOIN users u ON u.id=f.user_id ORDER BY f.id DESC LIMIT 200").all() });
+    }
     return json({ error: "Not found." }, 404);
   }
   if (path === "/auth/request-otp" && req.method === "POST") {
@@ -2280,6 +2303,21 @@ async function handleAuth(req: Request, url: URL): Promise<Response> {
     }
     return json({ ok: true, saved, stats: userStats(user) });
   }
+  if (path === "/auth/feature-request" && req.method === "POST") {
+    if (!user) return json({ error: "Login required." }, 401);
+    const body = await req.json().catch(() => ({})) as any;
+    const title = String(body.title || "").trim().slice(0, 120);
+    const detail = String(body.detail || "").trim().slice(0, 2000);
+    if (title.length < 3) return json({ error: "Write a short title for your request." }, 400);
+    ensureFeatureTable();
+    const now = Date.now();
+    const recent = sqlite.query("SELECT COUNT(*) n, MAX(created_at) last FROM feature_requests WHERE user_id=? AND created_at>?").get(user.id, now - 24 * 60 * 60 * 1000) as any;
+    if ((recent?.n ?? 0) >= 5) return json({ error: "You have sent 5 requests today. Please try again tomorrow." }, 429);
+    if (recent?.last && now - recent.last < 60_000) return json({ error: "Wait a minute before sending another request." }, 429);
+    sqlite.query("INSERT INTO feature_requests(user_id,identifier,title,detail,created_at) VALUES(?,?,?,?,?)")
+      .run(user.id, user.email || user.phone, title, detail || null, now);
+    return json({ ok: true });
+  }
   return json({ error: "Not found." }, 404);
 }
 const ADMIN_HTML = `<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><title>clipkaro admin</title>
@@ -2292,7 +2330,8 @@ const ADMIN_HTML = `<!doctype html><meta name="viewport" content="width=device-w
 async function load(){const t=document.getElementById('t').value;localStorage.setItem('ck-admin',t);
 const h={'x-admin-token':t};const u=await(await fetch('/admin/users',{headers:h})).json();
 const l=await(await fetch('/admin/logins',{headers:h})).json();
-document.getElementById('out').textContent=JSON.stringify({totals:u.totals,users:u.users,recentLogins:l.logins},null,2);}
+const f=await(await fetch('/admin/feature-requests',{headers:h})).json();
+document.getElementById('out').textContent=JSON.stringify({totals:u.totals,users:u.users,recentLogins:l.logins,featureRequests:f.featureRequests},null,2);}
 document.getElementById('t').value=localStorage.getItem('ck-admin')||'';
 </script></body>`;
 
@@ -2310,7 +2349,8 @@ function isCorsPath(pathname: string): boolean {
     pathname.startsWith("/blobs/") ||
     pathname.startsWith("/auth/") ||
     pathname.startsWith("/admin") ||
-    pathname === "/update-check"
+    pathname === "/update-check" ||
+    pathname === "/app-config"
   );
 }
 
@@ -2352,6 +2392,10 @@ async function handleRequest(req: Request): Promise<Response> {
           auth: true,
           adminPanel: true,
           updateCheck: true,
+          appConfig: true,
+          featureRequests: true,
+          supportQrConfigured: !!httpsUrlOrNull(process.env.SUPPORT_QR_URL),
+          instagramConfigured: !!httpsUrlOrNull(process.env.INSTAGRAM_URL),
           otpEmailConfigured: !!(process.env.RESEND_API_KEY || process.env.BREVO_API_KEY || process.env.SMTP_HOST),
           otpSmsConfigured: !!(process.env.MSG91_AUTH_KEY || process.env.TWILIO_ACCOUNT_SID),
           devOtp: process.env.AUTH_DEV_OTP === "1",
@@ -2395,7 +2439,7 @@ async function handleRequest(req: Request): Promise<Response> {
           );
         }
       }
-      if (pathname.startsWith("/auth/") || pathname.startsWith("/admin") || pathname === "/update-check") return handleAuth(req, url);
+      if (pathname.startsWith("/auth/") || pathname.startsWith("/admin") || pathname === "/update-check" || pathname === "/app-config") return handleAuth(req, url);
       if (pathname === "/phone-segment")
         return handlePhoneSegment(req, url);
       if (pathname === "/phone-captions")
