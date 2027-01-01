@@ -2149,7 +2149,7 @@ async function sendSmsOtp(phone: string, code: string): Promise<string> {
     const r = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${sid}/Messages.json`, { method: "POST", headers: { authorization: "Basic " + Buffer.from(`${sid}:${process.env.TWILIO_AUTH_TOKEN}`).toString("base64"), "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ To: phone, From: process.env.TWILIO_FROM, Body: `Your clipkaro login code is ${code}. It expires in 10 minutes.` }) });
     if (!r.ok) throw new Error(`SMS provider failed (${r.status})`); return "twilio";
   }
-  throw new Error("SMS OTP is not configured yet. The owner needs MSG91 (India) or Twilio keys on the server. SMS costs money per message; email OTP can be free.");
+  throw new Error("Phone SMS login is not available yet. Please use Email to create your account.");
 }
 type AuthUser = { id: number; email: string | null; phone: string | null; account_device_id: string; created_at: number; last_login_at: number | null };
 function sessionUser(req: Request): AuthUser | null {
