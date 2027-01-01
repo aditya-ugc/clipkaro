@@ -21215,25 +21215,60 @@ function normPhone(v) {
     p = "+91" + p;
   return /^\+[1-9]\d{7,14}$/.test(p) ? p : null;
 }
+function emailProvidersConfigured() {
+  const list = [];
+  if (process.env.BREVO_API_KEY)
+    list.push("brevo");
+  if (process.env.RESEND_API_KEY)
+    list.push("resend");
+  if (process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS)
+    list.push("smtp");
+  return list;
+}
+function otpFromAddress(fallback) {
+  const raw = (process.env.OTP_FROM_EMAIL || "").trim();
+  if (!raw)
+    return fallback;
+  const m = raw.match(/<([^<>]+)>/);
+  return (m ? m[1] : raw).trim() || fallback;
+}
 async function sendEmailOtp(email, code) {
   const text = `Your clipkaro login code is ${code}. It expires in 10 minutes.`;
-  if (process.env.RESEND_API_KEY) {
-    const r = await fetch("https://api.resend.com/emails", { method: "POST", headers: { authorization: `Bearer ${process.env.RESEND_API_KEY}`, "content-type": "application/json" }, body: JSON.stringify({ from: process.env.OTP_FROM_EMAIL || "clipkaro <onboarding@resend.dev>", to: [email], subject: "Your clipkaro login code", text }) });
-    if (!r.ok)
-      throw new Error(`Email provider failed (${r.status})`);
-    return "resend";
+  const subject = "Your clipkaro login code";
+  const attempts = [];
+  if (process.env.BREVO_API_KEY)
+    attempts.push({ name: "brevo", run: async () => {
+      const r = await fetch("https://api.brevo.com/v3/smtp/email", { method: "POST", signal: AbortSignal.timeout(1e4), headers: { "api-key": process.env.BREVO_API_KEY, "content-type": "application/json" }, body: JSON.stringify({ sender: { email: otpFromAddress("no-reply@clipkaro.app"), name: "clipkaro" }, to: [{ email }], subject, textContent: text }) });
+      if (!r.ok) {
+        const e = new Error(`brevo ${r.status}`);
+        e.status = r.status;
+        throw e;
+      }
+    } });
+  if (process.env.RESEND_API_KEY)
+    attempts.push({ name: "resend", run: async () => {
+      const from = process.env.OTP_FROM_EMAIL ? `clipkaro <${otpFromAddress("onboarding@resend.dev")}>` : "clipkaro <onboarding@resend.dev>";
+      const r = await fetch("https://api.resend.com/emails", { method: "POST", signal: AbortSignal.timeout(1e4), headers: { authorization: `Bearer ${process.env.RESEND_API_KEY}`, "content-type": "application/json" }, body: JSON.stringify({ from, to: [email], subject, text }) });
+      if (!r.ok) {
+        const e = new Error(`resend ${r.status}`);
+        e.status = r.status;
+        throw e;
+      }
+    } });
+  if (process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS)
+    attempts.push({ name: "smtp", run: () => smtpSend(email, text) });
+  if (!attempts.length)
+    console.error("[otp-email] no email provider configured (set BREVO_API_KEY, RESEND_API_KEY, or SMTP_HOST/SMTP_USER/SMTP_PASS)");
+  for (const a of attempts) {
+    try {
+      await a.run();
+      return a.name;
+    } catch (e) {
+      const err = e;
+      console.error(`[otp-email] provider=${a.name} failed${err.status ? ` status=${err.status}` : ` error=${String(err.message || err).slice(0, 120)}`}`);
+    }
   }
-  if (process.env.BREVO_API_KEY) {
-    const r = await fetch("https://api.brevo.com/v3/smtp/email", { method: "POST", headers: { "api-key": process.env.BREVO_API_KEY, "content-type": "application/json" }, body: JSON.stringify({ sender: { email: process.env.OTP_FROM_EMAIL || "no-reply@clipkaro.app", name: "clipkaro" }, to: [{ email }], subject: "Your clipkaro login code", textContent: text }) });
-    if (!r.ok)
-      throw new Error(`Email provider failed (${r.status})`);
-    return "brevo";
-  }
-  if (process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS) {
-    await smtpSend(email, text);
-    return "smtp";
-  }
-  throw new Error("Email OTP is not configured yet. The owner needs to set RESEND_API_KEY (free) or SMTP_HOST/SMTP_USER/SMTP_PASS on the server.");
+  throw new Error("Could not send the code right now. Please try again in a minute.");
 }
 async function smtpSend(to, text) {
   const host = process.env.SMTP_HOST, port = Number(process.env.SMTP_PORT || 465);
@@ -21575,7 +21610,8 @@ async function handleRequest(req) {
         featureRequests: true,
         supportQrConfigured: !!httpsUrlOrNull(process.env.SUPPORT_QR_URL),
         instagramConfigured: !!httpsUrlOrNull(process.env.INSTAGRAM_URL),
-        otpEmailConfigured: !!(process.env.RESEND_API_KEY || process.env.BREVO_API_KEY || process.env.SMTP_HOST),
+        otpEmailConfigured: emailProvidersConfigured().length > 0,
+        emailProviders: emailProvidersConfigured(),
         otpSmsConfigured: !!(process.env.MSG91_AUTH_KEY || process.env.TWILIO_ACCOUNT_SID),
         devOtp: process.env.AUTH_DEV_OTP === "1",
         persistence: process.env.DATABASE_URL ? "external-db-configured" : "sqlite-ephemeral-host",
