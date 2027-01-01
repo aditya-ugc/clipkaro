@@ -69,6 +69,7 @@ import {
   type ApiResponse,
   type PhoneClip,
   type PhoneRenderProgress,
+  APP_VERSION_NAME, checkForUpdate, fetchMe, getAuthState, logoutAccount, requestOtp, syncPhoneClipsToAccount, verifyOtp, type AuthState,
 } from "./api";
 
 const FIELDS = actionFields<typeof Actions>();
@@ -81,7 +82,7 @@ type Layout = Job["layout"];
 type CaptionTemplate = Job["captionTemplate"];
 type Status = Job["status"];
 type Platform = Job["platform"];
-type Tab = "create" | "clips" | "trending";
+type Tab = "create" | "clips" | "trending" | "account";
 
 // ---------- settings types ----------
 
@@ -10562,6 +10563,102 @@ function TrendingTab({
   );
 }
 
+
+// ---------- Account: login, history, update ----------
+function AccountTab({ showNotice }: { showNotice: (s: string) => void }) {
+  const queryClient = useQueryClient();
+  const [auth, setAuth] = useState<AuthState | null>(() => getAuthState());
+  const [channel, setChannel] = useState<"email" | "phone">("email");
+  const [identifier, setIdentifier] = useState("");
+  const [code, setCode] = useState("");
+  const [sent, setSent] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [me, setMe] = useState<any>(null);
+  const [update, setUpdate] = useState<any>(null);
+  useEffect(() => { void checkForUpdate().then(setUpdate); }, []);
+  useEffect(() => {
+    if (!auth) { setMe(null); return; }
+    void syncPhoneClipsToAccount().then(() => fetchMe()).then(setMe).catch(() => setMe(null));
+  }, [auth]);
+  const refreshLibrary = () => { queryClient.invalidateQueries({ queryKey: ["clips"] }); queryClient.invalidateQueries({ queryKey: ["jobs"] }); };
+  const send = async () => {
+    setBusy(true); setError(null);
+    try {
+      const r = await requestOtp(channel, identifier.trim());
+      setSent(true);
+      showNotice(r.devOtp ? `Dev code: ${r.devOtp}` : `Code sent to your ${channel}.`);
+      if (r.devOtp) setCode(r.devOtp);
+    } catch (e) { setError((e as Error).message); } finally { setBusy(false); }
+  };
+  const verify = async () => {
+    setBusy(true); setError(null);
+    try {
+      const r = await verifyOtp(channel, identifier.trim(), code.trim());
+      setAuth(getAuthState()); refreshLibrary();
+      showNotice(r.isNew ? "Account created. Your clips are now saved to your account." : "Welcome back. Your account clips are loaded.");
+    } catch (e) { setError((e as Error).message); } finally { setBusy(false); }
+  };
+  const logout = async () => { setBusy(true); await logoutAccount(); setAuth(null); setSent(false); setCode(""); refreshLibrary(); setBusy(false); showNotice("Logged out. Login again anytime to get your clips back."); };
+  const stats = me?.stats;
+  return (
+    <div className="mx-auto w-full max-w-[560px] px-4 pb-32 pt-4">
+      <h1 className="font-[family-name:var(--font-display)] text-3xl font-extrabold">Account</h1>
+      <p className="mt-1 text-sm text-[var(--dim)]">Login once and your clips, history and layouts stay saved to your account — even after an update or a new phone.</p>
+      {update?.updateAvailable && (
+        <div className="mt-4 rounded-3xl border border-[var(--accent)]/40 bg-[var(--surface)] p-4">
+          <p className="font-extrabold">Update available: v{update.latestVersionName}</p>
+          <p className="mt-1 text-sm text-[var(--dim)]">{update.notes || "A new clipkaro version is ready."} Your account and clips stay safe.</p>
+          <a href={update.apkUrl} target="_blank" rel="noreferrer" className="mt-3 flex items-center justify-center gap-2 rounded-full bg-[var(--accent)] py-3 font-extrabold text-[var(--on-accent)]">Update Now</a>
+        </div>
+      )}
+      {!auth ? (
+        <div className="mt-5 rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-4">
+          <div className="flex rounded-full bg-[var(--bg)] p-1">
+            {(["email", "phone"] as const).map((c) => (
+              <button key={c} type="button" onClick={() => { setChannel(c); setSent(false); }} className={`flex-1 rounded-full py-2.5 text-sm font-extrabold capitalize ${channel === c ? "bg-[var(--accent)] text-[var(--on-accent)]" : "text-[var(--dim)]"}`}>{c === "email" ? "Email" : "Phone"}</button>
+            ))}
+          </div>
+          <label className="mt-4 block text-sm font-bold">{channel === "email" ? "Email address" : "Phone number"}</label>
+          <input value={identifier} onChange={(e) => setIdentifier(e.target.value)} inputMode={channel === "email" ? "email" : "tel"} placeholder={channel === "email" ? "you@example.com" : "+91 98765 43210"} className="mt-2 w-full rounded-2xl border border-[var(--border)] bg-[var(--bg)] px-4 py-3.5 outline-none" />
+          {sent && (<>
+            <label className="mt-4 block text-sm font-bold">6-digit code</label>
+            <input value={code} onChange={(e) => setCode(e.target.value.replace(/\D/g, "").slice(0, 6))} inputMode="numeric" placeholder="123456" className="mt-2 w-full rounded-2xl border border-[var(--border)] bg-[var(--bg)] px-4 py-3.5 text-center text-xl font-extrabold tracking-[0.4em] outline-none" />
+          </>)}
+          {error && <p className="mt-3 rounded-2xl bg-red-500/10 px-4 py-3 text-sm font-semibold text-red-300">{error}</p>}
+          {!sent ? (
+            <button type="button" disabled={busy || !identifier.trim()} onClick={send} className="mt-4 w-full rounded-full bg-[var(--accent)] py-3.5 font-extrabold text-[var(--on-accent)] disabled:opacity-50">{busy ? "Sending code..." : "Send OTP code"}</button>
+          ) : (<>
+            <button type="button" disabled={busy || code.length !== 6} onClick={verify} className="mt-4 w-full rounded-full bg-[var(--accent)] py-3.5 font-extrabold text-[var(--on-accent)] disabled:opacity-50">{busy ? "Checking..." : "Verify & login"}</button>
+            <button type="button" disabled={busy} onClick={send} className="mt-2 w-full rounded-full py-2.5 text-sm font-bold text-[var(--dim)]">Resend code</button>
+          </>)}
+          <p className="mt-3 text-xs leading-relaxed text-[var(--dim)]">New here? The same code creates your account. No password to remember. You can keep using clipkaro as a guest, but only an account keeps your history across phones.</p>
+        </div>
+      ) : (
+        <div className="mt-5 rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-4">
+          <p className="text-sm text-[var(--dim)]">Logged in as</p>
+          <p className="mt-0.5 break-all text-lg font-extrabold">{auth.user.email || auth.user.phone}</p>
+          <div className="mt-4 grid grid-cols-3 gap-2 text-center">
+            {[[stats?.clipsReady ?? "–", "Ready clips"], [stats?.clipsTotal ?? "–", "Total clips"], [stats?.jobs ?? "–", "Jobs"]].map(([v, l]) => (
+              <div key={String(l)} className="rounded-2xl bg-[var(--bg)] px-2 py-3"><p className="text-xl font-extrabold text-[var(--accent)]">{v}</p><p className="text-[11px] font-bold text-[var(--dim)]">{l}</p></div>
+            ))}
+          </div>
+          <p className="mt-3 text-sm text-[var(--dim)]">Saved on this phone: <b className="text-[var(--text)]">{stats?.phoneClips ?? "–"} clips</b> in account history.</p>
+          {!!stats?.recentJobs?.length && (<>
+            <h2 className="mt-5 font-extrabold">Recent history</h2>
+            <ul className="mt-2 space-y-2">{stats.recentJobs.map((j: any) => (
+              <li key={j.id} className="flex items-center justify-between gap-3 rounded-2xl bg-[var(--bg)] px-3 py-2.5 text-sm"><span className="min-w-0 truncate font-semibold">{j.source_title || "Clip job"}</span><span className="shrink-0 text-xs font-bold capitalize text-[var(--dim)]">{String(j.status).replace("_", " ")}</span></li>
+            ))}</ul>
+          </>)}
+          <button type="button" disabled={busy} onClick={logout} className="mt-5 w-full rounded-full border border-[var(--border)] py-3.5 font-extrabold active:scale-[0.98]">Log out</button>
+          <p className="mt-2 text-center text-xs text-[var(--dim)]">Your clips stay in your account after logout.</p>
+        </div>
+      )}
+      <p className="mt-4 text-center text-xs text-[var(--dim)]">clipkaro v{APP_VERSION_NAME}</p>
+    </div>
+  );
+}
+
 // ---------- App shell ----------
 
 export function App() {
@@ -10987,6 +11084,7 @@ export function App() {
       badge: activeCount > 0 ? activeCount : readyCount > 0 ? readyCount : undefined,
     },
     { value: "trending", label: "Trending", icon: <TrendingUp className="h-6 w-6" aria-hidden /> },
+    { value: "account", label: "Account", icon: <User className="h-6 w-6" aria-hidden /> },
   ];
 
   return (
@@ -11058,6 +11156,7 @@ export function App() {
             showNotice={setNotice}
           />
         )}
+        {tab === "account" && <AccountTab showNotice={setNotice} />}
         {tab === "trending" && (
           <TrendingTab
             onClipIt={(url) => {

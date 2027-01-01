@@ -61,7 +61,7 @@ const sessionDeviceId = `dev-${Date.now().toString(36)}-${Math.random()
 
 let nativeDeviceId: string | null = null;
 
-export function getDeviceId(): string {
+function getDeviceIdRaw(): string {
   // APK: stable ID from native SharedPreferences (survives WebView
   // storage clears). adoptDeviceId seeds it with the existing
   // localStorage ID on first use so the current library is kept.
@@ -100,6 +100,13 @@ export function getDeviceId(): string {
     // so the flow still works end to end.
     return sessionDeviceId;
   }
+}
+
+
+export function getDeviceId(): string {
+  // Logged in: account is the permanent library identity (all devices).
+  try { const raw = localStorage.getItem("clipkaro-auth-v1"); if (raw) { const a = JSON.parse(raw); if (a?.user?.accountDeviceId) return a.user.accountDeviceId; } } catch { /* guest */ }
+  return getDeviceIdRaw();
 }
 
 declare global {
@@ -4126,3 +4133,41 @@ export const api = new Proxy(rawApi, {
 //
 // They are also available directly from "@hatch/space-sdk/client".
 export type { ApiRequest, ApiResponse } from "@hatch/space-sdk/client";
+
+// ---------- launch: account auth + update check ----------
+export const APP_VERSION_CODE = 20;
+export const APP_VERSION_NAME = "5.0";
+const AUTH_KEY = "clipkaro-auth-v1";
+export interface AuthUser { id: number; email: string | null; phone: string | null; accountDeviceId: string; createdAt: number; lastLoginAt: number | null }
+export interface AuthState { token: string; user: AuthUser }
+export function getAuthState(): AuthState | null {
+  try { const raw = localStorage.getItem(AUTH_KEY); if (!raw) return null; const p = JSON.parse(raw); return p?.token && p?.user?.accountDeviceId ? p : null; } catch { return null; }
+}
+function setAuthState(s: AuthState | null) { try { s ? localStorage.setItem(AUTH_KEY, JSON.stringify(s)) : localStorage.removeItem(AUTH_KEY); } catch { /* ignore */ } }
+export function getGuestDeviceId(): string { return getDeviceIdRaw(); }
+async function authFetch(path: string, init: RequestInit = {}): Promise<any> {
+  const auth = getAuthState();
+  const r = await fetch(apiUrl(path), { ...init, headers: { "content-type": "application/json", ...(auth ? { authorization: `Bearer ${auth.token}` } : {}), ...(init.headers || {}) } });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data?.error || `Request failed (${r.status})`);
+  return data;
+}
+export async function requestOtp(channel: "email" | "phone", identifier: string) {
+  return authFetch("auth/request-otp", { method: "POST", body: JSON.stringify({ channel, identifier }) });
+}
+export async function verifyOtp(channel: "email" | "phone", identifier: string, code: string) {
+  const data = await authFetch("auth/verify", { method: "POST", body: JSON.stringify({ channel, identifier, code, guestDeviceId: getGuestDeviceId() }) });
+  setAuthState({ token: data.token, user: data.user });
+  return data;
+}
+export async function fetchMe() { return authFetch("auth/me"); }
+export async function logoutAccount() { try { await authFetch("auth/logout", { method: "POST", body: "{}" }); } finally { setAuthState(null); } }
+export async function syncPhoneClipsToAccount() {
+  if (!getAuthState()) return null;
+  const clips = await listPhoneClips().catch(() => []);
+  if (!clips.length) return null;
+  return authFetch("auth/sync-clips", { method: "POST", body: JSON.stringify({ clips: clips.map((c: any) => ({ fileName: c.name || c.fileName, title: c.metadata?.title, sizeBytes: c.size, durationSec: c.durationMs ? c.durationMs/1000 : undefined, createdAt: c.dateAdded })) }) }).catch(() => null);
+}
+export async function checkForUpdate(): Promise<{ updateAvailable: boolean; latestVersionName: string; apkUrl: string; notes?: string } | null> {
+  try { return await authFetch(`update-check?versionCode=${APP_VERSION_CODE}`); } catch { return null; }
+}
