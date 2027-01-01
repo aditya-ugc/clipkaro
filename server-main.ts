@@ -2130,7 +2130,7 @@ async function handleRequest(req: Request): Promise<Response> {
         return json({
           ok: true,
           service: "clipkaro",
-          version: "phone-segment-v15",
+          version: "phone-segment-v16",
           phoneLibrary: true,
           phoneCaptions: true,
           phoneTts: true,
