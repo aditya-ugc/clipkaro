@@ -103,9 +103,26 @@ function getDeviceIdRaw(): string {
 }
 
 
+const LIBRARY_ID_KEY = "clipkaro-library-id";
 export function getDeviceId(): string {
-  // Logged in: account is the permanent library identity (all devices).
-  try { const raw = localStorage.getItem("clipkaro-auth-v1"); if (raw) { const a = JSON.parse(raw); if (a?.user?.accountDeviceId) return a.user.accountDeviceId; } } catch { /* guest */ }
+  // v5.3: login removed. If this install ever logged in (v5.0-v5.2),
+  // its clips/layouts live under the old account library ID — adopt
+  // that ID as this phone's library ID once, then drop the session,
+  // so nothing disappears and no login screen can ever come back.
+  try {
+    const legacy = localStorage.getItem("clipkaro-auth-v1");
+    if (legacy) {
+      try {
+        const a = JSON.parse(legacy);
+        const acct = a?.user?.accountDeviceId;
+        if (typeof acct === "string" && /^[A-Za-z0-9-]{8,80}$/.test(acct) && !localStorage.getItem(LIBRARY_ID_KEY))
+          localStorage.setItem(LIBRARY_ID_KEY, acct);
+      } catch { /* ignore */ }
+      localStorage.removeItem("clipkaro-auth-v1");
+    }
+    const lib = localStorage.getItem(LIBRARY_ID_KEY);
+    if (lib && /^[A-Za-z0-9-]{8,80}$/.test(lib)) return lib;
+  } catch { /* fall through */ }
   return getDeviceIdRaw();
 }
 
@@ -4134,42 +4151,20 @@ export const api = new Proxy(rawApi, {
 // They are also available directly from "@hatch/space-sdk/client".
 export type { ApiRequest, ApiResponse } from "@hatch/space-sdk/client";
 
-// ---------- launch: account auth + update check ----------
-export const APP_VERSION_CODE = 22;
-export const APP_VERSION_NAME = "5.2";
-const AUTH_KEY = "clipkaro-auth-v1";
-export interface AuthUser { id: number; email: string | null; phone: string | null; accountDeviceId: string; createdAt: number; lastLoginAt: number | null }
-export interface AuthState { token: string; user: AuthUser }
-export function getAuthState(): AuthState | null {
-  try { const raw = localStorage.getItem(AUTH_KEY); if (!raw) return null; const p = JSON.parse(raw); return p?.token && p?.user?.accountDeviceId ? p : null; } catch { return null; }
-}
-function setAuthState(s: AuthState | null) { try { s ? localStorage.setItem(AUTH_KEY, JSON.stringify(s)) : localStorage.removeItem(AUTH_KEY); } catch { /* ignore */ } }
-export function getGuestDeviceId(): string { return getDeviceIdRaw(); }
-async function authFetch(path: string, init: RequestInit = {}): Promise<any> {
-  const auth = getAuthState();
-  const r = await fetch(apiUrl(path), { ...init, headers: { "content-type": "application/json", ...(auth ? { authorization: `Bearer ${auth.token}` } : {}), ...(init.headers || {}) } });
+// ---------- update check + owner config + feature requests ----------
+// v5.3: no accounts, no login. Just the update check, the owner
+// config (Support QR / Instagram from server env) and guest
+// feature requests.
+export const APP_VERSION_CODE = 23;
+export const APP_VERSION_NAME = "5.3";
+async function plainFetch(path: string, init: RequestInit = {}): Promise<any> {
+  const r = await fetch(apiUrl(path), { ...init, headers: { "content-type": "application/json", ...(init.headers || {}) } });
   const data = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(data?.error || `Request failed (${r.status})`);
   return data;
 }
-export async function requestOtp(channel: "email" | "phone", identifier: string) {
-  return authFetch("auth/request-otp", { method: "POST", body: JSON.stringify({ channel, identifier }) });
-}
-export async function verifyOtp(channel: "email" | "phone", identifier: string, code: string) {
-  const data = await authFetch("auth/verify", { method: "POST", body: JSON.stringify({ channel, identifier, code, guestDeviceId: getGuestDeviceId() }) });
-  setAuthState({ token: data.token, user: data.user });
-  return data;
-}
-export async function fetchMe() { return authFetch("auth/me"); }
-export async function logoutAccount() { try { await authFetch("auth/logout", { method: "POST", body: "{}" }); } finally { setAuthState(null); } }
-export async function syncPhoneClipsToAccount() {
-  if (!getAuthState()) return null;
-  const clips = await listPhoneClips().catch(() => []);
-  if (!clips.length) return null;
-  return authFetch("auth/sync-clips", { method: "POST", body: JSON.stringify({ clips: clips.map((c: any) => ({ fileName: c.name || c.fileName, title: c.metadata?.title, sizeBytes: c.size, durationSec: c.durationMs ? c.durationMs/1000 : undefined, createdAt: c.dateAdded })) }) }).catch(() => null);
-}
 export async function checkForUpdate(): Promise<{ updateAvailable: boolean; latestVersionName: string; apkUrl: string; notes?: string } | null> {
-  try { return await authFetch(`update-check?versionCode=${APP_VERSION_CODE}`); } catch { return null; }
+  try { return await plainFetch(`update-check?versionCode=${APP_VERSION_CODE}`); } catch { return null; }
 }
 
 // Owner config served by the server (env SUPPORT_QR_URL /
@@ -4182,13 +4177,16 @@ export interface AppConfig {
   supportNote: string | null;
 }
 export async function fetchAppConfig(): Promise<AppConfig> {
-  const d = await authFetch("app-config");
+  const d = await plainFetch("app-config");
   return {
     supportQrUrl: typeof d?.supportQrUrl === "string" && d.supportQrUrl ? d.supportQrUrl : null,
     instagramUrl: typeof d?.instagramUrl === "string" && d.instagramUrl ? d.instagramUrl : null,
     supportNote: typeof d?.supportNote === "string" && d.supportNote ? d.supportNote : null,
   };
 }
-export async function submitFeatureRequest(title: string, detail: string) {
-  return authFetch("auth/feature-request", { method: "POST", body: JSON.stringify({ title, detail }) });
+export async function submitFeatureRequest(title: string, detail: string, email = "") {
+  return plainFetch("feature-request", {
+    method: "POST",
+    body: JSON.stringify({ title, detail, email: email || undefined, deviceId: getDeviceId() }),
+  });
 }

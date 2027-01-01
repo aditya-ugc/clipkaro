@@ -24,6 +24,7 @@ import {
   Info,
   Instagram,
   Lightbulb,
+  Menu,
   Layers,
   Link2,
   Loader2,
@@ -74,7 +75,7 @@ import {
   type ApiResponse,
   type PhoneClip,
   type PhoneRenderProgress,
-  APP_VERSION_NAME, checkForUpdate, fetchAppConfig, fetchMe, getAuthState, logoutAccount, requestOtp, submitFeatureRequest, syncPhoneClipsToAccount, verifyOtp, type AppConfig, type AuthState,
+  APP_VERSION_NAME, checkForUpdate, fetchAppConfig, submitFeatureRequest, type AppConfig,
 } from "./api";
 
 const FIELDS = actionFields<typeof Actions>();
@@ -87,7 +88,7 @@ type Layout = Job["layout"];
 type CaptionTemplate = Job["captionTemplate"];
 type Status = Job["status"];
 type Platform = Job["platform"];
-type Tab = "create" | "clips" | "trending" | "account";
+type Tab = "create" | "clips" | "trending" | "menu";
 
 // ---------- settings types ----------
 
@@ -1640,7 +1641,7 @@ function AppHeader({
   jobsCount,
   clipsCount,
   onOpenJobs,
-  onOpenAccount,
+  onOpenMenu,
 }: {
   readyCount: number;
   activeCount: number;
@@ -1648,7 +1649,7 @@ function AppHeader({
   jobsCount: number;
   clipsCount: number;
   onOpenJobs: () => void;
-  onOpenAccount: () => void;
+  onOpenMenu: () => void;
 }) {
   const pillParts: string[] = [];
   if (readyCount > 0) pillParts.push(`${readyCount} ready`);
@@ -1673,15 +1674,11 @@ function AppHeader({
         </button>
         <button
           type="button"
-          aria-label="Open account"
-          onClick={onOpenAccount}
-          className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full border-2 border-[var(--accent)]/60 bg-[var(--surface)] text-base font-extrabold text-[var(--accent)] active:scale-95"
+          aria-label="Open menu"
+          onClick={onOpenMenu}
+          className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full border-2 border-[var(--accent)]/60 bg-[var(--surface)] text-[var(--accent)] active:scale-95"
         >
-          {(() => {
-            const a = getAuthState();
-            const id = a?.user.email || a?.user.phone || "";
-            return id ? id.charAt(0).toUpperCase() : <User className="h-5 w-5" aria-hidden />;
-          })()}
+          <Menu className="h-5 w-5" aria-hidden />
         </button>
       </div>
     </header>
@@ -10548,254 +10545,41 @@ function TrendingTab({
 }
 
 
-// ---------- Login-first gate + Account page ----------
-// v5.2: app opens on the login screen when logged out (email ->
-// 6-digit code -> normal app), exactly the flow Aditya asked for.
-// Session persists in localStorage (api.ts), so a logged-in user
-// opens straight into the app. Logout returns to this gate.
-function LoginGate({ onLoggedIn }: { onLoggedIn: (isNew: boolean) => void }) {
-  const [channel, setChannel] = useState<"email" | "phone">("email");
-  const [identifier, setIdentifier] = useState("");
-  const [digits, setDigits] = useState<string[]>(["", "", "", "", "", ""]);
-  const [sent, setSent] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [busySec, setBusySec] = useState(0);
-  const [error, setError] = useState<string | null>(null);
-  const [resendIn, setResendIn] = useState(0);
-  const boxRefs = useRef<(HTMLInputElement | null)[]>([]);
-  const code = digits.join("");
-
-  useEffect(() => {
-    if (!busy) { setBusySec(0); return; }
-    const t = setInterval(() => setBusySec((s) => s + 1), 1000);
-    return () => clearInterval(t);
-  }, [busy]);
-  useEffect(() => {
-    if (resendIn <= 0) return;
-    const t = setInterval(() => setResendIn((s) => Math.max(0, s - 1)), 1000);
-    return () => clearInterval(t);
-  }, [resendIn > 0]);
-
-  const send = async () => {
-    setBusy(true); setError(null);
-    try {
-      const r = await requestOtp(channel, identifier.trim());
-      setSent(true);
-      setResendIn(30);
-      if (r.devOtp) setDigits(String(r.devOtp).split("").slice(0, 6));
-      else setDigits(["", "", "", "", "", ""]);
-      setTimeout(() => boxRefs.current[0]?.focus(), 60);
-    } catch (e) {
-      setError((e as Error).message || "Could not send the code. Check your internet and tap Send code again.");
-    } finally { setBusy(false); }
-  };
-  const verify = async () => {
-    setBusy(true); setError(null);
-    try {
-      const r = await verifyOtp(channel, identifier.trim(), code);
-      onLoggedIn(!!r.isNew);
-    } catch (e) {
-      setError((e as Error).message || "Could not verify. Check the code and try again.");
-    } finally { setBusy(false); }
-  };
-  const setDigit = (i: number, v: string) => {
-    const clean = v.replace(/\D/g, "");
-    if (!clean) {
-      const next = [...digits]; next[i] = ""; setDigits(next); return;
-    }
-    if (clean.length > 1) {
-      const next = [...digits];
-      clean.slice(0, 6 - i).split("").forEach((d, k) => { next[i + k] = d; });
-      setDigits(next);
-      boxRefs.current[Math.min(5, i + clean.length)]?.focus();
-      return;
-    }
-    const next = [...digits]; next[i] = clean; setDigits(next);
-    if (i < 5) boxRefs.current[i + 1]?.focus();
-  };
-  const pasteCode = async () => {
-    try {
-      const text = await navigator.clipboard.readText();
-      const clean = text.replace(/\D/g, "").slice(0, 6);
-      if (clean.length === 6) setDigits(clean.split(""));
-      else setError("No 6-digit code found in your clipboard. Copy the code from your email first.");
-    } catch {
-      setError("Paste is blocked here. Type the 6-digit code from your email.");
-    }
-  };
-  const waking = busy && busySec >= 4;
-
-  return (
-    <div className="min-h-screen bg-[var(--bg)] px-4 pb-10 pt-14 text-[var(--text)]">
-      <div className="mx-auto w-full max-w-[440px]">
-        <div className="flex flex-col items-center text-center">
-          <span className="relative flex h-20 w-20 items-center justify-center rounded-[22px] border border-[var(--border)] bg-[var(--surface)]" aria-hidden>
-            <Crop className="h-12 w-12 text-[var(--accent)]" strokeWidth={2.2} />
-            <Play className="absolute h-5 w-5 fill-[var(--accent)] text-[var(--accent)]" />
-          </span>
-          <h1 className="mt-4 font-[family-name:var(--font-display)] text-4xl font-extrabold tracking-tight">
-            clip<span className="text-[var(--accent)]">karo</span>
-          </h1>
-          <p className="mt-1.5 text-sm font-semibold text-[var(--dim)]">Stream moments → vertical shorts</p>
-        </div>
-
-        <div className="mt-8 rounded-[28px] border border-[var(--border)] bg-[var(--surface)] p-5">
-          {!sent ? (
-            <>
-              <p className="text-[11px] font-extrabold uppercase tracking-[0.22em] text-[var(--dim)]">Sign in</p>
-              <h2 className="mt-2 font-[family-name:var(--font-display)] text-[28px] font-extrabold leading-tight">
-                {channel === "email" ? "What's your email?" : "What's your phone number?"}
-              </h2>
-              <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
-                {channel === "email"
-                  ? "We'll email you a 6-digit code. No password needed. New here? The same code creates your free account."
-                  : "We'll send you a 6-digit code. No password needed."}
-              </p>
-              {channel === "phone" && (
-                <p className="mt-4 rounded-2xl bg-[var(--bg)] px-4 py-3 text-sm font-semibold text-[var(--dim)]">
-                  Phone SMS login is not available yet. Use Email to create your account today — it is free and takes one code.
-                </p>
-              )}
-              <input
-                value={identifier}
-                onChange={(e) => setIdentifier(e.target.value)}
-                inputMode={channel === "email" ? "email" : "tel"}
-                autoComplete={channel === "email" ? "email" : "tel"}
-                placeholder={channel === "email" ? "you@example.com" : "+91 98765 43210"}
-                aria-label={channel === "email" ? "Email address" : "Phone number"}
-                className="mt-5 w-full rounded-2xl border border-[var(--border)] bg-[var(--bg)] px-4 py-4 text-base font-semibold outline-none placeholder:text-[var(--dim)]/60 focus:border-[var(--accent)]"
-              />
-              {error && <p className="mt-3 rounded-2xl bg-red-500/10 px-4 py-3 text-sm font-semibold text-red-300">{error}</p>}
-              {waking && (
-                <p className="mt-3 flex items-center gap-2 rounded-2xl bg-[var(--bg)] px-4 py-3 text-sm font-semibold text-[var(--dim)]">
-                  <Loader2 className="h-4 w-4 shrink-0 animate-spin text-[var(--accent)]" aria-hidden />
-                  Waking server... the first load can take up to a minute. Keep this screen open.
-                </p>
-              )}
-              <button
-                type="button"
-                disabled={busy || !identifier.trim() || channel === "phone"}
-                onClick={send}
-                className="mt-4 w-full rounded-2xl bg-[var(--accent)] py-4 text-base font-extrabold text-[var(--on-accent)] active:scale-[0.98] disabled:opacity-50"
-              >
-                {busy ? "Sending code..." : "Send code"}
-              </button>
-              <button
-                type="button"
-                onClick={() => { setChannel(channel === "email" ? "phone" : "email"); setError(null); }}
-                className="mt-3 w-full py-1 text-center text-sm font-bold text-[var(--dim)]"
-              >
-                {channel === "email" ? "Use phone number instead" : "Use email instead"}
-              </button>
-            </>
-          ) : (
-            <>
-              <p className="text-[11px] font-extrabold uppercase tracking-[0.22em] text-[var(--dim)]">
-                {channel === "email" ? "Check your email" : "Check your phone"}
-              </p>
-              <h2 className="mt-2 font-[family-name:var(--font-display)] text-[28px] font-extrabold leading-tight">Enter the code</h2>
-              <p className="mt-2 break-all text-sm leading-relaxed text-[var(--dim)]">
-                Sent to {identifier.trim()}. It can take a minute, check spam too.
-              </p>
-              <div className="mt-5 flex justify-between gap-2">
-                {digits.map((d, i) => (
-                  <input
-                    key={i}
-                    ref={(el) => { boxRefs.current[i] = el; }}
-                    value={d}
-                    onChange={(e) => setDigit(i, e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Backspace" && !digits[i] && i > 0) boxRefs.current[i - 1]?.focus();
-                    }}
-                    inputMode="numeric"
-                    autoComplete={i === 0 ? "one-time-code" : "off"}
-                    aria-label={`Code digit ${i + 1}`}
-                    className="h-16 w-full min-w-0 rounded-2xl border-2 border-[var(--border)] bg-[var(--bg)] text-center text-2xl font-extrabold outline-none focus:border-[var(--accent)]"
-                  />
-                ))}
-              </div>
-              {error && <p className="mt-3 rounded-2xl bg-red-500/10 px-4 py-3 text-sm font-semibold text-red-300">{error}</p>}
-              {waking && (
-                <p className="mt-3 flex items-center gap-2 rounded-2xl bg-[var(--bg)] px-4 py-3 text-sm font-semibold text-[var(--dim)]">
-                  <Loader2 className="h-4 w-4 shrink-0 animate-spin text-[var(--accent)]" aria-hidden />
-                  Waking server... this can take up to a minute. Keep this screen open.
-                </p>
-              )}
-              <button
-                type="button"
-                disabled={busy || code.length !== 6}
-                onClick={verify}
-                className="mt-4 w-full rounded-2xl bg-[var(--accent)] py-4 text-base font-extrabold text-[var(--on-accent)] active:scale-[0.98] disabled:opacity-50"
-              >
-                {busy ? "Checking..." : "Verify"}
-              </button>
-              <div className="mt-3 flex items-center justify-center gap-2 text-sm font-bold text-[var(--dim)]">
-                {resendIn > 0 ? (
-                  <span>Resend in 0:{String(resendIn).padStart(2, "0")}</span>
-                ) : (
-                  <button type="button" disabled={busy} onClick={send} className="font-extrabold text-[var(--accent)]">Resend code</button>
-                )}
-                <span aria-hidden>·</span>
-                <button type="button" onClick={pasteCode} className="font-extrabold text-[var(--accent)]">Paste code</button>
-              </div>
-              <button
-                type="button"
-                onClick={() => { setSent(false); setDigits(["", "", "", "", "", ""]); setError(null); }}
-                className="mt-2 w-full py-1 text-center text-sm font-bold text-[var(--dim)]"
-              >
-                Use a different {channel === "email" ? "email" : "phone number"}
-              </button>
-            </>
-          )}
-        </div>
-        <p className="mt-5 text-center text-xs font-semibold text-[var(--dim)]">clipkaro v{APP_VERSION_NAME} · Your clips and history stay saved to your account.</p>
-      </div>
-    </div>
-  );
-}
-
-function AccountTab({ showNotice, onLoggedOut, onBack }: { showNotice: (s: string) => void; onLoggedOut: () => void; onBack: () => void }) {
-  const queryClient = useQueryClient();
-  const auth = getAuthState();
-  const [busy, setBusy] = useState(false);
-  const [me, setMe] = useState<any>(null);
+// ---------- Menu page ----------
+// v5.3 (Aditya, 2027-01-01): email login / account jhanjhat removed
+// completely — the app opens straight into Create, no sign-in ever.
+// This page keeps everything else: history, About us, Instagram,
+// Request a feature, About app, Support us QR and the update card.
+function MenuTab({ onBack, readyCount, totalClips, jobsCount, recentJobs }: {
+  onBack: () => void;
+  readyCount: number;
+  totalClips: number;
+  jobsCount: number;
+  recentJobs: { id: number; sourceTitle?: string | null; status: string }[];
+}) {
   const [update, setUpdate] = useState<any>(null);
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [open, setOpen] = useState<string | null>(null);
+  const [phoneClips, setPhoneClips] = useState<number | null>(null);
   const [reqTitle, setReqTitle] = useState("");
   const [reqDetail, setReqDetail] = useState("");
+  const [reqEmail, setReqEmail] = useState("");
   const [reqBusy, setReqBusy] = useState(false);
   const [reqDone, setReqDone] = useState(false);
   const [reqError, setReqError] = useState<string | null>(null);
   const [qrBroken, setQrBroken] = useState(false);
   useEffect(() => { void checkForUpdate().then(setUpdate); }, []);
   useEffect(() => { void fetchAppConfig().then(setConfig).catch(() => setConfig({ supportQrUrl: null, instagramUrl: null, supportNote: null })); }, []);
-  useEffect(() => {
-    if (!auth) { setMe(null); return; }
-    void syncPhoneClipsToAccount().then(() => fetchMe()).then(setMe).catch(() => setMe(null));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-  const refreshLibrary = () => { queryClient.invalidateQueries({ queryKey: ["clips"] }); queryClient.invalidateQueries({ queryKey: ["jobs"] }); };
-  const logout = async () => {
-    setBusy(true);
-    await logoutAccount();
-    refreshLibrary();
-    setBusy(false);
-    showNotice("Logged out. Login again anytime to get your clips back.");
-    onLoggedOut();
-  };
+  useEffect(() => { void listPhoneClips().then((c) => setPhoneClips(c.length)).catch(() => setPhoneClips(null)); }, []);
   const sendRequest = async () => {
     setReqBusy(true); setReqError(null);
     try {
-      await submitFeatureRequest(reqTitle.trim(), reqDetail.trim());
-      setReqDone(true); setReqTitle(""); setReqDetail("");
+      await submitFeatureRequest(reqTitle.trim(), reqDetail.trim(), reqEmail.trim());
+      setReqDone(true); setReqTitle(""); setReqDetail(""); setReqEmail("");
     } catch (e) {
       setReqError((e as Error).message || "Could not send your request. Try again.");
     } finally { setReqBusy(false); }
   };
-  if (!auth) return null;
-  const identifier = auth.user.email || auth.user.phone || "";
-  const stats = me?.stats;
   const toggle = (key: string) => setOpen(open === key ? null : key);
   const rowBtn = "flex w-full items-center gap-3 px-4 py-4 text-left active:bg-[var(--surface-2)]";
   const rowIcon = "flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[var(--bg)] text-[var(--accent)]";
@@ -10806,23 +10590,26 @@ function AccountTab({ showNotice, onLoggedOut, onBack }: { showNotice: (s: strin
         <button type="button" aria-label="Back to Create" onClick={onBack} className="flex h-10 w-10 items-center justify-center rounded-full active:scale-95">
           <ArrowLeft className="h-6 w-6" aria-hidden />
         </button>
-        <h1 className="font-[family-name:var(--font-display)] text-2xl font-extrabold">Account</h1>
+        <h1 className="font-[family-name:var(--font-display)] text-2xl font-extrabold">Menu</h1>
       </div>
 
       <div className="mt-4 flex items-center gap-3.5">
-        <span className="flex h-16 w-16 shrink-0 items-center justify-center rounded-full border-2 border-[var(--accent)]/50 bg-[var(--surface)] text-2xl font-extrabold text-[var(--accent)]" aria-hidden>
-          {identifier.charAt(0).toUpperCase() || "C"}
+        <span className="relative flex h-16 w-16 shrink-0 items-center justify-center rounded-[20px] border border-[var(--border)] bg-[var(--surface)]" aria-hidden>
+          <Crop className="h-9 w-9 text-[var(--accent)]" strokeWidth={2.2} />
+          <Play className="absolute h-4 w-4 fill-[var(--accent)] text-[var(--accent)]" />
         </span>
         <div className="min-w-0">
-          <p className="break-all text-base font-extrabold leading-snug">{identifier}</p>
-          <span className="mt-1 inline-block rounded-full bg-[var(--surface-2)] px-2.5 py-0.5 text-[11px] font-extrabold tracking-wider text-[var(--dim)]">FREE</span>
+          <p className="font-[family-name:var(--font-display)] text-xl font-extrabold leading-snug">
+            clip<span className="text-[var(--accent)]">karo</span>
+          </p>
+          <p className="text-sm font-semibold text-[var(--dim)]">Stream moments → vertical shorts · v{APP_VERSION_NAME}</p>
         </div>
       </div>
 
       {update?.updateAvailable && (
         <div className="mt-5 rounded-3xl border border-[var(--accent)]/40 bg-[var(--surface)] p-4">
           <p className="font-extrabold">Update available: v{update.latestVersionName}</p>
-          <p className="mt-1 text-sm text-[var(--dim)]">{update.notes || "A new clipkaro version is ready."} Your account and clips stay safe.</p>
+          <p className="mt-1 text-sm text-[var(--dim)]">{update.notes || "A new clipkaro version is ready."} Your clips stay safe.</p>
           <a href={update.apkUrl} target="_blank" rel="noreferrer" className="mt-3 flex items-center justify-center gap-2 rounded-full bg-[var(--accent)] py-3 font-extrabold text-[var(--on-accent)]">Update Now</a>
         </div>
       )}
@@ -10830,15 +10617,15 @@ function AccountTab({ showNotice, onLoggedOut, onBack }: { showNotice: (s: strin
       <div className="mt-5 rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-4">
         <p className="text-[11px] font-extrabold uppercase tracking-[0.22em] text-[var(--dim)]">Your history</p>
         <div className="mt-3 grid grid-cols-3 gap-2 text-center">
-          {[[stats?.clipsReady ?? "–", "Ready clips"], [stats?.clipsTotal ?? "–", "Total clips"], [stats?.jobs ?? "–", "Jobs"]].map(([v, l]) => (
+          {[[readyCount, "Ready clips"], [totalClips, "Total clips"], [jobsCount, "Jobs"]].map(([v, l]) => (
             <div key={String(l)} className="rounded-2xl bg-[var(--bg)] px-2 py-3"><p className="text-xl font-extrabold text-[var(--accent)]">{v}</p><p className="text-[11px] font-bold text-[var(--dim)]">{l}</p></div>
           ))}
         </div>
-        <p className="mt-3 text-sm text-[var(--dim)]">Saved on this phone: <b className="text-[var(--text)]">{stats?.phoneClips ?? "–"} clips</b> in account history.</p>
-        {!!stats?.recentJobs?.length && (<>
+        <p className="mt-3 text-sm text-[var(--dim)]">Saved on this phone: <b className="text-[var(--text)]">{phoneClips ?? "–"} clips</b> in your gallery.</p>
+        {!!recentJobs.length && (<>
           <h2 className="mt-5 font-extrabold">Recent history</h2>
-          <ul className="mt-2 space-y-2">{stats.recentJobs.map((j: any) => (
-            <li key={j.id} className="flex items-center justify-between gap-3 rounded-2xl bg-[var(--bg)] px-3 py-2.5 text-sm"><span className="min-w-0 truncate font-semibold">{j.source_title || "Clip job"}</span><span className="shrink-0 text-xs font-bold capitalize text-[var(--dim)]">{String(j.status).replace("_", " ")}</span></li>
+          <ul className="mt-2 space-y-2">{recentJobs.slice(0, 10).map((j) => (
+            <li key={j.id} className="flex items-center justify-between gap-3 rounded-2xl bg-[var(--bg)] px-3 py-2.5 text-sm"><span className="min-w-0 truncate font-semibold">{j.sourceTitle || "Clip job"}</span><span className="shrink-0 text-xs font-bold capitalize text-[var(--dim)]">{String(j.status).replace("_", " ")}</span></li>
           ))}</ul>
         </>)}
       </div>
@@ -10851,7 +10638,7 @@ function AccountTab({ showNotice, onLoggedOut, onBack }: { showNotice: (s: strin
         </button>
         {open === "about-us" && (
           <p className="px-4 pb-4 text-sm leading-relaxed text-[var(--dim)]">
-            clipkaro is made by a small independent creator team in India. We built it so anyone can turn long streams and videos into vertical shorts in seconds — right from their phone, without a PC or editing skills. Your clips, layouts and history stay saved to your account.
+            clipkaro is made by a small independent creator team in India. We built it so anyone can turn long streams and videos into vertical shorts in seconds — right from their phone, without a PC or editing skills. No sign-up, no fuss: paste a link and make your clip.
           </p>
         )}
         <div className="h-px bg-[var(--border)]/60" />
@@ -10883,6 +10670,8 @@ function AccountTab({ showNotice, onLoggedOut, onBack }: { showNotice: (s: strin
                 <input value={reqTitle} onChange={(e) => setReqTitle(e.target.value)} maxLength={120} placeholder="e.g. Auto captions in Tamil" className="mt-2 w-full rounded-2xl border border-[var(--border)] bg-[var(--bg)] px-4 py-3 outline-none placeholder:text-[var(--dim)]/60 focus:border-[var(--accent)]" />
                 <label className="mt-3 block text-sm font-bold">Detail</label>
                 <textarea value={reqDetail} onChange={(e) => setReqDetail(e.target.value)} maxLength={2000} rows={3} placeholder="What should it do? When would you use it?" className="mt-2 w-full resize-none rounded-2xl border border-[var(--border)] bg-[var(--bg)] px-4 py-3 outline-none placeholder:text-[var(--dim)]/60 focus:border-[var(--accent)]" />
+                <label className="mt-3 block text-sm font-bold">Your email <span className="font-semibold text-[var(--dim)]">(optional, only if you want a reply)</span></label>
+                <input value={reqEmail} onChange={(e) => setReqEmail(e.target.value)} maxLength={200} inputMode="email" autoComplete="email" placeholder="you@example.com" className="mt-2 w-full rounded-2xl border border-[var(--border)] bg-[var(--bg)] px-4 py-3 outline-none placeholder:text-[var(--dim)]/60 focus:border-[var(--accent)]" />
                 {reqError && <p className="mt-3 rounded-2xl bg-red-500/10 px-4 py-3 text-sm font-semibold text-red-300">{reqError}</p>}
                 <button type="button" disabled={reqBusy || reqTitle.trim().length < 3} onClick={sendRequest} className="mt-3 w-full rounded-full bg-[var(--accent)] py-3.5 font-extrabold text-[var(--on-accent)] active:scale-[0.98] disabled:opacity-50">
                   {reqBusy ? "Sending..." : "Send request"}
@@ -10899,7 +10688,7 @@ function AccountTab({ showNotice, onLoggedOut, onBack }: { showNotice: (s: strin
         </button>
         {open === "about-app" && (
           <p className="px-4 pb-4 text-sm leading-relaxed text-[var(--dim)]">
-            clipkaro v{APP_VERSION_NAME} turns YouTube, Twitch and Kick streams — live or recorded — and your own videos into 9:16 clips with layouts, captions and Hindi or English voice. Clips are made fast on your phone and saved to your gallery and account history.
+            clipkaro v{APP_VERSION_NAME} turns YouTube, Twitch and Kick streams — live or recorded — and your own videos into 9:16 clips with layouts, captions and Hindi or English voice. Clips are made fast on your phone and saved to your gallery, where they stay yours.
           </p>
         )}
         <div className="h-px bg-[var(--border)]/60" />
@@ -10926,8 +10715,6 @@ function AccountTab({ showNotice, onLoggedOut, onBack }: { showNotice: (s: strin
         )}
       </div>
 
-      <button type="button" disabled={busy} onClick={logout} className="mt-4 w-full rounded-full border border-[var(--border)] bg-[var(--surface)] py-3.5 font-extrabold active:scale-[0.98]">Log out</button>
-      <p className="mt-2 text-center text-xs text-[var(--dim)]">Your clips stay in your account after logout.</p>
       <p className="mt-4 text-center text-xs text-[var(--dim)]">clipkaro v{APP_VERSION_NAME}</p>
     </div>
   );
@@ -10938,10 +10725,7 @@ function AccountTab({ showNotice, onLoggedOut, onBack }: { showNotice: (s: strin
 
 export function App() {
   const queryClient = useQueryClient();
-  // Login-first (v5.2): no session -> login gate is the whole app.
-  // Session persists across restarts/updates (localStorage), so a
-  // logged-in user opens straight into Create.
-  const [auth, setAuth] = useState<AuthState | null>(() => getAuthState());
+  // v5.3: no login at all — the app opens straight into Create.
   const [tab, setTab] = useState<Tab>("create");
   const [clipsView, setClipsView] = useState<"clips" | "jobs">("clips");
   const [jobFilter, setJobFilter] = useState<number | null>(null);
@@ -11363,25 +11147,8 @@ export function App() {
       badge: activeCount > 0 ? activeCount : readyCount > 0 ? readyCount : undefined,
     },
     { value: "trending", label: "Trending", icon: <TrendingUp className="h-6 w-6" aria-hidden /> },
-    { value: "account", label: "Account", icon: <User className="h-6 w-6" aria-hidden /> },
+    { value: "menu", label: "Menu", icon: <Menu className="h-6 w-6" aria-hidden /> },
   ];
-
-  if (!auth) {
-    return (
-      <div className="min-h-screen bg-[var(--bg)] text-[var(--text)]">
-        <SafeAreaTopScrim backgroundColor="var(--bg)" />
-        <LoginGate
-          onLoggedIn={(isNew) => {
-            setAuth(getAuthState());
-            setTab("create");
-            queryClient.invalidateQueries({ queryKey: ["clips"] });
-            queryClient.invalidateQueries({ queryKey: ["jobs"] });
-            setNotice(isNew ? "Account created. Your clips are now saved to your account." : "Welcome back. Your account clips are loaded.");
-          }}
-        />
-      </div>
-    );
-  }
 
   return (
     <div className="min-h-screen bg-[var(--bg)] text-[var(--text)]">
@@ -11396,7 +11163,7 @@ export function App() {
           setClipsView("jobs");
           setTab("clips");
         }}
-        onOpenAccount={() => setTab("account")}
+        onOpenMenu={() => setTab("menu")}
       />
       {wakingSlow && tab !== "clips" && (
         <div className="mx-auto w-full max-w-[560px] px-4 pt-2">
@@ -11453,11 +11220,13 @@ export function App() {
             showNotice={setNotice}
           />
         )}
-        {tab === "account" && (
-          <AccountTab
-            showNotice={setNotice}
+        {tab === "menu" && (
+          <MenuTab
             onBack={() => setTab("create")}
-            onLoggedOut={() => { setAuth(null); setTab("create"); }}
+            readyCount={readyCount}
+            totalClips={clips.length}
+            jobsCount={jobs.length}
+            recentJobs={jobs.map((j) => ({ id: j.id, sourceTitle: (j as any).sourceTitle ?? (j as any).source_title, status: j.status }))}
           />
         )}
         {tab === "trending" && (
