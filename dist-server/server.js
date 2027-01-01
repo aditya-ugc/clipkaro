@@ -21331,7 +21331,7 @@ async function sendSmsOtp(phone, code) {
       throw new Error(`SMS provider failed (${r.status})`);
     return "twilio";
   }
-  throw new Error("SMS OTP is not configured yet. The owner needs MSG91 (India) or Twilio keys on the server. SMS costs money per message; email OTP can be free.");
+  throw new Error("Phone SMS login is not available yet. Please use Email to create your account.");
 }
 function sessionUser(req) {
   const h = req.headers.get("authorization") || "";
