@@ -7,13 +7,24 @@ Set these environment variables on Render (clipkaro-zzxr + clipkaro-eu), then re
 - `OTP_SECRET` — long random secret (different from ADMIN_TOKEN).
 
 ## Email OTP (free options)
-Option A — Resend (free tier): create account at resend.com, verify a domain (or test with onboarding sender), create API key.
+Providers are tried as a chain — Brevo first, then Resend, then SMTP —
+so configure more than one for fallback. `/health` shows
+`emailProviders` (which are configured, no values).
+
+Option A — Brevo (free tier, recommended first): brevo.com, verify a
+sender (your own email works as a verified sender) or a domain, create
+an API key.
+- `BREVO_API_KEY=xkeysib-...`
+- `OTP_FROM_EMAIL=<the verified sender email>` (required — Brevo
+  rejects unverified senders)
+
+Option B — Resend (free tier): create account at resend.com, verify a domain, create API key.
 - `RESEND_API_KEY=re_...`
 - `OTP_FROM_EMAIL=clipkaro <login@yourdomain.com>`
-
-Option B — Brevo (free tier): brevo.com, verify sender/domain, SMTP/API key.
-- `BREVO_API_KEY=xkeysib-...`
-- `OTP_FROM_EMAIL=login@yourdomain.com`
+- WARNING: without a verified domain Resend sends from
+  `onboarding@resend.dev`, which can ONLY email the Resend account
+  owner — every other user gets 403. Never rely on Resend alone for
+  public login until a domain is verified.
 
 Option C — Gmail SMTP (app password): Google account → App passwords.
 - `SMTP_HOST=smtp.gmail.com`, `SMTP_PORT=465`, `SMTP_USER=you@gmail.com`, `SMTP_PASS=<app password>`, `OTP_FROM_EMAIL=you@gmail.com`

@@ -2098,20 +2098,51 @@ function sha256(s: string): string { return createHash("sha256").update(s).diges
 function otpSecret(): string { return process.env.OTP_SECRET || process.env.ADMIN_TOKEN || "clipkaro-dev-secret"; }
 function normEmail(v: string): string | null { const e = v.trim().toLowerCase(); return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(e) ? e : null; }
 function normPhone(v: string): string | null { let p = v.replace(/[\s()-]/g, ""); if (/^[6-9]\d{9}$/.test(p)) p = "+91" + p; return /^\+[1-9]\d{7,14}$/.test(p) ? p : null; }
+// Email OTP provider chain. Order matters: Brevo first (its verified
+// sender can mail anyone), then Resend (the onboarding@resend.dev test
+// sender can ONLY mail the Resend account owner — everyone else gets
+// 403), then raw SMTP. A provider failure falls through to the next
+// configured provider instead of failing the login; the user only ever
+// sees a friendly retry message, never a raw provider status.
+function emailProvidersConfigured(): string[] {
+  const list: string[] = [];
+  if (process.env.BREVO_API_KEY) list.push("brevo");
+  if (process.env.RESEND_API_KEY) list.push("resend");
+  if (process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS) list.push("smtp");
+  return list;
+}
+function otpFromAddress(fallback: string): string {
+  const raw = (process.env.OTP_FROM_EMAIL || "").trim();
+  if (!raw) return fallback;
+  const m = raw.match(/<([^<>]+)>/);
+  return (m ? m[1] : raw).trim() || fallback;
+}
 async function sendEmailOtp(email: string, code: string): Promise<string> {
   const text = `Your clipkaro login code is ${code}. It expires in 10 minutes.`;
-  if (process.env.RESEND_API_KEY) {
-    const r = await fetch("https://api.resend.com/emails", { method: "POST", headers: { authorization: `Bearer ${process.env.RESEND_API_KEY}`, "content-type": "application/json" }, body: JSON.stringify({ from: process.env.OTP_FROM_EMAIL || "clipkaro <onboarding@resend.dev>", to: [email], subject: "Your clipkaro login code", text }) });
-    if (!r.ok) throw new Error(`Email provider failed (${r.status})`); return "resend";
+  const subject = "Your clipkaro login code";
+  const attempts: Array<{ name: string; run: () => Promise<void> }> = [];
+  if (process.env.BREVO_API_KEY) attempts.push({ name: "brevo", run: async () => {
+    // Sender must be a Brevo verified sender / authenticated domain;
+    // set OTP_FROM_EMAIL to that address (name stays "clipkaro").
+    const r = await fetch("https://api.brevo.com/v3/smtp/email", { method: "POST", signal: AbortSignal.timeout(10000), headers: { "api-key": process.env.BREVO_API_KEY!, "content-type": "application/json" }, body: JSON.stringify({ sender: { email: otpFromAddress("no-reply@clipkaro.app"), name: "clipkaro" }, to: [{ email }], subject, textContent: text }) });
+    if (!r.ok) { const e = new Error(`brevo ${r.status}`) as Error & { status?: number }; e.status = r.status; throw e; }
+  } });
+  if (process.env.RESEND_API_KEY) attempts.push({ name: "resend", run: async () => {
+    const from = process.env.OTP_FROM_EMAIL ? `clipkaro <${otpFromAddress("onboarding@resend.dev")}>` : "clipkaro <onboarding@resend.dev>";
+    const r = await fetch("https://api.resend.com/emails", { method: "POST", signal: AbortSignal.timeout(10000), headers: { authorization: `Bearer ${process.env.RESEND_API_KEY}`, "content-type": "application/json" }, body: JSON.stringify({ from, to: [email], subject, text }) });
+    if (!r.ok) { const e = new Error(`resend ${r.status}`) as Error & { status?: number }; e.status = r.status; throw e; }
+  } });
+  if (process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS) attempts.push({ name: "smtp", run: () => smtpSend(email, text) });
+  if (!attempts.length) console.error("[otp-email] no email provider configured (set BREVO_API_KEY, RESEND_API_KEY, or SMTP_HOST/SMTP_USER/SMTP_PASS)");
+  for (const a of attempts) {
+    try { await a.run(); return a.name; }
+    catch (e) {
+      const err = e as Error & { status?: number };
+      // Provider + status only in the log — never the code or any secret.
+      console.error(`[otp-email] provider=${a.name} failed${err.status ? ` status=${err.status}` : ` error=${String(err.message || err).slice(0, 120)}`}`);
+    }
   }
-  if (process.env.BREVO_API_KEY) {
-    const r = await fetch("https://api.brevo.com/v3/smtp/email", { method: "POST", headers: { "api-key": process.env.BREVO_API_KEY, "content-type": "application/json" }, body: JSON.stringify({ sender: { email: process.env.OTP_FROM_EMAIL || "no-reply@clipkaro.app", name: "clipkaro" }, to: [{ email }], subject: "Your clipkaro login code", textContent: text }) });
-    if (!r.ok) throw new Error(`Email provider failed (${r.status})`); return "brevo";
-  }
-  if (process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS) {
-    await smtpSend(email, text); return "smtp";
-  }
-  throw new Error("Email OTP is not configured yet. The owner needs to set RESEND_API_KEY (free) or SMTP_HOST/SMTP_USER/SMTP_PASS on the server.");
+  throw new Error("Could not send the code right now. Please try again in a minute.");
 }
 async function smtpSend(to: string, text: string): Promise<void> {
   const host = process.env.SMTP_HOST!, port = Number(process.env.SMTP_PORT || 465);
@@ -2396,7 +2427,8 @@ async function handleRequest(req: Request): Promise<Response> {
           featureRequests: true,
           supportQrConfigured: !!httpsUrlOrNull(process.env.SUPPORT_QR_URL),
           instagramConfigured: !!httpsUrlOrNull(process.env.INSTAGRAM_URL),
-          otpEmailConfigured: !!(process.env.RESEND_API_KEY || process.env.BREVO_API_KEY || process.env.SMTP_HOST),
+          otpEmailConfigured: emailProvidersConfigured().length > 0,
+          emailProviders: emailProvidersConfigured(),
           otpSmsConfigured: !!(process.env.MSG91_AUTH_KEY || process.env.TWILIO_ACCOUNT_SID),
           devOtp: process.env.AUTH_DEV_OTP === "1",
           persistence: process.env.DATABASE_URL ? "external-db-configured" : "sqlite-ephemeral-host",
