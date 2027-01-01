@@ -4135,8 +4135,8 @@ export const api = new Proxy(rawApi, {
 export type { ApiRequest, ApiResponse } from "@hatch/space-sdk/client";
 
 // ---------- launch: account auth + update check ----------
-export const APP_VERSION_CODE = 20;
-export const APP_VERSION_NAME = "5.0";
+export const APP_VERSION_CODE = 21;
+export const APP_VERSION_NAME = "5.1";
 const AUTH_KEY = "clipkaro-auth-v1";
 export interface AuthUser { id: number; email: string | null; phone: string | null; accountDeviceId: string; createdAt: number; lastLoginAt: number | null }
 export interface AuthState { token: string; user: AuthUser }

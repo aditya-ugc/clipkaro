@@ -1635,6 +1635,7 @@ function AppHeader({
   jobsCount,
   clipsCount,
   onOpenJobs,
+  onOpenAccount,
 }: {
   readyCount: number;
   activeCount: number;
@@ -1642,8 +1643,8 @@ function AppHeader({
   jobsCount: number;
   clipsCount: number;
   onOpenJobs: () => void;
+  onOpenAccount: () => void;
 }) {
-  const [open, setOpen] = useState(false);
   const pillParts: string[] = [];
   if (readyCount > 0) pillParts.push(`${readyCount} ready`);
   if (activeCount > 0) pillParts.push(`${activeCount} making`);
@@ -1662,43 +1663,17 @@ function AppHeader({
         <span className="font-[family-name:var(--font-display)] text-[20px] font-extrabold leading-none tracking-tight">
           clipkaro
         </span>
-        <span className="ml-auto min-w-0 truncate rounded-full border border-[var(--border)] px-3 py-2 font-mono text-[11px] text-[var(--dim)]">
+        <button type="button" onClick={onOpenJobs} aria-label={`Open jobs, ${clipsCount} clips`} className="ml-auto min-w-0 truncate rounded-full border border-[var(--border)] px-3 py-2 font-mono text-[11px] text-[var(--dim)] active:scale-95">
           {pill}
-        </span>
+        </button>
         <button
           type="button"
-          aria-label="Your stats"
-          aria-expanded={open}
-          onClick={() => setOpen((o) => !o)}
-          className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-[var(--border)] bg-[var(--surface)] font-[family-name:var(--font-display)] text-base font-bold active:scale-95"
+          aria-label="Create account or log in"
+          onClick={onOpenAccount}
+          className="flex h-11 shrink-0 items-center gap-1.5 rounded-full bg-[var(--accent)] px-3.5 text-sm font-extrabold text-[var(--on-accent)] active:scale-95"
         >
-          <User className="h-5 w-5" aria-hidden />
+          <User className="h-5 w-5" aria-hidden /> Account
         </button>
-        {open && (
-          <div className="absolute right-4 top-[4.4rem] w-64 rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-4 shadow-[0_20px_50px_rgba(0,0,0,0.6)]">
-            <p className="font-[family-name:var(--font-display)] text-base font-bold">Your clip studio</p>
-            <dl className="mt-3 space-y-2 text-sm">
-              <div className="flex justify-between"><dt className="text-[var(--dim)]">Jobs</dt><dd className="font-bold">{jobsCount}</dd></div>
-              <div className="flex justify-between"><dt className="text-[var(--dim)]">Clips</dt><dd className="font-bold">{clipsCount}</dd></div>
-              <div className="flex justify-between"><dt className="text-[var(--dim)]">Ready clips</dt><dd className="font-bold text-[var(--accent)]">{readyCount}</dd></div>
-              <div className="flex justify-between"><dt className="text-[var(--dim)]">Making now</dt><dd className="font-bold">{activeCount}</dd></div>
-              <div className="flex justify-between"><dt className="text-[var(--dim)]">Need attention</dt><dd className="font-bold text-[var(--alert)]">{attentionCount}</dd></div>
-            </dl>
-            <p className="mt-3 text-xs leading-relaxed text-[var(--dim)]">
-              Your clips are saved for this device only. Other users cannot see them.
-            </p>
-            <button
-              type="button"
-              onClick={() => {
-                setOpen(false);
-                onOpenJobs();
-              }}
-              className="mt-4 flex w-full items-center justify-center gap-2 rounded-full bg-[var(--accent)] py-2.5 text-sm font-extrabold text-[var(--on-accent)] active:scale-[0.98]"
-            >
-              <FolderOpen className="h-4 w-4" aria-hidden /> Open jobs folder
-            </button>
-          </div>
-        )}
       </div>
     </header>
   );
@@ -10603,7 +10578,7 @@ function AccountTab({ showNotice }: { showNotice: (s: string) => void }) {
   const stats = me?.stats;
   return (
     <div className="mx-auto w-full max-w-[560px] px-4 pb-32 pt-4">
-      <h1 className="font-[family-name:var(--font-display)] text-3xl font-extrabold">Account</h1>
+      <h1 className="font-[family-name:var(--font-display)] text-3xl font-extrabold">{auth ? "Account" : "Create account / Log in"}</h1>
       <p className="mt-1 text-sm text-[var(--dim)]">Login once and your clips, history and layouts stay saved to your account — even after an update or a new phone.</p>
       {update?.updateAvailable && (
         <div className="mt-4 rounded-3xl border border-[var(--accent)]/40 bg-[var(--surface)] p-4">
@@ -10619,6 +10594,9 @@ function AccountTab({ showNotice }: { showNotice: (s: string) => void }) {
               <button key={c} type="button" onClick={() => { setChannel(c); setSent(false); }} className={`flex-1 rounded-full py-2.5 text-sm font-extrabold capitalize ${channel === c ? "bg-[var(--accent)] text-[var(--on-accent)]" : "text-[var(--dim)]"}`}>{c === "email" ? "Email" : "Phone"}</button>
             ))}
           </div>
+          {channel === "phone" && (
+            <p className="mt-4 rounded-2xl bg-[var(--bg)] px-4 py-3 text-sm font-semibold text-[var(--dim)]">Phone SMS login is not available yet. Use Email above to create your account today — it is free and takes one code.</p>
+          )}
           <label className="mt-4 block text-sm font-bold">{channel === "email" ? "Email address" : "Phone number"}</label>
           <input value={identifier} onChange={(e) => setIdentifier(e.target.value)} inputMode={channel === "email" ? "email" : "tel"} placeholder={channel === "email" ? "you@example.com" : "+91 98765 43210"} className="mt-2 w-full rounded-2xl border border-[var(--border)] bg-[var(--bg)] px-4 py-3.5 outline-none" />
           {sent && (<>
@@ -10629,7 +10607,7 @@ function AccountTab({ showNotice }: { showNotice: (s: string) => void }) {
           {!sent ? (
             <button type="button" disabled={busy || !identifier.trim()} onClick={send} className="mt-4 w-full rounded-full bg-[var(--accent)] py-3.5 font-extrabold text-[var(--on-accent)] disabled:opacity-50">{busy ? "Sending code..." : "Send OTP code"}</button>
           ) : (<>
-            <button type="button" disabled={busy || code.length !== 6} onClick={verify} className="mt-4 w-full rounded-full bg-[var(--accent)] py-3.5 font-extrabold text-[var(--on-accent)] disabled:opacity-50">{busy ? "Checking..." : "Verify & login"}</button>
+            <button type="button" disabled={busy || code.length !== 6} onClick={verify} className="mt-4 w-full rounded-full bg-[var(--accent)] py-3.5 font-extrabold text-[var(--on-accent)] disabled:opacity-50">{busy ? "Checking..." : "Verify code & continue"}</button>
             <button type="button" disabled={busy} onClick={send} className="mt-2 w-full rounded-full py-2.5 text-sm font-bold text-[var(--dim)]">Resend code</button>
           </>)}
           <p className="mt-3 text-xs leading-relaxed text-[var(--dim)]">New here? The same code creates your account. No password to remember. You can keep using clipkaro as a guest, but only an account keeps your history across phones.</p>
@@ -10655,6 +10633,38 @@ function AccountTab({ showNotice }: { showNotice: (s: string) => void }) {
         </div>
       )}
       <p className="mt-4 text-center text-xs text-[var(--dim)]">clipkaro v{APP_VERSION_NAME}</p>
+    </div>
+  );
+}
+
+
+// First-screen account entry: account create/login must be impossible
+// to miss (v5.0 hid it behind an unlabelled bottom-nav icon only).
+function AccountBanner({ onOpenAccount }: { onOpenAccount: () => void }) {
+  const auth = getAuthState();
+  return (
+    <div className="mx-auto w-full max-w-[560px] px-4 pt-3">
+      <div className="rounded-3xl border border-[var(--accent)]/40 bg-[var(--surface)] p-4">
+        {auth ? (
+          <>
+            <p className="text-sm text-[var(--dim)]">Logged in as</p>
+            <p className="mt-0.5 break-all text-base font-extrabold">{auth.user.email || auth.user.phone}</p>
+            <button type="button" onClick={onOpenAccount} className="mt-3 flex w-full items-center justify-center gap-2 rounded-full bg-[var(--accent)] py-3.5 font-extrabold text-[var(--on-accent)] active:scale-[0.98]">
+              <User className="h-5 w-5" aria-hidden /> My account & history
+            </button>
+          </>
+        ) : (
+          <>
+            <p className="font-[family-name:var(--font-display)] text-lg font-extrabold">Save your clips forever</p>
+            <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">Create a free account with one email code. Your clips and history stay saved — even after an update or a new phone. No password.</p>
+            <button type="button" onClick={onOpenAccount} className="mt-3 flex w-full items-center justify-center gap-2 rounded-full bg-[var(--accent)] py-4 text-base font-extrabold text-[var(--on-accent)] active:scale-[0.98]">
+              <User className="h-5 w-5" aria-hidden /> Create account / Log in
+            </button>
+            <p className="mt-2.5 text-center text-xs font-semibold text-[var(--dim)]">Or continue as guest below — no account needed to make clips.</p>
+          </>
+        )}
+        <p className="mt-2 text-center text-[11px] font-semibold text-[var(--dim)]">clipkaro v{APP_VERSION_NAME}</p>
+      </div>
     </div>
   );
 }
@@ -11100,7 +11110,9 @@ export function App() {
           setClipsView("jobs");
           setTab("clips");
         }}
+        onOpenAccount={() => setTab("account")}
       />
+      {tab === "create" && <AccountBanner onOpenAccount={() => setTab("account")} />}
       {wakingSlow && tab !== "clips" && (
         <div className="mx-auto w-full max-w-[560px] px-4 pt-2">
           <div role="status" className="flex items-center gap-3 rounded-2xl border border-[var(--accent)]/30 bg-[var(--surface)] px-4 py-3">
@@ -11197,8 +11209,8 @@ export function App() {
                 aria-pressed={active}
                 aria-label={t.label}
                 onClick={() => setTab(t.value)}
-                className={`relative flex min-h-[52px] items-center justify-center gap-2 rounded-full text-sm font-extrabold transition active:scale-95 ${
-                  active ? "flex-[1.6] bg-[var(--accent)] text-[var(--on-accent)]" : "flex-1 text-[var(--dim)]"
+                className={`relative flex min-h-[56px] min-w-0 flex-1 flex-col items-center justify-center gap-0.5 rounded-2xl px-1 py-1.5 text-[11px] font-extrabold leading-tight transition active:scale-95 ${
+                  active ? "bg-[var(--accent)] text-[var(--on-accent)]" : "text-[var(--dim)]"
                 }`}
               >
                 <span
@@ -11211,7 +11223,7 @@ export function App() {
                     </span>
                   )}
                 </span>
-                {active && <span>{t.label}</span>}
+                <span className="max-w-full truncate">{t.label}</span>
               </button>
             );
           })}
