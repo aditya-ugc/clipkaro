@@ -33,6 +33,17 @@
 // phone files first. Older APKs lack bridge.synthesize and every
 // hook below is a no-op. See ensurePhoneTts.
 //
+// Phone-render glue (new APK only, UI stage text only): when the
+// native bridge exposes renderOnPhone + localSegment, a clip is
+// rendered on the phone first (segment already extracted on-device,
+// spec built from the clip row + preparePhoneRender), and only a
+// failure falls back to the normal server processStep render.
+// processStep for a job is deferred while its phone render runs, so
+// the server never renders the same clip at the same time. Older
+// APKs / plain browser lack the bridge methods and every path below
+// is a no-op: the server path is unchanged. See the phone-render
+// section after scanPendingClips.
+//
 // Auto-save glue (APK v1.6+, v1.7 retry/trigger fixes, UI unchanged): listClips results are
 // scanned and every Ready clip is copied to the phone gallery once
 // per clip version via the native DownloadManager bridge, because
@@ -267,6 +278,25 @@ interface ClipkaroNative {
   // Persist per-clip metadata (JSON string) natively, keyed by the
   // saved file name, so listSavedClips can return it later.
   saveClipMetadata?: (jsonString: string) => void;
+  // Phone render (new APK): render one clip on-device from the
+  // locally extracted segment. specJson is the JSON spec built in
+  // the phone-render section below; completion via the SAME
+  // window.__clipkaroNativeCb[callbackId](ok, payload) pattern as
+  // extractSegment — payload is a JSON string
+  // {fileName,sizeBytes,durationSec} on success, an error string on
+  // failure. Progress via
+  // window.__clipkaroRenderProgress(callbackId, pct, stage).
+  // Absent on older APKs.
+  renderOnPhone?: (specJson: string, callbackId: string) => void;
+  // Synchronous lookup of the segment files extractSegment left on
+  // the phone: JSON string {videoPath,audioPath,muxed} or null when
+  // no local segment for that range/height exists.
+  localSegment?: (
+    videoId: string,
+    startSec: number,
+    endSec: number,
+    height: number,
+  ) => string | null;
 }
 
 declare global {
@@ -285,6 +315,13 @@ declare global {
       callbackId: string,
       ok: boolean,
       payload?: unknown,
+    ) => void;
+    // Installed by the phone-render glue; the native renderer calls
+    // it with the renderOnPhone callbackId, 0-100 pct and a stage.
+    __clipkaroRenderProgress?: (
+      callbackId: string,
+      pct: number,
+      stage: string,
     ) => void;
   }
 }
@@ -1232,15 +1269,37 @@ function heightForQuality(quality: unknown): number {
 interface ClipRowLike {
   id: number;
   jobId: number;
+  slotIndex?: number;
+  title?: string | null;
+  hook?: string | null;
+  hookStyle?: string | null;
+  hookTemplate?: string | null;
+  hookSettings?: string | null;
   startSec: number | null;
   endSec: number | null;
   status: string;
+  stage?: string | null;
+  videoUrl?: string | null;
   platform: string;
+  sourceTitle?: string | null;
   sourceUrl: string;
   quality: string;
+  captions?: boolean;
+  captionLang?: string | null;
+  captionText?: string | null;
+  captionCues?: string | null;
+  captionTemplate?: string | null;
+  captionSettings?: string | null;
+  layout?: string | null;
+  layoutSettings?: string | null;
+  normalizeAudio?: boolean;
+  progressBar?: boolean;
+  punchZoom?: boolean;
+  watermark?: string | null;
   audioMode?: string | null;
   audioSettings?: string | null;
   dubScript?: string | null;
+  createdAt?: string | null;
 }
 
 // Before a render step, make sure the phone segment for every pending
@@ -1447,6 +1506,12 @@ function watchJobRanges(
         // clips): phone-synthesize its lines so the render/retry
         // finds WAVs instead of hitting blocked edge-tts.
         scanClipsPhoneTts(rows);
+        // Auto ranges just appeared: phone-render them (sequential,
+        // deduped; processStep defers while this runs). No-op on
+        // older APKs without renderOnPhone/localSegment.
+        void maybePhoneRenderJob(callRaw, jobId, rows).catch(
+          () => undefined,
+        );
         const terminal =
           rows.length > 0 &&
           rows.every((c) =>
@@ -1494,6 +1559,26 @@ function scanPendingClips(result: unknown): void {
     // Making clips with a Hindi/English dub script: upload phone
     // TTS in the background so the server step/retry succeeds.
     scanClipsPhoneTts(rows);
+    // Phone render for jobs registered this session (create /
+    // duplicate / retry / rerender): the 1s listClips poll is how
+    // auto clips are first seen with ranges. Deduped inside
+    // (in-flight / attempted / defer pause), no-op without the
+    // renderOnPhone bridge.
+    if (phoneRenderBridge()) {
+      const callRaw: CallRaw = (name, a) =>
+        (rawApi as unknown as Record<string, AnyAction>)[name]!({
+          deviceId: getDeviceId(),
+          ...a,
+        });
+      for (const jobId of new Set(rows.map((c) => c.jobId))) {
+        if (!phoneJobs.has(jobId)) continue;
+        void maybePhoneRenderJob(
+          callRaw,
+          jobId,
+          rows.filter((c) => c.jobId === jobId),
+        ).catch(() => undefined);
+      }
+    }
     const clips = rows.filter(
       (c) => c.platform === "youtube" && (c.status === "processing" || c.status === "queued") && c.startSec !== null && c.endSec !== null && c.endSec > c.startSec && youtubeId(c.sourceUrl),
     );
@@ -1510,10 +1595,849 @@ function scanPendingClips(result: unknown): void {
   } catch { /* glue only */ }
 }
 
+// ---------- phone render (renderOnPhone bridge, new APK only) ----------
+//
+// Contract:
+//   native  renderOnPhone(specJson, callbackId)
+//           -> window.__clipkaroNativeCb[callbackId](ok, payload)
+//              (same pattern as extractSegment; payload JSON string
+//              {fileName,sizeBytes,durationSec} or an error string)
+//           progress: window.__clipkaroRenderProgress(callbackId,
+//              pct, stage), re-emitted to the UI as the CustomEvent
+//              "clipkaro-phone-render" {clipId,jobId,pct,stage,
+//              elapsed,done,failed}
+//   native  localSegment(videoId,start,end,height)
+//           -> JSON string {videoPath,audioPath,muxed} or null
+//   server  preparePhoneRender({clipId})   (may return spec fields:
+//              cues/dubLines/hook/fileName/... flat, under `spec`,
+//              or under `clip`; all are merged over the clip row)
+//           markPhoneRendered({clipId,fileName,sizeBytes,
+//              durationSec})
+//           phoneRenderFailed({clipId,reason})
+// These server actions are called through the existing raw action
+// mechanism (callRaw -> POST {action,args} with deviceId injected),
+// not the typed Actions proxy, so the client builds whether or not
+// the server contract table has caught up; a missing/failed action
+// is just a phone-render failure and the server render proceeds.
+//
+// Flow: registered on createJob/duplicateJob/retryJob/rerenderClip
+// success, driven by the listClips watcher/scan (auto ranges appear
+// there) and by processStep itself. processStep awaits an in-flight
+// phone render for its job (deferred, bounded ~3min/clip) before
+// the server step runs, so server and phone never render the same
+// clip at once; after a phone success the server step simply sees
+// the clip Ready, after a failure it renders normally. A clip whose
+// captions/dub are not known yet and whose job has not had a server
+// step (analyze) this session is DEFERRED, not failed: prepare gets
+// one probe, and if it cannot supply cues yet the analyze step runs
+// first and the next processStep retries the phone render. Terminal
+// failures are attempted once per clip per session (Retry clears).
+
+type CallRaw = (
+  action: string,
+  args: Record<string, unknown>,
+) => Promise<unknown>;
+
+const PHONE_RENDER_ACTIONS = {
+  prepare: "preparePhoneRender",
+  mark: "markPhoneRendered",
+  failed: "phoneRenderFailed",
+} as const;
+
+const PHONE_RENDER_BUDGET_MS = 180_000;
+
+export interface PhoneRenderProgress {
+  clipId: number;
+  jobId: number;
+  pct: number;
+  stage: string;
+  /** Seconds since this clip's phone attempt started. */
+  elapsed: number;
+  done?: boolean;
+  failed?: boolean;
+}
+
+const phoneRenderProgressByClip = new Map<number, PhoneRenderProgress>();
+const renderProgressByCallback = new Map<
+  string,
+  { clipId: number; jobId: number; startedAt: number; pct: number; stage: string }
+>();
+
+/** Snapshot for UI components mounting mid-render. */
+export function getPhoneRenderProgress(): PhoneRenderProgress[] {
+  return [...phoneRenderProgressByClip.values()];
+}
+
+function emitPhoneRenderProgress(p: PhoneRenderProgress): void {
+  try {
+    if (p.done || p.failed) phoneRenderProgressByClip.delete(p.clipId);
+    else phoneRenderProgressByClip.set(p.clipId, p);
+    window.dispatchEvent(
+      new CustomEvent<PhoneRenderProgress>("clipkaro-phone-render", {
+        detail: p,
+      }),
+    );
+  } catch { /* UI progress is best-effort */ }
+}
+
+try {
+  window.__clipkaroRenderProgress = (callbackId, pct, stage) => {
+    const entry = renderProgressByCallback.get(callbackId);
+    if (!entry) return;
+    const cleanPct = Number.isFinite(pct)
+      ? Math.min(100, Math.max(0, Math.round(pct)))
+      : entry.pct;
+    entry.pct = cleanPct;
+    if (typeof stage === "string" && stage) entry.stage = stage;
+    emitPhoneRenderProgress({
+      clipId: entry.clipId,
+      jobId: entry.jobId,
+      pct: entry.pct,
+      stage: entry.stage,
+      elapsed: Math.max(0, Math.round((Date.now() - entry.startedAt) / 1000)),
+    });
+  };
+} catch { /* glue only */ }
+
+function phoneRenderBridge(): ClipkaroNative | null {
+  const bridge = nativeBridge();
+  return bridge?.renderOnPhone && bridge?.localSegment ? bridge : null;
+}
+
+// Clips this phone rendered itself: the MP4 is already in the
+// gallery, so auto-save must not download a second copy of the
+// server version under a different name. Session set + the metadata
+// mirror (clipId recorded at render time) cover restarts.
+const phoneRenderedClipIds = new Set<number>();
+let phoneRenderedMirrorCache: { at: number; ids: Set<number> } | null = null;
+function isPhoneRenderedClip(clipId: number): boolean {
+  if (phoneRenderedClipIds.has(clipId)) return true;
+  try {
+    // 1s listClips polls ask this per Ready clip: cache the mirror
+    // parse for a few seconds instead of re-reading localStorage.
+    if (
+      !phoneRenderedMirrorCache ||
+      Date.now() - phoneRenderedMirrorCache.at > 5_000
+    ) {
+      const ids = new Set<number>();
+      for (const m of Object.values(loadMetadataMirror())) {
+        const id = (m as { clipId?: unknown }).clipId;
+        if (typeof id === "number") ids.add(id);
+      }
+      phoneRenderedMirrorCache = { at: Date.now(), ids };
+    }
+    return phoneRenderedMirrorCache.ids.has(clipId);
+  } catch {
+    return false;
+  }
+}
+
+interface PhoneJobState {
+  overrides: Record<string, unknown>;
+  focusClipId?: number;
+  attempted: Set<number>;
+  inFlight: Promise<PhoneRenderOutcome> | null;
+}
+interface PhoneRenderOutcome {
+  attempted: boolean;
+  allReady: boolean;
+  deferred: boolean;
+}
+const phoneJobs = new Map<number, PhoneJobState>();
+// Jobs that already had a server processStep this session (analyze
+// had its chance to fill ranges/cues).
+const serverSteppedJobs = new Set<number>();
+const phoneDeferUntil = new Map<number, number>();
+const rerenderOverridesByClip = new Map<number, Record<string, unknown>>();
+
+function registerPhoneJob(
+  jobId: number,
+  overrides: Record<string, unknown>,
+  focusClipId?: number,
+  clearAttempted = false,
+): PhoneJobState {
+  let state = phoneJobs.get(jobId);
+  if (!state) {
+    state = { overrides: {}, attempted: new Set(), inFlight: null };
+    phoneJobs.set(jobId, state);
+  }
+  state.overrides = { ...state.overrides, ...overrides };
+  if (focusClipId !== undefined) state.focusClipId = focusClipId;
+  if (clearAttempted) state.attempted.clear();
+  return state;
+}
+
+function parseJsonMaybe(raw: unknown): unknown {
+  if (typeof raw !== "string") return raw;
+  try {
+    return JSON.parse(raw) as unknown;
+  } catch {
+    return raw;
+  }
+}
+
+function settingsObject(raw: unknown): unknown {
+  const parsed = parseJsonMaybe(raw);
+  return parsed && typeof parsed === "object" ? parsed : null;
+}
+
+interface TimedLine {
+  start: number;
+  end: number;
+  text: string;
+}
+
+function parseTimedLines(raw: unknown): TimedLine[] {
+  const data = parseJsonMaybe(raw);
+  if (!Array.isArray(data)) return [];
+  const out: TimedLine[] = [];
+  for (const c of data) {
+    if (!c || typeof c !== "object") continue;
+    const row = c as Record<string, unknown>;
+    const text = typeof row.text === "string" ? row.text.trim() : "";
+    const start = Number(row.start ?? row.startSec);
+    const end = Number(row.end ?? row.endSec);
+    if (!text || !Number.isFinite(start) || !Number.isFinite(end) || end <= start)
+      continue;
+    out.push({ start, end, text });
+  }
+  out.sort((a, b) => a.start - b.start);
+  for (let i = 0; i + 1 < out.length; i++)
+    if (out[i]!.end > out[i + 1]!.start) out[i]!.end = out[i + 1]!.start;
+  return out.filter((c) => c.end > c.start + 0.05);
+}
+
+// Mirror of the server's clipCues: timed cues stay synced unless the
+// user edited the caption text, in which case edited lines spread
+// evenly over the clip.
+function cuesForSpec(
+  captionCues: unknown,
+  captionText: unknown,
+  durationSec: number,
+): TimedLine[] {
+  const timed = parseTimedLines(captionCues);
+  const text = typeof captionText === "string" ? captionText : "";
+  const lines = text.split("\n").map((l) => l.trim()).filter(Boolean);
+  if (lines.length > 0) {
+    const generated = timed.map((c) => c.text.trim()).join("\n");
+    if (timed.length === 0 || lines.join("\n") !== generated)
+      return lines.map((line, i) => ({
+        start: (durationSec * i) / lines.length,
+        end: (durationSec * (i + 1)) / lines.length,
+        text: line,
+      }));
+  }
+  return timed;
+}
+
+// Fields preparePhoneRender may supply, flat / under `spec` / under
+// `clip`. Anything else in its response is ignored.
+const PREPARE_FIELDS = [
+  "fileName", "title", "hook", "hookStyle", "hookTemplate",
+  "hookSettings", "layout", "layoutSettings", "captionsOn",
+  "captions", "captionTemplate", "captionSettings", "captionLang",
+  "captionCues", "captionText", "cues", "watermark", "progressBar",
+  "normalizeAudio", "punchZoom", "audioMode", "audioSettings",
+  "dubScript", "dubLines", "dubLang", "dubGender", "width",
+  "height", "startSec", "endSec", "quality",
+] as const;
+
+function prepareFields(result: unknown): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (!result || typeof result !== "object") return out;
+  const sources: Record<string, unknown>[] = [
+    result as Record<string, unknown>,
+  ];
+  for (const key of ["spec", "clip"] as const) {
+    const nested = (result as Record<string, unknown>)[key];
+    if (nested && typeof nested === "object")
+      sources.push(nested as Record<string, unknown>);
+  }
+  for (const source of sources)
+    for (const field of PREPARE_FIELDS)
+      if (source[field] !== undefined && source[field] !== null)
+        out[field] = source[field];
+  return out;
+}
+
+function phoneRenderFileName(clip: ClipRowLike): string {
+  const slug = String(clip.hook || clip.title || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 40)
+    .replace(/-+$/, "");
+  const stamp = Date.now().toString(36);
+  return slug
+    ? `clipkaro-${clip.id}-${slug}-${stamp}.mp4`
+    : `clipkaro-${clip.id}-${stamp}.mp4`;
+}
+
+class PhoneRenderDeferred extends Error {}
+
+interface NativeRenderResult {
+  fileName?: string;
+  sizeBytes?: number;
+  durationSec?: number;
+}
+
+function renderOnPhoneBridge(
+  bridge: ClipkaroNative,
+  spec: Record<string, unknown>,
+  clip: ClipRowLike,
+  startedAt: number,
+  deadline: number,
+): Promise<NativeRenderResult> {
+  return new Promise<NativeRenderResult>((resolve, reject) => {
+    const callbackId = `cb-${Date.now().toString(36)}-${Math.random()
+      .toString(36)
+      .slice(2, 10)}`;
+    const entry = {
+      clipId: clip.id,
+      jobId: clip.jobId,
+      startedAt,
+      pct: 0,
+      stage: "Making clip on your phone",
+    };
+    renderProgressByCallback.set(callbackId, entry);
+    let settled = false;
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      clearInterval(tick);
+      renderProgressByCallback.delete(callbackId);
+      delete window.__clipkaroNativeCb?.[callbackId];
+      fn();
+    };
+    const timer = setTimeout(
+      () =>
+        finish(() =>
+          reject(new Error("phone render timed out (3 minute limit)")),
+        ),
+      Math.max(1_000, deadline - Date.now()),
+    );
+    // 1s elapsed tick so the UI stage ("Making clip on your phone ·
+    // Ns") stays live even when native progress is sparse.
+    const tick = setInterval(() => {
+      emitPhoneRenderProgress({
+        clipId: clip.id,
+        jobId: clip.jobId,
+        pct: entry.pct,
+        stage: entry.stage,
+        elapsed: Math.max(0, Math.round((Date.now() - startedAt) / 1000)),
+      });
+    }, 1000);
+    ensureNativeCallback();
+    window.__clipkaroNativeCb![callbackId] = (ok, payload) => {
+      if (ok !== true) {
+        finish(() =>
+          reject(
+            new Error(
+              String(payload ?? "phone render failed").slice(0, 300),
+            ),
+          ),
+        );
+        return;
+      }
+      const data = parseJsonMaybe(payload);
+      const row =
+        data && typeof data === "object"
+          ? (data as Record<string, unknown>)
+          : {};
+      finish(() =>
+        resolve({
+          fileName:
+            typeof row.fileName === "string" && row.fileName
+              ? row.fileName
+              : undefined,
+          sizeBytes:
+            typeof row.sizeBytes === "number" && row.sizeBytes > 0
+              ? row.sizeBytes
+              : typeof row.size === "number" && row.size > 0
+                ? row.size
+                : undefined,
+          durationSec:
+            typeof row.durationSec === "number" && row.durationSec > 0
+              ? row.durationSec
+              : typeof row.durationMs === "number" && row.durationMs > 0
+                ? row.durationMs / 1000
+                : undefined,
+        }),
+      );
+    };
+    try {
+      bridge.renderOnPhone!(JSON.stringify(spec), callbackId);
+    } catch (e) {
+      finish(() =>
+        reject(e instanceof Error ? e : new Error(String(e))),
+      );
+    }
+  });
+}
+
+async function attemptPhoneRenderClip(
+  callRaw: CallRaw,
+  state: PhoneJobState,
+  clip: ClipRowLike,
+): Promise<"ready" | "failed" | "deferred"> {
+  const bridge = phoneRenderBridge();
+  const videoId = youtubeId(clip.sourceUrl);
+  if (!bridge || !videoId || clip.startSec === null || clip.endSec === null)
+    return "failed";
+  const startedAt = Date.now();
+  const deadline = startedAt + PHONE_RENDER_BUDGET_MS;
+  const remaining = () => Math.max(0, deadline - Date.now());
+  const serverStepped = serverSteppedJobs.has(clip.jobId);
+  emitPhoneRenderProgress({
+    clipId: clip.id,
+    jobId: clip.jobId,
+    pct: 0,
+    stage: "Making clip on your phone",
+    elapsed: 0,
+  });
+  try {
+    const height = heightForQuality(clip.quality);
+    // Rerender/Fix-captions trim wins over a possibly stale clip
+    // row, for extraction, localSegment and the spec alike.
+    const rerenderArgs = rerenderOverridesByClip.get(clip.id) ?? {};
+    const effStart =
+      typeof rerenderArgs.startSec === "number"
+        ? rerenderArgs.startSec
+        : clip.startSec;
+    const effEnd =
+      typeof rerenderArgs.endSec === "number"
+        ? rerenderArgs.endSec
+        : clip.endSec;
+    const segStart = Math.max(0, Math.floor(effStart));
+    const segEnd = Math.ceil(effEnd);
+    // 1. Segment on the phone at render quality (deduped with the
+    //    existing extraction glue; best-effort — localSegment below
+    //    is the real gate, a segment from an earlier session counts).
+    const extractOk = await withGlueTimeout(
+      extractOnPhone(clip.sourceUrl, effStart, effEnd, height),
+      Math.min(75_000, remaining()),
+    );
+    // 2. Server prep (cues in the chosen language, dub script, hook).
+    let prepared: Record<string, unknown> = {};
+    try {
+      const res = await withGlueTimeout(
+        callRaw(PHONE_RENDER_ACTIONS.prepare, { clipId: clip.id }),
+        Math.min(30_000, remaining()),
+      );
+      if (res === null) throw new Error("preparePhoneRender timed out");
+      const row = res as { ok?: unknown; error?: unknown; note?: unknown };
+      if (row?.ok === false)
+        throw new Error(
+          String(row.error ?? row.note ?? "preparePhoneRender refused"),
+        );
+      prepared = prepareFields(res);
+    } catch (e) {
+      // No server step yet: analyze may be what prepare needs.
+      // Defer (no failure recorded) and let processStep run it.
+      if (!serverStepped) throw new PhoneRenderDeferred();
+      throw e;
+    }
+    // 3. Local segment paths.
+    let local: { videoPath: string; audioPath: string | null; muxed: boolean } | null =
+      null;
+    try {
+      const raw = bridge.localSegment!(videoId, segStart, segEnd, height);
+      const data = parseJsonMaybe(raw);
+      if (data && typeof data === "object") {
+        const row = data as Record<string, unknown>;
+        if (typeof row.videoPath === "string" && row.videoPath)
+          local = {
+            videoPath: row.videoPath,
+            audioPath:
+              typeof row.audioPath === "string" && row.audioPath
+                ? row.audioPath
+                : null,
+            muxed: row.muxed === true,
+          };
+      }
+    } catch { /* treated as missing below */ }
+    if (!local) {
+      if (!extractOk && !serverStepped) throw new PhoneRenderDeferred();
+      throw new Error("local segment is not on the phone");
+    }
+    // Merge spec sources: create/rerender args < clip row < prepare.
+    const createMapped: Record<string, unknown> = { ...state.overrides };
+    if (createMapped.hook === undefined && createMapped.hookTitle)
+      createMapped.hook = createMapped.hookTitle;
+    const merged: Record<string, unknown> = {
+      ...createMapped,
+      ...(clip as unknown as Record<string, unknown>),
+      ...(rerenderOverridesByClip.get(clip.id) ?? {}),
+      ...prepared,
+    };
+    const startSec = Number(prepared.startSec ?? effStart);
+    const endSec = Number(prepared.endSec ?? effEnd);
+    const durationSec = Math.max(0, endSec - startSec);
+    const captionsOn =
+      typeof merged.captionsOn === "boolean"
+        ? merged.captionsOn
+        : typeof merged.captions === "boolean"
+          ? merged.captions
+          : true;
+    const cues = captionsOn
+      ? parseTimedLines(merged.cues).length > 0
+        ? parseTimedLines(merged.cues)
+        : cuesForSpec(merged.captionCues, merged.captionText, durationSec)
+      : [];
+    const captionsCleared =
+      merged.captionCues === "[]" ||
+      (Array.isArray(merged.cues) && merged.cues.length === 0 && serverStepped);
+    if (captionsOn && cues.length === 0 && !captionsCleared) {
+      // Never burn a captionless clip the user asked captions for:
+      // defer to analyze once, then hand it to the server render
+      // (which fetches the caption track itself).
+      if (!serverStepped) throw new PhoneRenderDeferred();
+      throw new Error("caption cues are not ready");
+    }
+    const audioMode =
+      typeof merged.audioMode === "string" ? merged.audioMode : "original";
+    const dubLang = ttsLangForMode(audioMode);
+    const dubGender = ttsGenderFromSettings(merged.audioSettings);
+    let dubLines: TimedLine[] = [];
+    if (dubLang) {
+      dubLines =
+        parseTimedLines(merged.dubLines).length > 0
+          ? parseTimedLines(merged.dubLines)
+          : parseTimedLines(merged.dubScript);
+      if (dubLines.length === 0)
+        throw new Error("dub lines are not ready");
+      // 4. Phone TTS lines uploaded as before (server dub fallback
+      //    finds the WAVs); the spec also carries dubLines because
+      //    the uploaded files' local paths are unknown here, so the
+      //    native renderer may synthesize/read its own cache.
+      await withGlueTimeout(
+        ensurePhoneTts(dubLines, dubLang, dubGender),
+        Math.min(45_000, remaining()),
+      );
+    }
+    const quality =
+      typeof merged.quality === "string" ? merged.quality : clip.quality;
+    const outWidth =
+      typeof merged.width === "number" && merged.width > 0
+        ? merged.width
+        : quality === "hd"
+          ? 1080
+          : 720;
+    const outHeight =
+      typeof merged.height === "number" && merged.height > 0
+        ? merged.height
+        : quality === "hd"
+          ? 1920
+          : 1280;
+    const fileName =
+      typeof merged.fileName === "string" && merged.fileName.endsWith(".mp4")
+        ? merged.fileName
+        : phoneRenderFileName(clip);
+    const spec: Record<string, unknown> = {
+      version: 1,
+      fileName,
+      title:
+        (typeof merged.title === "string" && merged.title) ||
+        (typeof merged.hook === "string" && merged.hook) ||
+        clip.sourceTitle ||
+        null,
+      videoPath: local.videoPath,
+      audioPath: local.audioPath,
+      muxed: local.muxed,
+      // Local path of the dubbed audio is unknown (phone TTS files
+      // are uploaded); dubLines/dubLang/dubGender carry the script.
+      dubAudioPath: null,
+      dubLines,
+      dubLang: dubLang ?? null,
+      dubGender: dubLang ? dubGender : null,
+      startSec,
+      endSec,
+      segmentStartSec: segStart,
+      segmentEndSec: segEnd,
+      trimStartSec: Math.max(0, startSec - segStart),
+      width: outWidth,
+      height: outHeight,
+      fps: 30,
+      layout: typeof merged.layout === "string" ? merged.layout : "face",
+      layoutSettings: settingsObject(merged.layoutSettings),
+      captionsOn,
+      captionTemplate:
+        typeof merged.captionTemplate === "string"
+          ? merged.captionTemplate
+          : "bold-yellow",
+      captionSettings: settingsObject(merged.captionSettings),
+      captionLang:
+        typeof merged.captionLang === "string" ? merged.captionLang : "auto",
+      cues,
+      hook: typeof merged.hook === "string" && merged.hook ? merged.hook : null,
+      hookStyle:
+        typeof merged.hookStyle === "string" ? merged.hookStyle : "banner",
+      hookTemplate:
+        typeof merged.hookTemplate === "string" ? merged.hookTemplate : null,
+      hookSettings: settingsObject(merged.hookSettings),
+      watermark:
+        typeof merged.watermark === "string" && merged.watermark
+          ? merged.watermark
+          : null,
+      progressBar: merged.progressBar === true,
+      normalizeAudio: merged.normalizeAudio !== false,
+      punchZoom: merged.punchZoom === true,
+      audioMode,
+      audioSettings: settingsObject(merged.audioSettings),
+      clipId: clip.id,
+      jobId: clip.jobId,
+      quality,
+      sourceUrl: clip.sourceUrl,
+      videoId,
+      deviceId: getDeviceId(),
+      uploadBase: uploadBase(),
+    };
+    reportDebug({
+      event: "phone-render-start",
+      clipId: clip.id,
+      jobId: clip.jobId,
+      fileName,
+      audioMode,
+      cues: cues.length,
+      dubLines: dubLines.length,
+      width: outWidth,
+      height: outHeight,
+    });
+    // 5. Render on the phone (progress -> UI event, 3min budget).
+    const rendered = await renderOnPhoneBridge(
+      bridge,
+      spec,
+      clip,
+      startedAt,
+      deadline,
+    );
+    const finalName = rendered.fileName ?? fileName;
+    let sizeBytes = rendered.sizeBytes ?? 0;
+    let renderedDuration = rendered.durationSec ?? durationSec;
+    if (!sizeBytes) {
+      // Native did not report a size: read it back from the gallery
+      // listing so markPhoneRendered gets real numbers.
+      const phoneClips = await listPhoneClips({ force: true }).catch(
+        () => [] as PhoneClip[],
+      );
+      const found = phoneClips.find(
+        (p) =>
+          p.name.toLowerCase().replace(/\s*\(\d+\)(?=\.mp4$)/, "") ===
+          finalName.toLowerCase(),
+      );
+      if (found) {
+        sizeBytes = found.size;
+        if (found.durationMs > 0) renderedDuration = found.durationMs / 1000;
+      }
+    }
+    // 6. Tell the server, persist metadata, refresh My clips.
+    const mark = await withGlueTimeout(
+      callRaw(PHONE_RENDER_ACTIONS.mark, {
+        clipId: clip.id,
+        fileName: finalName,
+        sizeBytes,
+        durationSec: Math.round(renderedDuration * 10) / 10,
+      }),
+      30_000,
+    );
+    if (mark === null) throw new Error("markPhoneRendered timed out");
+    const markRow = mark as { ok?: unknown; error?: unknown; note?: unknown };
+    if (markRow?.ok === false)
+      throw new Error(
+        String(markRow.error ?? markRow.note ?? "markPhoneRendered refused"),
+      );
+    phoneRenderedClipIds.add(clip.id);
+    const meta: PhoneClipMetadata = {
+      name: finalName,
+      title: (spec.title as string | null) ?? null,
+      range: { startSec, endSec },
+      layout: spec.layout as string,
+      captionStyle: spec.captionTemplate as string,
+      audio: audioMode,
+      createdAt: new Date().toISOString(),
+      clipId: clip.id,
+      jobId: clip.jobId,
+      phoneRendered: true,
+    };
+    try {
+      mirrorClipMetadata(meta);
+      bridge.saveClipMetadata?.(JSON.stringify(meta));
+    } catch { /* metadata is best-effort */ }
+    invalidatePhoneClipsCache();
+    void listPhoneClips({ force: true }).catch(() => undefined);
+    reportDebug({
+      event: "phone-render-done",
+      clipId: clip.id,
+      jobId: clip.jobId,
+      fileName: finalName,
+      sizeBytes,
+      durationSec: renderedDuration,
+      elapsedMs: Date.now() - startedAt,
+    });
+    emitPhoneRenderProgress({
+      clipId: clip.id,
+      jobId: clip.jobId,
+      pct: 100,
+      stage: "Making clip on your phone",
+      elapsed: Math.round((Date.now() - startedAt) / 1000),
+      done: true,
+    });
+    return "ready";
+  } catch (e) {
+    if (e instanceof PhoneRenderDeferred) {
+      emitPhoneRenderProgress({
+        clipId: clip.id,
+        jobId: clip.jobId,
+        pct: 0,
+        stage: "",
+        elapsed: Math.round((Date.now() - startedAt) / 1000),
+        failed: true,
+      });
+      return "deferred";
+    }
+    const reason = (e instanceof Error ? e.message : String(e)).slice(0, 300);
+    reportDebug({
+      event: "phone-render-failed",
+      clipId: clip.id,
+      jobId: clip.jobId,
+      reason,
+      elapsedMs: Date.now() - startedAt,
+    });
+    // Server fallback proceeds regardless; this only clears any
+    // phone-rendering state prepare may have set. Awaited briefly
+    // so the fallback step does not race the clear.
+    await withGlueTimeout(
+      callRaw(PHONE_RENDER_ACTIONS.failed, { clipId: clip.id, reason }),
+      5_000,
+    ).catch(() => undefined);
+    emitPhoneRenderProgress({
+      clipId: clip.id,
+      jobId: clip.jobId,
+      pct: 0,
+      stage: "",
+      elapsed: Math.round((Date.now() - startedAt) / 1000),
+      failed: true,
+    });
+    return "failed";
+  }
+}
+
+function maybePhoneRenderJob(
+  callRaw: CallRaw,
+  jobId: number,
+  rows?: ClipRowLike[],
+  opts?: { fromProcessStep?: boolean; focusClipId?: number },
+): Promise<PhoneRenderOutcome> {
+  const idle: PhoneRenderOutcome = {
+    attempted: false,
+    allReady: false,
+    deferred: false,
+  };
+  if (!phoneRenderBridge() || typeof jobId !== "number")
+    return Promise.resolve(idle);
+  const state = registerPhoneJob(jobId, {}, opts?.focusClipId);
+  if (state.inFlight) return state.inFlight;
+  // A rerender focus that already had its attempt must not block
+  // phone render for the job's other pending clips forever.
+  if (
+    state.focusClipId !== undefined &&
+    opts?.focusClipId === undefined &&
+    state.attempted.has(state.focusClipId)
+  )
+    state.focusClipId = undefined;
+  const run = (async (): Promise<PhoneRenderOutcome> => {
+    let clips = rows;
+    if (!clips) {
+      const data = (await callRaw("listClips", { jobId }).catch(
+        () => null,
+      )) as { clips?: ClipRowLike[] } | null;
+      clips = data?.clips ?? [];
+      if (clips.length > 0)
+        jobClipsCache.set(jobId, { at: Date.now(), clips });
+    }
+    const candidates = clips
+      .filter(
+        (c) =>
+          c.jobId === jobId &&
+          c.platform === "youtube" &&
+          (c.status === "queued" || c.status === "processing") &&
+          c.startSec !== null &&
+          c.endSec !== null &&
+          c.endSec > c.startSec &&
+          youtubeId(c.sourceUrl) &&
+          !state.attempted.has(c.id) &&
+          (state.focusClipId === undefined || c.id === state.focusClipId) &&
+          (opts?.fromProcessStep === true ||
+            Date.now() >= (phoneDeferUntil.get(c.id) ?? 0)),
+      )
+      .sort(
+        (a, b) =>
+          (a.slotIndex ?? a.id) - (b.slotIndex ?? b.id) || a.id - b.id,
+      );
+    if (candidates.length === 0)
+      return {
+        attempted: false,
+        deferred: false,
+        allReady:
+          clips.length > 0 && clips.every((c) => c.status === "ready"),
+      };
+    let attempted = false;
+    for (const clip of candidates) {
+      const outcome = await attemptPhoneRenderClip(callRaw, state, clip);
+      if (outcome === "deferred") {
+        // Analyze first; watcher/scan retries after a pause, the
+        // next processStep retries immediately.
+        phoneDeferUntil.set(clip.id, Date.now() + 12_000);
+        return { attempted, allReady: false, deferred: true };
+      }
+      state.attempted.add(clip.id);
+      attempted = true;
+      // Terminal outcome: stale rerender overrides must not leak
+      // into a later retry's spec.
+      rerenderOverridesByClip.delete(clip.id);
+    }
+    const data = (await callRaw("listClips", { jobId }).catch(
+      () => null,
+    )) as { clips?: ClipRowLike[] } | null;
+    const fresh = data?.clips ?? [];
+    if (fresh.length > 0)
+      jobClipsCache.set(jobId, { at: Date.now(), clips: fresh });
+    return {
+      attempted,
+      deferred: false,
+      allReady:
+        fresh.length > 0 && fresh.every((c) => c.status === "ready"),
+    };
+  })();
+  state.inFlight = run;
+  void run
+    .catch(() => undefined)
+    .finally(() => {
+      if (state.inFlight === run) state.inFlight = null;
+    });
+  return run;
+}
+
+// processStep gate: phone attempt first, server step deferred while
+// it runs. Returns null when phone render does not apply (old APK /
+// browser), so the caller keeps the exact old path.
+function phoneRenderBeforeStep(
+  callRaw: CallRaw,
+  jobId: unknown,
+  clipId: unknown,
+): Promise<PhoneRenderOutcome> | null {
+  if (!phoneRenderBridge() || typeof jobId !== "number") return null;
+  return maybePhoneRenderJob(callRaw, jobId, undefined, {
+    fromProcessStep: true,
+    focusClipId: typeof clipId === "number" ? clipId : undefined,
+  }).catch(() => ({ attempted: false, allReady: false, deferred: false }));
+}
+
 // Report bridge presence once on load so a phone test is visible
 // server-side even if extraction is never reached.
 try {
-  setTimeout(() => reportDebug({ event: "bridge-check", bridge: !!nativeBridge(), synthesize: !!nativeBridge()?.synthesize, ua: navigator.userAgent.slice(0, 120) }), 1500);
+  setTimeout(() => reportDebug({ event: "bridge-check", bridge: !!nativeBridge(), synthesize: !!nativeBridge()?.synthesize, phoneRender: !!phoneRenderBridge(), ua: navigator.userAgent.slice(0, 120) }), 1500);
 } catch { /* diagnostics only */ }
 
 // Wake the free-tier server early (it sleeps when idle; cold wake
@@ -1882,6 +2806,14 @@ function autoSaveReadyClips(result: unknown): void {
     // Annotate saved state first (cheap native check, no download).
     for (const clip of ready) {
       const key = clipVersionKey(clip);
+      // Rendered on this phone: the gallery file already exists;
+      // never download a second copy under the auto-save name.
+      if (isPhoneRenderedClip(clip.id)) {
+        clip.savedOnPhone = true;
+        autoSaveKnownSaved.add(key);
+        autoSavePending.delete(key);
+        continue;
+      }
       try {
         // 1s polls: ask the native bridge about an unsaved clip at
         // most every 10s (saved clips short-circuit on the set).
@@ -1900,8 +2832,10 @@ function autoSaveReadyClips(result: unknown): void {
     // Persist metadata for every Ready clip (once per version),
     // including ones saved in earlier sessions before metadata
     // existed, so phone-only cards keep their title/range/layout.
-    for (const clip of ready)
+    for (const clip of ready) {
+      if (isPhoneRenderedClip(clip.id)) continue;
       saveReadyClipMetadata(clip, clipAutoSaveFileName(clip, clipVersionKey(clip)));
+    }
     // Oldest first for backfill; listClips arrives newest first.
     const pending = ready
       .filter((c) => !c.savedOnPhone)
@@ -2024,6 +2958,8 @@ export function saveClipToPhoneNow(clip: {
   sourceTitle?: string | null;
   createdAt?: string | null;
 }): string {
+  // Already rendered into the gallery on this phone.
+  if (isPhoneRenderedClip(clip.id)) return "saved";
   const bridge = nativeBridge();
   if (!bridge?.saveClipToPhone || !clip.videoUrl) return "unavailable";
   const ready: ReadyClipLike = { ...clip, status: "ready" };
@@ -2052,6 +2988,7 @@ export function isClipSavedOnPhone(clip: {
   id: number;
   videoUrl: string | null;
 }): boolean {
+  if (isPhoneRenderedClip(clip.id)) return true;
   const bridge = nativeBridge();
   if (!bridge || !clip.videoUrl) return false;
   const key = clipVersionKey({ ...clip, status: "ready" });
@@ -2798,6 +3735,11 @@ export const api = new Proxy(rawApi, {
       // a positive server id; the next list sync heals the server.
       let templateSave: ReturnType<typeof templateLocalFirstSave> = null;
       let templateLocalHandled = false;
+      let phoneStepOutcome: PhoneRenderOutcome | null = null;
+      // Edited rerender/Fix-captions settings, kept for the phone
+      // spec even if a listClips row is briefly stale.
+      if (action === "rerenderClip" && typeof args.clipId === "number")
+        rerenderOverridesByClip.set(args.clipId, { ...args });
       if (action === "saveTemplate") {
         templateSave = templateLocalFirstSave(args);
         if (templateSave?.existingSynced)
@@ -2919,11 +3861,25 @@ export const api = new Proxy(rawApi, {
                 );
             }
           } else if (action === "processStep" || action === "retryJob") {
+            if (action === "retryJob" && typeof args.jobId === "number")
+              registerPhoneJob(args.jobId, {}, undefined, true);
+            // Phone render first (new APK): this step is deferred
+            // while the phone renders, so the server never renders
+            // the same clip at the same time. Null on old APK /
+            // browser = the exact old path. After a phone failure
+            // or deferral the server step below proceeds normally.
+            if (action === "processStep")
+              phoneStepOutcome = await phoneRenderBeforeStep(
+                callRaw,
+                args.jobId,
+                args.clipId,
+              );
             // retryJob clears failure cooldowns for its own job's
             // clips only (inside ensureJobSegments); no global clear.
-            await ensureJobSegments(callRaw, args.jobId, args.clipId, {
-              explicitRetry: action === "retryJob",
-            });
+            if (!phoneStepOutcome?.allReady)
+              await ensureJobSegments(callRaw, args.jobId, args.clipId, {
+                explicitRetry: action === "retryJob",
+              });
           }
         }
       } catch {
@@ -3096,16 +4052,56 @@ export const api = new Proxy(rawApi, {
         action === "rerenderClip"
       ) {
         const res = result as { ok?: unknown; jobId?: unknown } | null;
-        reportDebug({ event: action === "createJob" ? "createJob-auto-glue" : action === "retryJob" ? "retryJob-glue" : `${action}-glue`, mode: args.mode ?? null, jobId: res?.jobId ?? args.jobId ?? null, ok: res?.ok ?? null, bridge: !!nativeBridge() });
+        reportDebug({ event: action === "createJob" ? "createJob-auto-glue" : action === "retryJob" ? "retryJob-glue" : `${action}-glue`, mode: args.mode ?? null, jobId: res?.jobId ?? args.jobId ?? null, ok: res?.ok ?? null, bridge: !!nativeBridge(), phoneRender: !!phoneRenderBridge() });
         watchJobRanges(callRaw, action === "retryJob" ? args.jobId : res?.jobId);
+        // Phone render registration (new APK only; upload jobs have
+        // no YouTube local segment and are skipped by the candidate
+        // filter). Manual ranges attempt right away; auto clips are
+        // picked up by the watcher/listClips scan once ranges exist;
+        // rerender/Fix-captions focuses its one clip. processStep
+        // defers behind any in-flight attempt.
+        const phoneJobId =
+          action === "retryJob"
+            ? args.jobId
+            : typeof res?.jobId === "number"
+              ? res.jobId
+              : null;
+        if (
+          phoneRenderBridge() &&
+          action !== "createUploadJob" &&
+          res?.ok !== false &&
+          typeof phoneJobId === "number"
+        ) {
+          registerPhoneJob(
+            phoneJobId,
+            action === "createJob" ? { ...args } : {},
+            action === "rerenderClip" && typeof args.clipId === "number"
+              ? args.clipId
+              : undefined,
+            action === "retryJob",
+          );
+          void maybePhoneRenderJob(callRaw, phoneJobId).catch(
+            () => undefined,
+          );
+        }
       }
+      if (
+        (action === "cancelJob" || action === "deleteJob") &&
+        typeof args.jobId === "number"
+      )
+        phoneJobs.delete(args.jobId);
       if (action === "processStep") {
+        if (typeof args.jobId === "number")
+          serverSteppedJobs.add(args.jobId);
         // Analyze may have just assigned auto ranges in this very step:
         // extract now instead of waiting for a next step that may
-        // never come if the lane dies.
-        void ensureJobSegments(callRaw, args.jobId, args.clipId, {
-          background: true,
-        });
+        // never come if the lane dies. (Phone render for the newly
+        // ranged clips starts on the next processStep / watcher /
+        // listClips scan, deferred behind nothing server-side.)
+        if (!phoneStepOutcome?.allReady)
+          void ensureJobSegments(callRaw, args.jobId, args.clipId, {
+            background: true,
+          });
       }
       // A clip can become Ready through join/export without a
       // following listClips poll (polling stops once nothing is

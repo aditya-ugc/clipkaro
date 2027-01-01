@@ -59,6 +59,7 @@ import {
   deletePhoneClip,
   forgetClipPhoneSave,
   getCachedPhoneClips,
+  getPhoneRenderProgress,
   isClipSavedOnPhone,
   listPhoneClips,
   saveClipToPhoneNow,
@@ -67,6 +68,7 @@ import {
   sharePhoneClip,
   type ApiResponse,
   type PhoneClip,
+  type PhoneRenderProgress,
 } from "./api";
 
 const FIELDS = actionFields<typeof Actions>();
@@ -462,6 +464,42 @@ function elapsedText(job: Job): string | null {
   const sec = Math.max(0, Math.round((end - new Date(job.startedAt).getTime()) / 1000));
   if (sec < 60) return `${sec}s`;
   return `${Math.floor(sec / 60)}m ${sec % 60}s`;
+}
+
+// Phone-render stage (api.ts glue, new APK only): live per-clip
+// progress from the "clipkaro-phone-render" CustomEvent. Display
+// only — no layout change, the stage text line just says where the
+// clip is being made. Empty on older APKs / server renders.
+function usePhoneRenderProgress(): Record<number, PhoneRenderProgress> {
+  const [byClip, setByClip] = useState<Record<number, PhoneRenderProgress>>(
+    () =>
+      Object.fromEntries(
+        getPhoneRenderProgress().map((p) => [p.clipId, p]),
+      ),
+  );
+  useEffect(() => {
+    const onProgress = (ev: Event) => {
+      const detail = (ev as CustomEvent<PhoneRenderProgress>).detail;
+      if (!detail || typeof detail.clipId !== "number") return;
+      setByClip((prev) => {
+        if (detail.done || detail.failed) {
+          if (!(detail.clipId in prev)) return prev;
+          const next = { ...prev };
+          delete next[detail.clipId];
+          return next;
+        }
+        return { ...prev, [detail.clipId]: detail };
+      });
+    };
+    window.addEventListener("clipkaro-phone-render", onProgress);
+    return () =>
+      window.removeEventListener("clipkaro-phone-render", onProgress);
+  }, []);
+  return byClip;
+}
+
+function phoneRenderLabel(p: PhoneRenderProgress): string {
+  return `Making clip on your phone · ${p.elapsed}s${p.pct > 0 ? ` · ${p.pct}%` : ""}`;
 }
 
 // ---------- save to phone (download / share sheet) ----------
@@ -8496,6 +8534,7 @@ function ClipCard({
   const [draft, setDraft] = useState("");
   const [confirmDelete, setConfirmDelete] = useState(false);
   const { saving, readyFile, save, phoneState } = useSaveClip(clip, showNotice);
+  const phoneRender = usePhoneRenderProgress()[clip.id];
   const invalidate = () => {
     queryClient.invalidateQueries({ queryKey: ["clips"] });
     queryClient.invalidateQueries({ queryKey: ["jobs"] });
@@ -8523,7 +8562,8 @@ function ClipCard({
       for (const p of phone) {
         const match =
           names.has(p.name.toLowerCase().replace(/\s*\(\d+\)(?=\.mp4$)/, "")) ||
-          (p.metadata?.name != null && names.has(p.metadata.name.toLowerCase()));
+          (p.metadata?.name != null && names.has(p.metadata.name.toLowerCase())) ||
+          (p.metadata as { clipId?: unknown } | null)?.clipId === clip.id;
         if (match && p.contentUri && !(await deletePhoneClip(p.contentUri)))
           phoneFailed = true;
       }
@@ -8636,8 +8676,10 @@ function ClipCard({
               </span>
             )}
           </p>
-          {!ready && clip.stage && (
-            <p className="mt-1.5 text-xs font-semibold text-[var(--teal)]">{clip.stage}</p>
+          {!ready && (phoneRender || clip.stage) && (
+            <p className="mt-1.5 text-xs font-semibold text-[var(--teal)]">
+              {phoneRender ? phoneRenderLabel(phoneRender) : clip.stage}
+            </p>
           )}
         </div>
       </div>
@@ -8884,6 +8926,7 @@ function JobCard({
   const [showLog, setShowLog] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [duplicateLayout, setDuplicateLayout] = useState<Layout>(job.layout);
+  const phoneRenders = usePhoneRenderProgress();
   const [, setTick] = useState(0);
   const isActive = job.status === "queued" || job.status === "processing";
   useEffect(() => {
@@ -8966,6 +9009,9 @@ function JobCard({
   const currentIndex = currentClip
     ? jobClips.findIndex((c) => c.id === currentClip.id)
     : -1;
+  const phoneRender =
+    (currentClip ? phoneRenders[currentClip.id] : undefined) ??
+    jobClips.map((c) => phoneRenders[c.id]).find(Boolean);
   return (
     <article className="overflow-hidden rounded-[1.8rem] border border-[var(--border)] bg-[var(--surface)]">
       {active && (
@@ -8980,8 +9026,9 @@ function JobCard({
               : "Checking your clips..."}
           </p>
           <p className="mt-0.5 text-xs text-[var(--dim)]">
-            {currentClip?.stage ?? job.stage ?? "Working..."}
-            {elapsed ? ` · ${elapsed} elapsed` : ""}
+            {phoneRender
+              ? phoneRenderLabel(phoneRender)
+              : `${currentClip?.stage ?? job.stage ?? "Working..."}${elapsed ? ` · ${elapsed} elapsed` : ""}`}
           </p>
           <p className="mt-1 text-xs text-[var(--dim)]">
             Keep the app open while clips render. If you leave, rendering resumes
@@ -9476,6 +9523,7 @@ function ClipsTab({
   // Phone gallery clips: cached/snapshot list renders instantly,
   // native list refreshes it; merged with server clips below.
   const [phoneClips, setPhoneClips] = useState<PhoneClip[]>(() => getCachedPhoneClips());
+  const phoneRenders = usePhoneRenderProgress();
   // Until the first native list lands, an empty phone list means
   // "not checked yet", never "no clips" (no Welcome flash).
   const [phoneLoading, setPhoneLoading] = useState(true);
@@ -9503,6 +9551,18 @@ function ClipsTab({
       window.removeEventListener("online", refresh);
       document.removeEventListener("visibilitychange", onVisible);
     };
+  }, []);
+  // A phone-rendered clip lands in the gallery directly: re-list
+  // phone clips so My clips shows it without a reopen.
+  useEffect(() => {
+    const onPhoneRender = (ev: Event) => {
+      const detail = (ev as CustomEvent<PhoneRenderProgress>).detail;
+      if (detail?.done)
+        void listPhoneClips({ force: true }).then(setPhoneClips);
+    };
+    window.addEventListener("clipkaro-phone-render", onPhoneRender);
+    return () =>
+      window.removeEventListener("clipkaro-phone-render", onPhoneRender);
   }, []);
   // A clip that just became Ready auto-saves to the gallery in
   // api.ts; re-list phone clips shortly after so the merged view
@@ -9545,6 +9605,11 @@ function ClipsTab({
     return list;
   }, [clips, filter, jobFilter]);
   const activeJobs = jobs.filter((j) => j.status === "queued" || j.status === "processing");
+  const phoneRenderForJob = (jobId: number) =>
+    clips
+      .filter((c) => c.jobId === jobId)
+      .map((c) => phoneRenders[c.id])
+      .find(Boolean);
   const editingClip = clips.find((c) => c.id === editingClipId) ?? null;
   const fixingClip = clips.find((c) => c.id === fixingClipId) ?? null;
   const playingClip = clips.find((c) => c.id === playingClipId) ?? null;
@@ -9579,10 +9644,19 @@ function ClipsTab({
     serverFileNames.add(normalizeFileName(clipFileName(c)));
     serverFileNames.add(normalizeFileName(clipPhoneFileName(c)));
   }
+  const readyServerClipIds = new Set(
+    clips.filter((c) => c.status === "ready" && c.videoUrl).map((c) => c.id),
+  );
   const phoneOnly = phoneClips.filter(
     (p) =>
       !serverFileNames.has(normalizeFileName(p.name)) &&
-      !(p.metadata?.name && serverFileNames.has(normalizeFileName(p.metadata.name))),
+      !(p.metadata?.name && serverFileNames.has(normalizeFileName(p.metadata.name))) &&
+      // Phone-rendered copy of a Ready server clip (metadata
+      // carries its clipId): same clip, hide behind the server card.
+      // Without a server videoUrl the phone card stays playable.
+      !readyServerClipIds.has(
+        (p.metadata as { clipId?: unknown } | null)?.clipId as number,
+      ),
   );
   const phoneVisible =
     (filter === "all" || filter === "ready") &&
@@ -9687,8 +9761,9 @@ function ClipsTab({
                 Making clips · {job.readyClips}/{job.totalClips}
               </p>
               <p className="mt-1 text-xs font-semibold text-[var(--dim)]">
-                {job.stage ?? "Making clips"}
-                {elapsedText(job) ? ` · ${elapsedText(job)} elapsed` : ""}
+                {phoneRenderForJob(job.id)
+                  ? phoneRenderLabel(phoneRenderForJob(job.id)!)
+                  : `${job.stage ?? "Making clips"}${elapsedText(job) ? ` · ${elapsedText(job)} elapsed` : ""}`}
               </p>
               <button
                 type="button"
@@ -10524,6 +10599,21 @@ export function App() {
     void pingServerHealth();
     void listPhoneClips();
   }, []);
+
+  // Phone-rendered clip finished (api.ts glue): refresh My clips /
+  // jobs right away instead of waiting for the next poll tick.
+  useEffect(() => {
+    const onPhoneRender = (ev: Event) => {
+      const detail = (ev as CustomEvent<PhoneRenderProgress>).detail;
+      if (detail?.done) {
+        queryClient.invalidateQueries({ queryKey: ["clips"] });
+        queryClient.invalidateQueries({ queryKey: ["jobs"] });
+      }
+    };
+    window.addEventListener("clipkaro-phone-render", onPhoneRender);
+    return () =>
+      window.removeEventListener("clipkaro-phone-render", onPhoneRender);
+  }, [queryClient]);
 
   useEffect(() => {
     if (!notice) return;
