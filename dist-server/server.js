@@ -21393,7 +21393,20 @@ function publicUser(u) {
   return { id: u.id, email: u.email, phone: u.phone, accountDeviceId: u.account_device_id, createdAt: u.created_at, lastLoginAt: u.last_login_at };
 }
 function ensureFeatureTable() {
-  sqlite.exec("CREATE TABLE IF NOT EXISTS feature_requests (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, identifier TEXT, title TEXT NOT NULL, detail TEXT, created_at INTEGER NOT NULL)");
+  sqlite.exec("CREATE TABLE IF NOT EXISTS feature_requests (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, identifier TEXT, title TEXT NOT NULL, detail TEXT, device_id TEXT, ip TEXT, created_at INTEGER NOT NULL)");
+  const cols = sqlite.query("PRAGMA table_info(feature_requests)").all();
+  const userCol = cols.find((c) => c.name === "user_id");
+  if (userCol && userCol.notnull === 1) {
+    sqlite.exec(`CREATE TABLE feature_requests_v53 (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, identifier TEXT, title TEXT NOT NULL, detail TEXT, device_id TEXT, ip TEXT, created_at INTEGER NOT NULL);
+      INSERT INTO feature_requests_v53(id,user_id,identifier,title,detail,created_at) SELECT id,user_id,identifier,title,detail,created_at FROM feature_requests;
+      DROP TABLE feature_requests;
+      ALTER TABLE feature_requests_v53 RENAME TO feature_requests;`);
+  } else {
+    if (!cols.some((c) => c.name === "device_id"))
+      sqlite.exec("ALTER TABLE feature_requests ADD COLUMN device_id TEXT");
+    if (!cols.some((c) => c.name === "ip"))
+      sqlite.exec("ALTER TABLE feature_requests ADD COLUMN ip TEXT");
+  }
 }
 function httpsUrlOrNull(v) {
   const s = (v || "").trim();
@@ -21410,8 +21423,8 @@ async function handleAuth(req, url) {
   }
   if (path === "/update-check" && req.method === "GET") {
     const current = Number(url.searchParams.get("versionCode") || 0);
-    const latest = Number(process.env.LATEST_VERSION_CODE || 22);
-    return json({ updateAvailable: latest > current, latestVersionCode: latest, latestVersionName: process.env.LATEST_VERSION_NAME || "5.2", apkUrl: process.env.LATEST_APK_URL || "https://github.com/aditya-ugc/clipkaro-final/releases/tag/v1.0", notes: process.env.LATEST_UPDATE_NOTES || "Login first, account page, request a feature and support." });
+    const latest = Number(process.env.LATEST_VERSION_CODE || 23);
+    return json({ updateAvailable: latest > current, latestVersionCode: latest, latestVersionName: process.env.LATEST_VERSION_NAME || "5.3", apkUrl: process.env.LATEST_APK_URL || "https://github.com/aditya-ugc/clipkaro-final/releases/tag/v1.0", notes: process.env.LATEST_UPDATE_NOTES || "Simple app: no login, straight to making clips. Support us and Menu inside." });
   }
   if (path === "/admin" && req.method === "GET")
     return new Response(ADMIN_HTML, { headers: { "content-type": "text/html; charset=utf-8" } });
@@ -21435,7 +21448,7 @@ async function handleAuth(req, url) {
       return json({ logins: sqlite.query("SELECT identifier,channel,created_at FROM login_events ORDER BY id DESC LIMIT 100").all() });
     if (path === "/admin/feature-requests") {
       ensureFeatureTable();
-      return json({ featureRequests: sqlite.query("SELECT f.id,f.title,f.detail,f.created_at,COALESCE(u.email,u.phone,f.identifier) identifier FROM feature_requests f LEFT JOIN users u ON u.id=f.user_id ORDER BY f.id DESC LIMIT 200").all() });
+      return json({ featureRequests: sqlite.query("SELECT f.id,f.title,f.detail,f.created_at,f.device_id,COALESCE(u.email,u.phone,f.identifier) identifier FROM feature_requests f LEFT JOIN users u ON u.id=f.user_id ORDER BY f.id DESC LIMIT 200").all() });
     }
     return json({ error: "Not found." }, 404);
   }
@@ -21535,22 +21548,26 @@ async function handleAuth(req, url) {
     }
     return json({ ok: true, saved, stats: userStats(user) });
   }
-  if (path === "/auth/feature-request" && req.method === "POST") {
-    if (!user)
-      return json({ error: "Login required." }, 401);
+  if ((path === "/feature-request" || path === "/auth/feature-request") && req.method === "POST") {
     const body = await req.json().catch(() => ({}));
     const title = String(body.title || "").trim().slice(0, 120);
     const detail = String(body.detail || "").trim().slice(0, 2000);
     if (title.length < 3)
       return json({ error: "Write a short title for your request." }, 400);
+    const emailRaw = String(body.email || "").trim();
+    const email = emailRaw ? normEmail(emailRaw) : null;
+    if (emailRaw && !email)
+      return json({ error: "That email does not look right. Fix it or leave it empty." }, 400);
+    const deviceId = typeof body.deviceId === "string" && /^[A-Za-z0-9-]{8,80}$/.test(body.deviceId) ? body.deviceId : null;
+    const ip = (req.headers.get("x-forwarded-for") || "").split(",")[0].trim().slice(0, 64) || null;
     ensureFeatureTable();
     const now = Date.now();
-    const recent = sqlite.query("SELECT COUNT(*) n, MAX(created_at) last FROM feature_requests WHERE user_id=? AND created_at>?").get(user.id, now - 24 * 60 * 60 * 1000);
+    const recent = sqlite.query("SELECT COUNT(*) n, MAX(created_at) last FROM feature_requests WHERE created_at>? AND ((? IS NOT NULL AND device_id=?) OR (? IS NOT NULL AND ip=?))").get(now - 24 * 60 * 60 * 1000, deviceId, deviceId, ip, ip);
     if ((recent?.n ?? 0) >= 5)
       return json({ error: "You have sent 5 requests today. Please try again tomorrow." }, 429);
     if (recent?.last && now - recent.last < 60000)
       return json({ error: "Wait a minute before sending another request." }, 429);
-    sqlite.query("INSERT INTO feature_requests(user_id,identifier,title,detail,created_at) VALUES(?,?,?,?,?)").run(user.id, user.email || user.phone, title, detail || null, now);
+    sqlite.query("INSERT INTO feature_requests(user_id,identifier,title,detail,device_id,ip,created_at) VALUES(?,?,?,?,?,?,?)").run(user?.id ?? null, email || user?.email || user?.phone || null, title, detail || null, deviceId, ip, now);
     return json({ ok: true });
   }
   return json({ error: "Not found." }, 404);
@@ -21570,7 +21587,7 @@ document.getElementById('out').textContent=JSON.stringify({totals:u.totals,users
 document.getElementById('t').value=localStorage.getItem('ck-admin')||'';
 </script></body>`;
 function isCorsPath(pathname) {
-  return pathname === "/actions" || pathname === "/health" || pathname.startsWith("/phone-") || pathname.startsWith("/blobs/") || pathname.startsWith("/auth/") || pathname.startsWith("/admin") || pathname === "/update-check" || pathname === "/app-config";
+  return pathname === "/actions" || pathname === "/health" || pathname.startsWith("/phone-") || pathname.startsWith("/blobs/") || pathname.startsWith("/auth/") || pathname.startsWith("/admin") || pathname === "/update-check" || pathname === "/app-config" || pathname === "/feature-request";
 }
 var CORS_HEADERS = {
   "access-control-allow-origin": "*",
@@ -21603,7 +21620,8 @@ async function handleRequest(req) {
         ok: true,
         service: "clipkaro",
         version: "phone-segment-v18",
-        auth: true,
+        auth: false,
+        loginRequired: false,
         adminPanel: true,
         updateCheck: true,
         appConfig: true,
@@ -21647,7 +21665,7 @@ async function handleRequest(req) {
         }, err.status ?? (isZod ? 400 : 500));
       }
     }
-    if (pathname.startsWith("/auth/") || pathname.startsWith("/admin") || pathname === "/update-check" || pathname === "/app-config")
+    if (pathname.startsWith("/auth/") || pathname.startsWith("/admin") || pathname === "/update-check" || pathname === "/app-config" || pathname === "/feature-request")
       return handleAuth(req, url);
     if (pathname === "/phone-segment")
       return handlePhoneSegment(req, url);
