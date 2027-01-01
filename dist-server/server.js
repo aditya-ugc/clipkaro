@@ -21197,13 +21197,313 @@ async function handlePhoneDebug(req, url) {
   console.log("[phone-debug]", JSON.stringify(entry).slice(0, 600));
   return json({ ok: true });
 }
+var OTP_TTL_MS = 10 * 60 * 1000;
+var SESSION_TTL_MS = 90 * 24 * 60 * 60 * 1000;
+function sha256(s) {
+  return createHash2("sha256").update(s).digest("hex");
+}
+function otpSecret() {
+  return process.env.OTP_SECRET || process.env.ADMIN_TOKEN || "clipkaro-dev-secret";
+}
+function normEmail(v) {
+  const e = v.trim().toLowerCase();
+  return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(e) ? e : null;
+}
+function normPhone(v) {
+  let p = v.replace(/[\s()-]/g, "");
+  if (/^[6-9]\d{9}$/.test(p))
+    p = "+91" + p;
+  return /^\+[1-9]\d{7,14}$/.test(p) ? p : null;
+}
+async function sendEmailOtp(email, code) {
+  const text = `Your clipkaro login code is ${code}. It expires in 10 minutes.`;
+  if (process.env.RESEND_API_KEY) {
+    const r = await fetch("https://api.resend.com/emails", { method: "POST", headers: { authorization: `Bearer ${process.env.RESEND_API_KEY}`, "content-type": "application/json" }, body: JSON.stringify({ from: process.env.OTP_FROM_EMAIL || "clipkaro <onboarding@resend.dev>", to: [email], subject: "Your clipkaro login code", text }) });
+    if (!r.ok)
+      throw new Error(`Email provider failed (${r.status})`);
+    return "resend";
+  }
+  if (process.env.BREVO_API_KEY) {
+    const r = await fetch("https://api.brevo.com/v3/smtp/email", { method: "POST", headers: { "api-key": process.env.BREVO_API_KEY, "content-type": "application/json" }, body: JSON.stringify({ sender: { email: process.env.OTP_FROM_EMAIL || "no-reply@clipkaro.app", name: "clipkaro" }, to: [{ email }], subject: "Your clipkaro login code", textContent: text }) });
+    if (!r.ok)
+      throw new Error(`Email provider failed (${r.status})`);
+    return "brevo";
+  }
+  if (process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS) {
+    await smtpSend(email, text);
+    return "smtp";
+  }
+  throw new Error("Email OTP is not configured yet. The owner needs to set RESEND_API_KEY (free) or SMTP_HOST/SMTP_USER/SMTP_PASS on the server.");
+}
+async function smtpSend(to, text) {
+  const host = process.env.SMTP_HOST, port = Number(process.env.SMTP_PORT || 465);
+  const user = process.env.SMTP_USER, pass = process.env.SMTP_PASS;
+  const from = process.env.OTP_FROM_EMAIL || user;
+  let buf = "";
+  let waiter = null;
+  const sock = await Bun.connect({ hostname: host, port, tls: port === 465, socket: {
+    data(_s, d) {
+      buf += new TextDecoder().decode(d);
+      if (waiter && /\r\n$/.test(buf)) {
+        const w = waiter;
+        waiter = null;
+        const out = buf;
+        buf = "";
+        w(out);
+      }
+    },
+    error() {
+      if (waiter) {
+        const w = waiter;
+        waiter = null;
+        w("");
+      }
+    }
+  } });
+  const read = () => new Promise((res) => {
+    if (buf) {
+      const o = buf;
+      buf = "";
+      res(o);
+    } else
+      waiter = res;
+    setTimeout(() => {
+      if (waiter) {
+        waiter = null;
+        res(buf);
+        buf = "";
+      }
+    }, 1e4);
+  });
+  const cmd = async (line, expect) => {
+    sock.write(line + `\r
+`);
+    const r = await read();
+    if (!r.startsWith(expect))
+      throw new Error(`SMTP failed: ${r.slice(0, 120)}`);
+    return r;
+  };
+  try {
+    await read();
+    await cmd(`EHLO clipkaro`, "250");
+    if (port !== 465) {
+      await cmd("STARTTLS", "220");
+      if (sock.upgradeTLS)
+        sock.upgradeTLS({ hostname: host });
+      await cmd(`EHLO clipkaro`, "250");
+    }
+    await cmd("AUTH LOGIN", "334");
+    await cmd(Buffer.from(user).toString("base64"), "334");
+    await cmd(Buffer.from(pass).toString("base64"), "235");
+    await cmd(`MAIL FROM:<${from.replace(/.*<|>.*/g, "")}>`, "250");
+    await cmd(`RCPT TO:<${to}>`, "250");
+    await cmd("DATA", "354");
+    sock.write(`From: clipkaro <${from.replace(/.*<|>.*/g, "")}>\r
+To: ${to}\r
+Subject: Your clipkaro login code\r
+\r
+${text}\r
+.\r
+`);
+    const r = await read();
+    if (!r.startsWith("250"))
+      throw new Error(`SMTP send failed: ${r.slice(0, 120)}`);
+    await cmd("QUIT", "221").catch(() => {
+      return;
+    });
+  } finally {
+    try {
+      sock.end();
+    } catch {}
+  }
+}
+async function sendSmsOtp(phone, code) {
+  if (process.env.MSG91_AUTH_KEY && process.env.MSG91_TEMPLATE_ID) {
+    const r = await fetch("https://control.msg91.com/api/v5/otp", { method: "POST", headers: { authkey: process.env.MSG91_AUTH_KEY, "content-type": "application/json" }, body: JSON.stringify({ template_id: process.env.MSG91_TEMPLATE_ID, mobile: phone.replace("+", ""), otp: code }) });
+    if (!r.ok)
+      throw new Error(`SMS provider failed (${r.status})`);
+    return "msg91";
+  }
+  if (process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN && process.env.TWILIO_FROM) {
+    const sid = process.env.TWILIO_ACCOUNT_SID;
+    const r = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${sid}/Messages.json`, { method: "POST", headers: { authorization: "Basic " + Buffer.from(`${sid}:${process.env.TWILIO_AUTH_TOKEN}`).toString("base64"), "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ To: phone, From: process.env.TWILIO_FROM, Body: `Your clipkaro login code is ${code}. It expires in 10 minutes.` }) });
+    if (!r.ok)
+      throw new Error(`SMS provider failed (${r.status})`);
+    return "twilio";
+  }
+  throw new Error("SMS OTP is not configured yet. The owner needs MSG91 (India) or Twilio keys on the server. SMS costs money per message; email OTP can be free.");
+}
+function sessionUser(req) {
+  const h = req.headers.get("authorization") || "";
+  const token = h.replace(/^Bearer\s+/i, "").trim();
+  if (!token)
+    return null;
+  const row = sqlite.query("SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires_at>?").get(sha256(token), Date.now());
+  if (row)
+    sqlite.query("UPDATE sessions SET last_seen_at=? WHERE token_hash=?").run(Date.now(), sha256(token));
+  return row ?? null;
+}
+function userStats(user) {
+  const q = (sql) => sqlite.query(sql).get(user.account_device_id)?.n ?? 0;
+  const jobs2 = q("SELECT COUNT(*) n FROM jobs WHERE device_id=?");
+  const clipsTotal = q("SELECT COUNT(*) n FROM clips c JOIN jobs j ON j.id=c.job_id WHERE j.device_id=?");
+  const clipsReady = q("SELECT COUNT(*) n FROM clips c JOIN jobs j ON j.id=c.job_id WHERE j.device_id=? AND c.status='ready'");
+  const making = q("SELECT COUNT(*) n FROM clips c JOIN jobs j ON j.id=c.job_id WHERE j.device_id=? AND c.status IN ('queued','processing')");
+  const phoneClips = sqlite.query("SELECT COUNT(*) n FROM clip_history WHERE user_id=?").get(user.id)?.n ?? 0;
+  const history = sqlite.query("SELECT file_name,title,size_bytes,duration_sec,created_at FROM clip_history WHERE user_id=? ORDER BY created_at DESC LIMIT 100").all(user.id);
+  const recentJobs = sqlite.query("SELECT id,source_title,platform,mode,status,created_at FROM jobs WHERE device_id=? ORDER BY id DESC LIMIT 20").all(user.account_device_id);
+  return { jobs: jobs2, clipsTotal, clipsReady, making, phoneClips, history, recentJobs };
+}
+function publicUser(u) {
+  return { id: u.id, email: u.email, phone: u.phone, accountDeviceId: u.account_device_id, createdAt: u.created_at, lastLoginAt: u.last_login_at };
+}
+async function handleAuth(req, url) {
+  const path = url.pathname;
+  if (path === "/update-check" && req.method === "GET") {
+    const current = Number(url.searchParams.get("versionCode") || 0);
+    const latest = Number(process.env.LATEST_VERSION_CODE || 20);
+    return json({ updateAvailable: latest > current, latestVersionCode: latest, latestVersionName: process.env.LATEST_VERSION_NAME || "5.0", apkUrl: process.env.LATEST_APK_URL || "https://github.com/aditya-ugc/clipkaro-final/releases/tag/v1.0", notes: process.env.LATEST_UPDATE_NOTES || "Login, account history and updates." });
+  }
+  if (path === "/admin" && req.method === "GET")
+    return new Response(ADMIN_HTML, { headers: { "content-type": "text/html; charset=utf-8" } });
+  if (path.startsWith("/admin/")) {
+    const token = (req.headers.get("x-admin-token") || (req.headers.get("authorization") || "").replace(/^Bearer\s+/i, "")).trim();
+    if (!process.env.ADMIN_TOKEN)
+      return json({ error: "ADMIN_TOKEN is not set on the server yet." }, 503);
+    if (token !== process.env.ADMIN_TOKEN)
+      return json({ error: "Wrong admin token." }, 401);
+    if (path === "/admin/users") {
+      const users = sqlite.query(`SELECT u.id,u.email,u.phone,u.created_at,u.last_login_at,
+        (SELECT COUNT(*) FROM jobs j WHERE j.device_id=u.account_device_id) jobs,
+        (SELECT COUNT(*) FROM clips c JOIN jobs j ON j.id=c.job_id WHERE j.device_id=u.account_device_id AND c.status='ready') clips_ready,
+        (SELECT COUNT(*) FROM clip_history h WHERE h.user_id=u.id) phone_clips,
+        (SELECT COUNT(*) FROM sessions s WHERE s.user_id=u.id AND s.expires_at>?) active_sessions
+        FROM users u ORDER BY u.id DESC LIMIT 500`).all(Date.now());
+      const totals = sqlite.query("SELECT (SELECT COUNT(*) FROM users) users,(SELECT COUNT(*) FROM jobs) jobs,(SELECT COUNT(*) FROM clips WHERE status='ready') clips_ready").get();
+      return json({ users, totals });
+    }
+    if (path === "/admin/logins")
+      return json({ logins: sqlite.query("SELECT identifier,channel,created_at FROM login_events ORDER BY id DESC LIMIT 100").all() });
+    return json({ error: "Not found." }, 404);
+  }
+  if (path === "/auth/request-otp" && req.method === "POST") {
+    const body = await req.json().catch(() => ({}));
+    const channel = body.channel === "phone" ? "phone" : "email";
+    const identifier = channel === "email" ? normEmail(String(body.identifier || "")) : normPhone(String(body.identifier || ""));
+    if (!identifier)
+      return json({ error: channel === "email" ? "Enter a valid email address." : "Enter a valid phone number with country code." }, 400);
+    const now = Date.now();
+    const recent = sqlite.query("SELECT COUNT(*) n, MAX(created_at) last FROM otp_codes WHERE identifier=? AND created_at>?").get(identifier, now - 15 * 60 * 1000);
+    if ((recent?.n ?? 0) >= 3)
+      return json({ error: "Too many codes requested. Wait 15 minutes and try again." }, 429);
+    if (recent?.last && now - recent.last < 30000)
+      return json({ error: "Wait 30 seconds before requesting another code." }, 429);
+    const code = String(Math.floor(1e5 + Math.random() * 900000));
+    let provider = "dev";
+    if (process.env.AUTH_DEV_OTP === "1")
+      provider = "dev";
+    else {
+      try {
+        provider = channel === "email" ? await sendEmailOtp(identifier, code) : await sendSmsOtp(identifier, code);
+      } catch (e) {
+        return json({ error: e.message }, 503);
+      }
+    }
+    sqlite.query("INSERT INTO otp_codes(identifier,channel,code_hash,expires_at,attempts,created_at) VALUES(?,?,?,?,0,?)").run(identifier, channel, sha256(identifier + ":" + code + ":" + otpSecret()), now + OTP_TTL_MS, now);
+    return json({ ok: true, channel, identifier, provider, ...provider === "dev" ? { devOtp: code, warning: "Dev OTP mode is ON (AUTH_DEV_OTP=1). Turn it off before public launch." } : {} });
+  }
+  if (path === "/auth/verify" && req.method === "POST") {
+    const body = await req.json().catch(() => ({}));
+    const channel = body.channel === "phone" ? "phone" : "email";
+    const identifier = channel === "email" ? normEmail(String(body.identifier || "")) : normPhone(String(body.identifier || ""));
+    const code = String(body.code || "").trim();
+    if (!identifier || !/^\d{6}$/.test(code))
+      return json({ error: "Enter the 6-digit code." }, 400);
+    const row = sqlite.query("SELECT * FROM otp_codes WHERE identifier=? ORDER BY id DESC LIMIT 1").get(identifier);
+    if (!row || row.expires_at < Date.now())
+      return json({ error: "Code expired. Request a new one." }, 400);
+    if (row.attempts >= 5)
+      return json({ error: "Too many wrong attempts. Request a new code." }, 429);
+    if (row.code_hash !== sha256(identifier + ":" + code + ":" + otpSecret())) {
+      sqlite.query("UPDATE otp_codes SET attempts=attempts+1 WHERE id=?").run(row.id);
+      return json({ error: "Wrong code. Check and try again." }, 400);
+    }
+    sqlite.query("DELETE FROM otp_codes WHERE identifier=?").run(identifier);
+    const now = Date.now();
+    let user = sqlite.query(channel === "email" ? "SELECT * FROM users WHERE email=?" : "SELECT * FROM users WHERE phone=?").get(identifier);
+    let isNew = false;
+    if (!user) {
+      const acct = "acct-" + crypto.randomUUID();
+      sqlite.query(channel === "email" ? "INSERT INTO users(email,account_device_id,created_at,last_login_at) VALUES(?,?,?,?)" : "INSERT INTO users(phone,account_device_id,created_at,last_login_at) VALUES(?,?,?,?)").run(identifier, acct, now, now);
+      user = sqlite.query("SELECT * FROM users WHERE account_device_id=?").get(acct);
+      isNew = true;
+    } else
+      sqlite.query("UPDATE users SET last_login_at=? WHERE id=?").run(now, user.id);
+    const guest = typeof body.guestDeviceId === "string" && /^[A-Za-z0-9-]{8,80}$/.test(body.guestDeviceId) ? body.guestDeviceId : null;
+    let migratedJobs = 0;
+    if (guest && guest !== user.account_device_id) {
+      const claimed = sqlite.query("SELECT user_id FROM claimed_devices WHERE device_id=?").get(guest);
+      if (!claimed || claimed.user_id === user.id) {
+        migratedJobs = sqlite.query("SELECT COUNT(*) n FROM jobs WHERE device_id=?").get(guest)?.n ?? 0;
+        sqlite.query("UPDATE jobs SET device_id=? WHERE device_id=?").run(user.account_device_id, guest);
+        sqlite.query("UPDATE templates SET device_id=? WHERE device_id=?").run(user.account_device_id, guest);
+        sqlite.query("INSERT OR REPLACE INTO claimed_devices(device_id,user_id,created_at) VALUES(?,?,?)").run(guest, user.id, now);
+      }
+    }
+    const token = crypto.randomUUID() + "." + crypto.randomUUID();
+    sqlite.query("INSERT INTO sessions(token_hash,user_id,created_at,expires_at,last_seen_at) VALUES(?,?,?,?,?)").run(sha256(token), user.id, now, now + SESSION_TTL_MS, now);
+    sqlite.query("INSERT INTO login_events(user_id,identifier,channel,created_at) VALUES(?,?,?,?)").run(user.id, identifier, channel, now);
+    return json({ ok: true, token, isNew, migratedJobs, user: publicUser(user), stats: userStats(user) });
+  }
+  const user = sessionUser(req);
+  if (path === "/auth/me" && req.method === "GET") {
+    if (!user)
+      return json({ user: null });
+    return json({ user: publicUser(user), stats: userStats(user) });
+  }
+  if (path === "/auth/logout" && req.method === "POST") {
+    const token = (req.headers.get("authorization") || "").replace(/^Bearer\s+/i, "").trim();
+    if (token)
+      sqlite.query("DELETE FROM sessions WHERE token_hash=?").run(sha256(token));
+    return json({ ok: true });
+  }
+  if (path === "/auth/sync-clips" && req.method === "POST") {
+    if (!user)
+      return json({ error: "Login required." }, 401);
+    const body = await req.json().catch(() => ({}));
+    const clips2 = Array.isArray(body.clips) ? body.clips.slice(0, 200) : [];
+    let saved = 0;
+    for (const c of clips2) {
+      const name = String(c.fileName || c.name || "").slice(0, 200);
+      if (!name)
+        continue;
+      sqlite.query("INSERT INTO clip_history(user_id,file_name,title,size_bytes,duration_sec,created_at) VALUES(?,?,?,?,?,?) ON CONFLICT(user_id,file_name) DO UPDATE SET title=excluded.title,size_bytes=excluded.size_bytes,duration_sec=excluded.duration_sec").run(user.id, name, c.title ? String(c.title).slice(0, 200) : null, Number(c.sizeBytes) || null, Number(c.durationSec) || null, Number(c.createdAt) || Date.now());
+      saved++;
+    }
+    return json({ ok: true, saved, stats: userStats(user) });
+  }
+  return json({ error: "Not found." }, 404);
+}
+var ADMIN_HTML = `<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><title>clipkaro admin</title>
+<body style="font-family:system-ui;background:#060e11;color:#e6fffa;margin:0;padding:20px">
+<h1>clipkaro admin</h1><p>Owner only. Paste your ADMIN_TOKEN.</p>
+<input id="t" type="password" placeholder="Admin token" style="padding:12px;border-radius:10px;width:min(420px,90%)">
+<button onclick="load()" style="padding:12px 18px;border-radius:10px;background:#2dd4bf;border:0;font-weight:700">Open</button>
+<pre id="out" style="white-space:pre-wrap"></pre>
+<script>
+async function load(){const t=document.getElementById('t').value;localStorage.setItem('ck-admin',t);
+const h={'x-admin-token':t};const u=await(await fetch('/admin/users',{headers:h})).json();
+const l=await(await fetch('/admin/logins',{headers:h})).json();
+document.getElementById('out').textContent=JSON.stringify({totals:u.totals,users:u.users,recentLogins:l.logins},null,2);}
+document.getElementById('t').value=localStorage.getItem('ck-admin')||'';
+</script></body>`;
 function isCorsPath(pathname) {
-  return pathname === "/actions" || pathname === "/health" || pathname.startsWith("/phone-") || pathname.startsWith("/blobs/");
+  return pathname === "/actions" || pathname === "/health" || pathname.startsWith("/phone-") || pathname.startsWith("/blobs/") || pathname.startsWith("/auth/") || pathname.startsWith("/admin") || pathname === "/update-check";
 }
 var CORS_HEADERS = {
   "access-control-allow-origin": "*",
   "access-control-allow-methods": "GET, POST, HEAD, OPTIONS",
-  "access-control-allow-headers": "content-type, range, if-range, if-none-match",
+  "access-control-allow-headers": "content-type, range, if-range, if-none-match, authorization, x-admin-token",
   "access-control-expose-headers": "content-range, content-length, accept-ranges, etag, content-disposition",
   "access-control-max-age": "86400"
 };
@@ -21230,7 +21530,14 @@ async function handleRequest(req) {
       return json({
         ok: true,
         service: "clipkaro",
-        version: "phone-segment-v17",
+        version: "phone-segment-v18",
+        auth: true,
+        adminPanel: true,
+        updateCheck: true,
+        otpEmailConfigured: !!(process.env.RESEND_API_KEY || process.env.BREVO_API_KEY || process.env.SMTP_HOST),
+        otpSmsConfigured: !!(process.env.MSG91_AUTH_KEY || process.env.TWILIO_ACCOUNT_SID),
+        devOtp: process.env.AUTH_DEV_OTP === "1",
+        persistence: process.env.DATABASE_URL ? "external-db-configured" : "sqlite-ephemeral-host",
         phoneLibrary: true,
         phoneCaptions: true,
         phoneTts: true,
@@ -21263,6 +21570,8 @@ async function handleRequest(req) {
         }, err.status ?? (isZod ? 400 : 500));
       }
     }
+    if (pathname.startsWith("/auth/") || pathname.startsWith("/admin") || pathname === "/update-check")
+      return handleAuth(req, url);
     if (pathname === "/phone-segment")
       return handlePhoneSegment(req, url);
     if (pathname === "/phone-captions")
@@ -21271,7 +21580,7 @@ async function handleRequest(req) {
       return handlePhoneTts(req, url);
     if (pathname === "/phone-debug")
       return handlePhoneDebug(req, url);
-    if (pathname.startsWith("/blobs/") && (req.method === "GET" || req.method === "HEAD")) {
+    if (pathname.startsWith("/blobs/") || pathname.startsWith("/auth/") || pathname.startsWith("/admin") || pathname === "/update-check" && (req.method === "GET" || req.method === "HEAD")) {
       const key = pathname.slice("/blobs/".length).split("/").map(decodeURIComponent).join("/");
       return serveBlob(req, key);
     }
